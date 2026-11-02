@@ -386,13 +386,15 @@ extern unsigned long long v810p_dram_acc_code, v810p_dram_acc_data;
 extern unsigned long long v810p_dram_pen_code, v810p_dram_pen_data;
 extern unsigned long long v810p_dram_code_after_data, v810p_dram_code_after_code;
 extern void v810_prof_report(unsigned long long frames);
+#include "hw_cpu/v810/v810_profile.h"
 #define RAMLP_PROFILE	\
   if(v810p_ram_ifetch) v810p_dram_acc_code++; else v810p_dram_acc_data++;
 #define RAMLP_PROFILE_PEN	\
    if(v810p_ram_ifetch) {						\
      v810p_dram_pen_code++;						\
      if(v810p_last_ifetch) v810p_dram_code_after_code++; else v810p_dram_code_after_data++;	\
-   } else v810p_dram_pen_data++;
+   } else v810p_dram_pen_data++;					\
+   v810_prof_dram_pen(v810p_ram_ifetch, A);
 #define RAMLP_PROFILE_TAIL	v810p_last_ifetch = v810p_ram_ifetch;
 #else
 #define RAMLP_PROFILE

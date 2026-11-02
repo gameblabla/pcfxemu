@@ -22,6 +22,24 @@ unsigned long long v810p_dram_acc_code, v810p_dram_acc_data;
 unsigned long long v810p_dram_pen_code, v810p_dram_pen_data;
 unsigned long long v810p_dram_code_after_data, v810p_dram_code_after_code;
 
+uint32_t v810p_pc_pen_code[V810_PROF_NBUCKET + 1], v810p_pc_pen_data[V810_PROF_NBUCKET + 1];
+
+/* sparse (bucket,page) -> data-penalty event count; open addressing */
+#define PEN_HT_SIZE (1u << 18)
+static struct { uint32_t key; uint32_t cnt; } pen_ht[PEN_HT_SIZE];   /* key = (bucket<<11 | page) + 1 */
+void v810p_pen_page_add(uint32_t bucket, uint32_t page)
+{
+	uint32_t key = ((bucket << 11) | page) + 1;
+	uint32_t h = (key * 2654435761u) >> 14;
+	for(;;)
+	{
+		h &= PEN_HT_SIZE - 1;
+		if(pen_ht[h].key == key) { pen_ht[h].cnt++; return; }
+		if(!pen_ht[h].key) { pen_ht[h].key = key; pen_ht[h].cnt = 1; return; }
+		h++;
+	}
+}
+
 int v810p_have_prev;
 uint32_t v810p_prev_pc, v810p_prev_op;
 int64_t v810p_prev_ts;
@@ -214,6 +232,36 @@ void v810_prof_report(unsigned long long frames)
 							(unsigned long long)v810p_pc_cyc[b], v810p_pc_miss[b]);
 				fclose(fp);
 				fprintf(stderr, "\nwrote PC histogram CSV -> %s (map to symbols: tools/v810_prof_symbols.py)\n", path);
+			}
+		}
+	}
+	/* ---- optional per-PC-bucket penalty CSV (tools/pcfx/locate_penalty.py) ----
+	 * B rows: bucket PC, DRAM penalty cycles code/data, KRAM latch-wait cycles
+	 * P rows: bucket PC, 2 KiB RAM page index (1024 = outside RAM window), data penalty cycles */
+	{
+		const char *path = getenv("V810_PROF_PEN_OUT");
+		if(path)
+		{
+			FILE *fp = fopen(path, "w");
+			if(fp)
+			{
+				fprintf(fp, "kind,addr,page,code_pen_cyc,data_pen_cyc,kram_latch_wait\n");
+				for(uint32_t b = 0; b <= V810_PROF_NBUCKET; b++)
+				{
+					unsigned long long lw = (b < V810_PROF_NBUCKET) ? king_prof_pc_latch_wait(b) : 0;
+					if(v810p_pc_pen_code[b] || v810p_pc_pen_data[b] || lw)
+						fprintf(fp, "B,0x%06x,,%llu,%llu,%llu\n", (unsigned)(b << V810_PROF_BSHIFT),
+							v810p_pc_pen_code[b] * 3ULL, v810p_pc_pen_data[b] * 3ULL, lw);
+				}
+				for(uint32_t h = 0; h < PEN_HT_SIZE; h++)
+					if(pen_ht[h].key)
+					{
+						uint32_t k = pen_ht[h].key - 1;
+						fprintf(fp, "P,0x%06x,%u,0,%llu,0\n", (unsigned)((k >> 11) << V810_PROF_BSHIFT),
+							k & 2047u, pen_ht[h].cnt * 3ULL);
+					}
+				fclose(fp);
+				fprintf(stderr, "wrote penalty-by-PC CSV -> %s\n", path);
 			}
 		}
 	}

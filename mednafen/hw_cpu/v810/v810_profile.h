@@ -43,6 +43,12 @@ extern unsigned long long v810p_dram_acc_code, v810p_dram_acc_data;
 extern unsigned long long v810p_dram_pen_code, v810p_dram_pen_data;
 extern unsigned long long v810p_dram_code_after_data, v810p_dram_code_after_code;
 
+/* Per-PC-bucket DRAM page-change penalty event counts (x3 cycles). Slot NBUCKET = PC outside RAM.
+ * Data penalties are also keyed by (bucket, 2 KiB RAM page) via v810p_pen_page_add(). */
+extern uint32_t v810p_pc_pen_code[V810_PROF_NBUCKET + 1], v810p_pc_pen_data[V810_PROF_NBUCKET + 1];
+void v810p_pen_page_add(uint32_t bucket, uint32_t page);
+uint64_t king_prof_pc_latch_wait(uint32_t bucket);   /* king.c */
+
 /* per-instruction attribution state */
 extern int v810p_have_prev;
 extern uint32_t v810p_prev_pc, v810p_prev_op;
@@ -87,6 +93,18 @@ static inline void v810_prof_opcode(uint32_t op)
 	op &= 0xFF;
 	v810p_op_cnt[op]++;
 	v810p_prev_op = op;
+}
+
+/* Called at each DRAM page-change penalty (core.c RAMLPCHECK); A = address of the access. */
+static inline void v810_prof_dram_pen(int ifetch, uint32_t A)
+{
+	uint32_t b = v810p_prev_pc < V810_PROF_RAMSIZE ? (v810p_prev_pc >> V810_PROF_BSHIFT) : V810_PROF_NBUCKET;
+	if(ifetch) v810p_pc_pen_code[b]++;
+	else
+	{
+		v810p_pc_pen_data[b]++;
+		v810p_pen_page_add(b, A < V810_PROF_RAMSIZE ? (A >> 11) : 1024u);
+	}
 }
 
 static inline void v810_prof_cache(int kind, uint32_t addr)
