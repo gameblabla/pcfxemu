@@ -394,7 +394,7 @@ extern void v810_prof_report(unsigned long long frames);
      v810p_dram_pen_code++;						\
      if(v810p_last_ifetch) v810p_dram_code_after_code++; else v810p_dram_code_after_data++;	\
    } else v810p_dram_pen_data++;					\
-   v810_prof_dram_pen(v810p_ram_ifetch, A);
+   v810_prof_dram_pen(v810p_ram_ifetch, 0, A, g_ram_pen);
 #define RAMLP_PROFILE_TAIL	v810p_last_ifetch = v810p_ram_ifetch;
 #else
 #define RAMLP_PROFILE
@@ -419,13 +419,19 @@ extern void v810_prof_report(unsigned long long frames);
   RAMLP_PROFILE_TAIL			\
 }
 
+#ifdef V810_PROFILE
+#define RAMLP_PROFILE_WPEN(c)	{ v810p_dram_pen_wr_ev++; v810_prof_dram_pen(0, 1, A, (uint32_t)(c)); }
+#else
+#define RAMLP_PROFILE_WPEN(c)
+#endif
+
 /* RAM writes: optionally a different page-change penalty, and optionally they do not move the open page (DIAG11 H fit) */
 #define RAMLPCHECK_W	\
 {					\
   if(!g_ram_knobs) ram_init_knobs();	\
   if((A & RAM_PageNOTMask) != RAM_LPA)	\
   {					\
-   (*timestamp) += (g_ram_wpen >= 0) ? g_ram_wpen : g_ram_pen; \
+   (*timestamp) += (g_ram_wpen >= 0) ? g_ram_wpen : g_ram_pen; RAMLP_PROFILE_WPEN((g_ram_wpen >= 0) ? g_ram_wpen : g_ram_pen) \
    if(g_ram_wsets) RAM_LPA = A & RAM_PageNOTMask; \
   }					\
 }

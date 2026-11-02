@@ -22,20 +22,23 @@ unsigned long long v810p_dram_acc_code, v810p_dram_acc_data;
 unsigned long long v810p_dram_pen_code, v810p_dram_pen_data;
 unsigned long long v810p_dram_code_after_data, v810p_dram_code_after_code;
 
-uint32_t v810p_pc_pen_code[V810_PROF_NBUCKET + 1], v810p_pc_pen_data[V810_PROF_NBUCKET + 1];
+uint64_t v810p_pc_pen_code[V810_PROF_NBUCKET + 1], v810p_pc_pen_data[V810_PROF_NBUCKET + 1];
+uint64_t v810p_pc_pen_wr[V810_PROF_NBUCKET + 1];
+unsigned long long v810p_dram_pen_cyc_code, v810p_dram_pen_cyc_data, v810p_dram_pen_cyc_wr;
+unsigned long long v810p_dram_pen_wr_ev;
 
-/* sparse (bucket,page) -> data-penalty event count; open addressing */
+/* sparse (bucket,page) -> data-penalty CYCLES; open addressing */
 #define PEN_HT_SIZE (1u << 18)
-static struct { uint32_t key; uint32_t cnt; } pen_ht[PEN_HT_SIZE];   /* key = (bucket<<11 | page) + 1 */
-void v810p_pen_page_add(uint32_t bucket, uint32_t page)
+static struct { uint32_t key; uint64_t cyc; } pen_ht[PEN_HT_SIZE];   /* key = (bucket<<11 | page) + 1 */
+void v810p_pen_page_add(uint32_t bucket, uint32_t page, uint32_t cyc)
 {
 	uint32_t key = ((bucket << 11) | page) + 1;
 	uint32_t h = (key * 2654435761u) >> 14;
 	for(;;)
 	{
 		h &= PEN_HT_SIZE - 1;
-		if(pen_ht[h].key == key) { pen_ht[h].cnt++; return; }
-		if(!pen_ht[h].key) { pen_ht[h].key = key; pen_ht[h].cnt = 1; return; }
+		if(pen_ht[h].key == key) { pen_ht[h].cyc += cyc; return; }
+		if(!pen_ht[h].key) { pen_ht[h].key = key; pen_ht[h].cyc = cyc; return; }
 		h++;
 	}
 }
@@ -104,7 +107,7 @@ void v810_prof_report(unsigned long long frames)
 	unsigned long long ch_miss = v810p_ch_miss_sub + v810p_ch_miss_tag;
 	unsigned long long ch_acc  = v810p_ch_hit + ch_miss;
 	unsigned long long br_tot  = v810p_br_taken + v810p_br_nottaken;
-	unsigned long long dram_ev = v810p_dram_pen_code + v810p_dram_pen_data;
+	unsigned long long dram_ev = v810p_dram_pen_cyc_code + v810p_dram_pen_cyc_data;
 
 	fprintf(stderr, "\n");
 	fprintf(stderr, "################  V810 PROFILE  (video_frames=%llu)  ################\n", frames);
@@ -181,10 +184,12 @@ void v810_prof_report(unsigned long long frames)
 	}
 
 	/* ---- DRAM 2 KiB page penalties ---- */
-	fprintf(stderr, "\n-- 2 KiB DRAM page penalties (+3 cyc each) --\n");
-	fprintf(stderr, "penalty cyc/field=%.0f (%.2f%% of a field)   code-refill=%.0f  data=%.0f\n",
-		dram_ev * 3.0 / f, 100.0 * (dram_ev * 3.0 / f) / CYC_PER_FIELD,
-		v810p_dram_pen_code * 3.0 / f, v810p_dram_pen_data * 3.0 / f);
+	fprintf(stderr, "\n-- 2 KiB DRAM page penalties (charged cycles, as added by the timing model) --\n");
+	fprintf(stderr, "penalty cyc/field=%.0f (%.2f%% of a field)   code-refill=%.0f  data=%.0f (incl. write-side)\n",
+		dram_ev / f, 100.0 * (dram_ev / f) / CYC_PER_FIELD,
+		v810p_dram_pen_cyc_code / f, v810p_dram_pen_cyc_data / f);
+	fprintf(stderr, "write-side page-changes: %llu events (%.2f/field), %.0f cyc/field (subset of data)\n",
+		v810p_dram_pen_wr_ev, v810p_dram_pen_wr_ev / f, v810p_dram_pen_cyc_wr / f);
 	fprintf(stderr, "code-refill page-changes: after-DATA=%llu (ping-pong, unfixable)  after-CODE=%llu (align-addressable)\n",
 		v810p_dram_code_after_data, v810p_dram_code_after_code);
 
@@ -236,7 +241,8 @@ void v810_prof_report(unsigned long long frames)
 		}
 	}
 	/* ---- optional per-PC-bucket penalty CSV (tools/pcfx/locate_penalty.py) ----
-	 * B rows: bucket PC, DRAM penalty cycles code/data, KRAM latch-wait cycles
+	 * B rows: bucket PC, DRAM penalty cycles code/data (data includes writes), write-side subset,
+	 *         KRAM write latch-wait cycles, KRAM read bus-wait cycles
 	 * P rows: bucket PC, 2 KiB RAM page index (1024 = outside RAM window), data penalty cycles */
 	{
 		const char *path = getenv("V810_PROF_PEN_OUT");
@@ -245,20 +251,22 @@ void v810_prof_report(unsigned long long frames)
 			FILE *fp = fopen(path, "w");
 			if(fp)
 			{
-				fprintf(fp, "kind,addr,page,code_pen_cyc,data_pen_cyc,kram_latch_wait\n");
+				fprintf(fp, "kind,addr,page,code_pen_cyc,data_pen_cyc,kram_latch_wait,kram_read_wait,wr_pen_cyc\n");
 				for(uint32_t b = 0; b <= V810_PROF_NBUCKET; b++)
 				{
-					unsigned long long lw = (b < V810_PROF_NBUCKET) ? king_prof_pc_latch_wait(b) : 0;
-					if(v810p_pc_pen_code[b] || v810p_pc_pen_data[b] || lw)
-						fprintf(fp, "B,0x%06x,,%llu,%llu,%llu\n", (unsigned)(b << V810_PROF_BSHIFT),
-							v810p_pc_pen_code[b] * 3ULL, v810p_pc_pen_data[b] * 3ULL, lw);
+					unsigned long long lw = 0, lr = 0;
+					if(b < V810_PROF_NBUCKET) { lw = king_prof_pc_latch_wait(b); lr = king_prof_pc_read_wait(b); }
+					if(v810p_pc_pen_code[b] || v810p_pc_pen_data[b] || v810p_pc_pen_wr[b] || lw || lr)
+						fprintf(fp, "B,0x%06x,,%llu,%llu,%llu,%llu,%llu\n", (unsigned)(b << V810_PROF_BSHIFT),
+							(unsigned long long)v810p_pc_pen_code[b], (unsigned long long)v810p_pc_pen_data[b],
+							lw, lr, (unsigned long long)v810p_pc_pen_wr[b]);
 				}
 				for(uint32_t h = 0; h < PEN_HT_SIZE; h++)
 					if(pen_ht[h].key)
 					{
 						uint32_t k = pen_ht[h].key - 1;
-						fprintf(fp, "P,0x%06x,%u,0,%llu,0\n", (unsigned)((k >> 11) << V810_PROF_BSHIFT),
-							k & 2047u, pen_ht[h].cnt * 3ULL);
+						fprintf(fp, "P,0x%06x,%u,0,%llu,0,0,0\n", (unsigned)((k >> 11) << V810_PROF_BSHIFT),
+							k & 2047u, (unsigned long long)pen_ht[h].cyc);
 					}
 				fclose(fp);
 				fprintf(stderr, "wrote penalty-by-PC CSV -> %s\n", path);

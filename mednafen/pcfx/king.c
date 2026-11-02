@@ -2824,7 +2824,9 @@ static uint64_t kbt_phase_disabled_mprog[2];
 static uint64_t kbt_pc_write_count[V810_PROF_NBUCKET];
 static uint64_t kbt_pc_latch_wait[V810_PROF_NBUCKET];
 static uint64_t kbt_pc_contention[V810_PROF_NBUCKET];
+static uint64_t kbt_pc_read_wait[V810_PROF_NBUCKET];
 uint64_t king_prof_pc_latch_wait(uint32_t b) { return b < V810_PROF_NBUCKET ? kbt_pc_latch_wait[b] : 0; }
+uint64_t king_prof_pc_read_wait(uint32_t b) { return b < V810_PROF_NBUCKET ? kbt_pc_read_wait[b] : 0; }
 static unsigned kbt_source_bucket(void)
 {
  return v810p_prev_pc < V810_PROF_RAMSIZE ?
@@ -3172,6 +3174,7 @@ uint32 KING_KRAMReadWaitCycles(v810_timestamp_t timestamp, uint32 A)
 #ifdef V810_PROFILE
  kbt_read_count++;
  kbt_read_cycles += wait;
+ { unsigned b=kbt_source_bucket(); if(b<V810_PROF_NBUCKET) kbt_pc_read_wait[b]+=wait; }
 #endif
  return wait;
 }

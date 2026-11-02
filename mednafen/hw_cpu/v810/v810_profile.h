@@ -43,11 +43,16 @@ extern unsigned long long v810p_dram_acc_code, v810p_dram_acc_data;
 extern unsigned long long v810p_dram_pen_code, v810p_dram_pen_data;
 extern unsigned long long v810p_dram_code_after_data, v810p_dram_code_after_code;
 
-/* Per-PC-bucket DRAM page-change penalty event counts (x3 cycles). Slot NBUCKET = PC outside RAM.
- * Data penalties are also keyed by (bucket, 2 KiB RAM page) via v810p_pen_page_add(). */
-extern uint32_t v810p_pc_pen_code[V810_PROF_NBUCKET + 1], v810p_pc_pen_data[V810_PROF_NBUCKET + 1];
-void v810p_pen_page_add(uint32_t bucket, uint32_t page);
-uint64_t king_prof_pc_latch_wait(uint32_t bucket);   /* king.c */
+/* Per-PC-bucket DRAM page-change penalty CYCLES, exactly as added to the timestamp by core.c
+ * (RAMLPCHECK / RAMLPCHECK_W). data includes writes; wr is the write-side subset.
+ * Slot NBUCKET = PC outside RAM. Data penalties are also keyed by (bucket, 2 KiB RAM page). */
+extern uint64_t v810p_pc_pen_code[V810_PROF_NBUCKET + 1], v810p_pc_pen_data[V810_PROF_NBUCKET + 1];
+extern uint64_t v810p_pc_pen_wr[V810_PROF_NBUCKET + 1];
+extern unsigned long long v810p_dram_pen_cyc_code, v810p_dram_pen_cyc_data, v810p_dram_pen_cyc_wr;
+extern unsigned long long v810p_dram_pen_wr_ev;
+void v810p_pen_page_add(uint32_t bucket, uint32_t page, uint32_t cyc);
+uint64_t king_prof_pc_latch_wait(uint32_t bucket);   /* king.c: KRAM write posted-latch waits */
+uint64_t king_prof_pc_read_wait(uint32_t bucket);    /* king.c: KRAM read bus-grant waits */
 
 /* per-instruction attribution state */
 extern int v810p_have_prev;
@@ -95,16 +100,26 @@ static inline void v810_prof_opcode(uint32_t op)
 	v810p_prev_op = op;
 }
 
-/* Called at each DRAM page-change penalty (core.c RAMLPCHECK); A = address of the access. */
-static inline void v810_prof_dram_pen(int ifetch, uint32_t A)
+/* Called at each DRAM page-change penalty (core.c RAMLP_PROFILE_PEN / RAMLP_PROFILE_WPEN).
+ * A = address of the access, cyc = penalty cycles actually added to the timestamp,
+ * wr = 1 for a RAM write (RAMLPCHECK_W). Writes are data penalties and also count in wr. */
+static inline void v810_prof_dram_pen(int ifetch, int wr, uint32_t A, uint32_t cyc)
 {
 	uint32_t b = v810p_prev_pc < V810_PROF_RAMSIZE ? (v810p_prev_pc >> V810_PROF_BSHIFT) : V810_PROF_NBUCKET;
-	if(ifetch) v810p_pc_pen_code[b]++;
-	else
+	if(ifetch)
 	{
-		v810p_pc_pen_data[b]++;
-		v810p_pen_page_add(b, A < V810_PROF_RAMSIZE ? (A >> 11) : 1024u);
+		v810p_pc_pen_code[b] += cyc;
+		v810p_dram_pen_cyc_code += cyc;
+		return;
 	}
+	v810p_pc_pen_data[b] += cyc;
+	v810p_dram_pen_cyc_data += cyc;
+	if(wr)
+	{
+		v810p_pc_pen_wr[b] += cyc;
+		v810p_dram_pen_cyc_wr += cyc;
+	}
+	v810p_pen_page_add(b, A < V810_PROF_RAMSIZE ? (A >> 11) : 1024u, cyc);
 }
 
 static inline void v810_prof_cache(int kind, uint32_t addr)
