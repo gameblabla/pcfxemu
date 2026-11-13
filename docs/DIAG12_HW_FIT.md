@@ -42,3 +42,16 @@ fill-to-end-of-line, not refills waiting for posted stores. Cache-off rows: C ra
 `PCFXEMU_KRAM_BG_TAIL`, `PCFXEMU_KRAM_DRAIN_GRANTS`, `PCFXEMU_KRAM_MAPPED_OLD/FAST`, `PCFXEMU_KING_BATCG_LATENCY`.
 Fast RAINBOW backend: build option only (`make FAST_VIDEO=YES`); `--fast-video`, the SDL3 config key and menu toggle
 are gone. Kept: CD legacy switches (`PCFXEMU_CD_LEGACY`, `CD_SEEK_OLD`, `KING_SCSIIRQ_CLEAR_ON_MODE`), errata opt-ins.
+
+## What the BIOS source says (BIOS v1.01 reconstruction, ~/CD/BIOS_Source, 2026-11-13)
+- IRQ path: `vec_int_13` (FFFFFED0, asm/dbg/vector.s) is one `jr` into the RAM slot IRQVEC_TOP+4*2 = 0x7FC8; a raw
+  handler (K19, the game) runs no BIOS code. So the fitted 52 clk is not BIOS software. (Handlers installed through the
+  BIOS go via `irq_king_entry`, asm/sys/intking.s: ~20 st.w + 20 ld.w + ldsr/stsr around a C call: far dearer.)
+- Boot leaves the I-cache ON (asm/boot/start.s: CHCW clear, then ICE), matching K16 "I$ on entry: ON".
+- KING reg 0x61 KRAM_MODE (bit 0 = 4 Mbit DRAM) is written only by the debugger cold start; the RAINBOW player sets 1
+  in setup_video (already in the DIAG4/5 sources), so a mode difference between DIAG7/9/11 and DIAG12 is unlikely.
+  pcfxemu uses the mode for page addressing only, not timing.
+- System-board registers 0x0D00 (refresh mask) and 0x0D40 (I/O wait states, include/sysboard.h) exist; the BIOS never
+  writes them and pcfxemu does not model them. Untested candidates for the cache-on IRQ constant (the K19 handler makes
+  7 KING/VCE I/O accesses: ~7 clk extra each would give the 52) and for the KRAM 1.5x. Next lab: print 0x0D00/0x0D40,
+  and time K19 with an I/O-free handler and K18 dense OUT.H after writing other 0x0D40 values.
