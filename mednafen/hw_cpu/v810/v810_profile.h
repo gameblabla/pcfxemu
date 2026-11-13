@@ -61,12 +61,24 @@ extern int64_t v810p_prev_ts;
 
 void v810_prof_report(unsigned long long frames);
 
+/* exact PGO counters (V810_PGO_OUT=file at report time): executions per 2-byte slot of RAM, and taken-edge counts of bcond/jr/jal/jmp (RAM -> RAM only) */
+extern uint32_t v810p_pgo_cnt[V810_PROF_RAMSIZE >> 1];
+void v810p_pgo_edge(uint32_t src, uint32_t dst);
+
 /* --- inline hooks --- */
 static inline void v810_prof_instr(uint32_t pc, int64_t ts)
 {
 	if(v810p_have_prev)
 	{
 		int64_t d = ts - v810p_prev_ts;
+		if(v810p_prev_pc < V810_PROF_RAMSIZE)
+		{
+			uint32_t o6 = (v810p_prev_op >> 1) & 0x3F;
+			v810p_pgo_cnt[v810p_prev_pc >> 1]++;
+			if(((o6 >= 0x20 && o6 <= 0x27) || o6 == 0x06 || o6 == 0x2A || o6 == 0x2B) && pc < V810_PROF_RAMSIZE &&
+			   (o6 == 0x06 || o6 == 0x2B || pc != v810p_prev_pc + (o6 >= 0x28 ? 4u : 2u)))
+				v810p_pgo_edge(v810p_prev_pc, pc);
+		}
 		if(d < 0 || d > V810_PROF_DELTACAP)
 		{
 			if(d > 0) v810p_dropcyc += (unsigned long long)d;

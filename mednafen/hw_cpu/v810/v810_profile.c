@@ -43,6 +43,33 @@ void v810p_pen_page_add(uint32_t bucket, uint32_t page, uint32_t cyc)
 	}
 }
 
+uint32_t v810p_pgo_cnt[V810_PROF_RAMSIZE >> 1];
+#define PGO_HT_SIZE (1u << 18)
+static struct { uint32_t src, dst, n; } pgo_ht[PGO_HT_SIZE];   /* src == 0 && dst == 0: free slot (pc 0 is never a branch) */
+void v810p_pgo_edge(uint32_t src, uint32_t dst)
+{
+	uint32_t h = ((src * 2654435761u) ^ (dst * 40503u)) >> 8;
+	for(;;)
+	{
+		h &= PGO_HT_SIZE - 1;
+		if(pgo_ht[h].src == src && pgo_ht[h].dst == dst) { pgo_ht[h].n++; return; }
+		if(!pgo_ht[h].src && !pgo_ht[h].dst) { pgo_ht[h].src = src; pgo_ht[h].dst = dst; pgo_ht[h].n = 1; return; }
+		h++;
+	}
+}
+static void pgo_write(const char *path)
+{
+	FILE *fp = fopen(path, "w");
+	if(!fp) return;
+	fprintf(fp, "# I addr count (exact executions of the instruction at addr) / E src dst count (taken bcond, jr, jal, jmp)\n");
+	for(uint32_t i = 0; i < (V810_PROF_RAMSIZE >> 1); i++)
+		if(v810p_pgo_cnt[i]) fprintf(fp, "I %x %u\n", (unsigned)(i << 1), v810p_pgo_cnt[i]);
+	for(uint32_t h = 0; h < PGO_HT_SIZE; h++)
+		if(pgo_ht[h].n) fprintf(fp, "E %x %x %u\n", pgo_ht[h].src, pgo_ht[h].dst, pgo_ht[h].n);
+	fclose(fp);
+	fprintf(stderr, "wrote PGO counts -> %s\n", path);
+}
+
 int v810p_have_prev;
 uint32_t v810p_prev_pc, v810p_prev_op;
 int64_t v810p_prev_ts;
@@ -221,6 +248,7 @@ void v810_prof_report(unsigned long long frames)
 		fprintf(stderr, "(non-RAM PC e.g. BIOS: count=%llu cycles=%llu)\n",
 			v810p_pc_other_cnt, v810p_pc_other_cyc);
 
+	{ const char *p = getenv("V810_PGO_OUT"); if(p) pgo_write(p); }
 	/* ---- optional CSV for the symbol post-processor ---- */
 	{
 		const char *path = getenv("V810_PROF_OUT");
