@@ -114,19 +114,20 @@ static uint8 *RAM = NULL; 	// 2MB
 static void PCFX_PIOCloseAll(void);
 static bool PCFX_PIOTrap(uint32 trap_id);
 
-static uint32 RAM_LPA;		// Last page access
-static uint32 RAM_LPA_CODE;	// last page of an instruction fetch, only when PCFXEMU_RAM_SPLIT=1
+static uint32 RAM_LPA;		// Last page access (instruction fetch, loads and stores share the one open page)
+static v810_timestamp_t RAM_WrDone;	// when the posted DRAM write in flight completes
 extern int v810_ifetch_flag;
-static int g_ram_pen = 4, g_ram_split = 0, g_ram_knobs = 0, g_ram_wpen = 0, g_ram_wsets = 1;   /* DIAG11 fit, see v810_cpu.c */
-static void ram_init_knobs(void)
-{
- const char *e;
- g_ram_knobs = 1;
- if((e = getenv("PCFXEMU_RAM_PAGE_PEN"))) g_ram_pen = atoi(e);
- if((e = getenv("PCFXEMU_RAM_SPLIT"))) g_ram_split = atoi(e);
- if((e = getenv("PCFXEMU_RAM_WRITE_PEN"))) g_ram_wpen = atoi(e);
- if((e = getenv("PCFXEMU_RAM_WRITE_SETS"))) g_ram_wsets = atoi(e);
-}
+/* DRAM timing, measured on a real console (DIAG12 K16/K17, 2026-11-13, StarSoldier3D hwtests/16..19.png):
+ *  - page = 2 KB (loads 256 B..1 KB apart: no cost, 2 KB and more: +6.1 clk per pair = two page changes),
+ *  - a page change costs 3 clk (K17 load pairs 3.05, K16 refill after a load from another page 3.05, cache-off fetch 2.85),
+ *  - instruction fetch shares the open page with data (K17 cache OFF: ld.w from another page +5.7 clk = 2 changes),
+ *  - stores are posted: the CPU goes on while the write occupies the DRAM for 2 clk (+3 with a page change, and the
+ *    store moves the open page: K17 'st X; ld Y' = 14.0 vs 'st X; ld X' = 8.0).  A second store waits for the first
+ *    (K17 st;k nop;st 8K apart: 10.1 at k=0, 10.4 at k=2, hidden from k=4), and a read that finds a write in flight
+ *    waits for it plus a 2-clk turnaround (K17 'st X; ld X' 8.0 vs 'ld X; ld X' 5.0). */
+#define RAM_PAGE_PEN	3
+#define RAM_WRITE_CLK	2
+#define RAM_TURN_CLK	2
 
 static const int RAM_PageSize = 2048;
 static const int RAM_PageNOTMask = ~(RAM_PageSize - 1);
@@ -394,7 +395,7 @@ extern void v810_prof_report(unsigned long long frames);
      v810p_dram_pen_code++;						\
      if(v810p_last_ifetch) v810p_dram_code_after_code++; else v810p_dram_code_after_data++;	\
    } else v810p_dram_pen_data++;					\
-   v810_prof_dram_pen(v810p_ram_ifetch, 0, A, g_ram_pen);
+   v810_prof_dram_pen(v810p_ram_ifetch, 0, A, RAM_PAGE_PEN);
 #define RAMLP_PROFILE_TAIL	v810p_last_ifetch = v810p_ram_ifetch;
 #else
 #define RAMLP_PROFILE
@@ -407,13 +408,12 @@ extern void v810_prof_report(unsigned long long frames);
 #define RAMLPCHECK	\
 {					\
   RAMLP_PROFILE				\
-  uint32 *lpa_ = &RAM_LPA;		\
-  if(!g_ram_knobs) ram_init_knobs();	\
-  if(g_ram_split && v810_ifetch_flag) lpa_ = &RAM_LPA_CODE; \
-  if((A & RAM_PageNOTMask) != *lpa_)	\
+  if(!v810_ifetch_flag && (*timestamp) < RAM_WrDone)	\
+   (*timestamp) = RAM_WrDone + RAM_TURN_CLK; \
+  if((A & RAM_PageNOTMask) != RAM_LPA)	\
   {					\
-   (*timestamp) += g_ram_pen;		\
-   *lpa_ = A & RAM_PageNOTMask;		\
+   (*timestamp) += RAM_PAGE_PEN;	\
+   RAM_LPA = A & RAM_PageNOTMask;	\
    RAMLP_PROFILE_PEN			\
   }					\
   RAMLP_PROFILE_TAIL			\
@@ -425,14 +425,16 @@ extern void v810_prof_report(unsigned long long frames);
 #define RAMLP_PROFILE_WPEN(c)
 #endif
 
-/* RAM writes: optionally a different page-change penalty, and optionally they do not move the open page (DIAG11 H fit) */
+/* RAM writes are posted (see RAM_WRITE_CLK): wait only for the write before this one */
 #define RAMLPCHECK_W	\
 {					\
-  if(!g_ram_knobs) ram_init_knobs();	\
+  if((*timestamp) < RAM_WrDone)		\
+   (*timestamp) = RAM_WrDone;		\
+  RAM_WrDone = (*timestamp) + RAM_WRITE_CLK; \
   if((A & RAM_PageNOTMask) != RAM_LPA)	\
   {					\
-   (*timestamp) += (g_ram_wpen >= 0) ? g_ram_wpen : g_ram_pen; RAMLP_PROFILE_WPEN((g_ram_wpen >= 0) ? g_ram_wpen : g_ram_pen) \
-   if(g_ram_wsets) RAM_LPA = A & RAM_PageNOTMask; \
+   RAM_WrDone += RAM_PAGE_PEN; RAMLP_PROFILE_WPEN(RAM_PAGE_PEN) \
+   RAM_LPA = A & RAM_PageNOTMask;	\
   }					\
 }
 
@@ -488,6 +490,7 @@ static void RebaseTS(const v810_timestamp_t timestamp, const v810_timestamp_t ne
 	next_timer_ts -= (timestamp - new_base_timestamp);
 	next_adpcm_ts -= (timestamp - new_base_timestamp);
 	next_king_ts -= (timestamp - new_base_timestamp);
+	RAM_WrDone = (RAM_WrDone > timestamp) ? new_base_timestamp + (RAM_WrDone - timestamp) : 0;
 	//printf("RTS: %d %d %d %d\n", next_pad_ts, next_timer_ts, next_adpcm_ts, next_king_ts);
 }
 
@@ -641,7 +644,7 @@ static void PCFX_Reset(void)
  PCFX_Event_Reset();
 
  RAM_LPA = 0;
- RAM_LPA_CODE = 0;
+ RAM_WrDone = 0;
 
  ExBusReset = 0;
  BackupControl = 0;

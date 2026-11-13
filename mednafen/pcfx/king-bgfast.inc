@@ -173,7 +173,7 @@ static bool CanDrawBG_Fast(int n)
 
   // BAT->CG latency (TENTATIVE, see king_batcg_too_early): a BAT-referenced CG read written too early returns the
   // neighbouring cell's data, which only the slow path models.
-  if((bgmode & 0x8) && bat_fetches == 1 && king_batcg_latency_enabled())
+  if((bgmode & 0x8) && bat_fetches == 1)
   {
    for(int i = 0; i < remap_thing && i < 8; i++)
     if(king_batcg_too_early(bat_cycle, cg_cycles[i]))

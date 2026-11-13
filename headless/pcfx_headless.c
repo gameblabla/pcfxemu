@@ -294,7 +294,6 @@ PCFX_Headless* pcfx_headless_create(const PCFX_HeadlessConfig* config)
     const char* bios_dir = (config && config->bios_dir) ? config->bios_dir : ".";
     const char* save_dir = (config && config->save_dir) ? config->save_dir : bios_dir;
     pcfx_headless_set_paths(bios_dir, save_dir);
-    MDFN_SetPCFXFastVideo((config && config->fast_video) ? 1 : setting_video_fast_fallback);
     emu->enable_3d_hardware = !(config && config->disable_3d_hardware);
     PCFX_SetHuC6273Enabled(emu->enable_3d_hardware);
     PCFX_SetSystemMode(config ? config->prefer_fxga_bios : 0);

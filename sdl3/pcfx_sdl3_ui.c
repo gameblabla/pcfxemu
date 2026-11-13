@@ -259,7 +259,6 @@ struct App
     int menu_selection[MENU_TAB_COUNT];
     int menu_hover_tab;
     int menu_hover_item;
-    bool fast_video;
     uint32_t bios_patch_flags;
     int adpcm_buggy_codec_mode;
     bool adpcm_suppress_reset_clicks;
@@ -561,8 +560,6 @@ static void load_sdl3_config(struct App* app, const char* home_dir)
             app->interlace_mode = parse_bool_value(val, false) ? PCFX_INTERLACE_BOB : PCFX_INTERLACE_WEAVE;
         else if(!strcmp(key, "enable_3d_hardware"))
             app->enable_3d_hardware = parse_bool_value(val, app->enable_3d_hardware);
-        else if(!strcmp(key, "fast_video"))
-            app->fast_video = parse_bool_value(val, app->fast_video);
         else if(!strcmp(key, "adpcm_suppress_reset_clicks"))
             app->adpcm_suppress_reset_clicks = parse_bool_value(val, app->adpcm_suppress_reset_clicks);
         else if(!strcmp(key, "system_mode"))
@@ -623,7 +620,6 @@ static bool save_sdl3_config(const struct App* app, const char* home_dir)
     fprintf(fp, "scanlines=%d\n", app->scanlines ? 1 : 0);
     fprintf(fp, "interlace_mode=%d\n", (int)app->interlace_mode);
     fprintf(fp, "enable_3d_hardware=%d\n", app->enable_3d_hardware ? 1 : 0);
-    fprintf(fp, "fast_video=%d\n", app->fast_video ? 1 : 0);
     fprintf(fp, "system_mode=%d\n", app->system_mode);
     fprintf(fp, "aspect=%d\n", app->aspect);
     fprintf(fp, "horizontal_width=%d\n", app->width_mode);
@@ -1383,7 +1379,6 @@ static bool recreate_emulator_for_path(struct App* app, const char* selected_pat
     cfg.bios_dir = app->bios_dir;
     cfg.save_dir = app->save_dir;
     cfg.sound_rate = 44100;
-    cfg.fast_video = app->fast_video ? 1 : 0;
     cfg.disable_3d_hardware = app->enable_3d_hardware ? 0 : 1;
     cfg.prefer_fxga_bios = app->system_mode;
     cfg.bios_patch_flags = app->bios_patch_flags;
@@ -1748,7 +1743,7 @@ static void menu_item_label(const struct App* app, int tab, int index, char* out
             {
                 case 0: snprintf(out, out_size, "Hardware mode: %s", system_mode_name(app->system_mode)); return;
                 case 1: snprintf(out, out_size, "HuC6273 3D chip: %s", app->enable_3d_hardware ? "enabled" : "disabled"); return;
-                case 2: snprintf(out, out_size, "Fast video core: %s", app->fast_video ? "on" : "off"); return;
+                case 2: snprintf(out, out_size, "Fast video core: %s (build option)", pcfx_headless_using_fast_video(app->emu) ? "on" : "off"); return;
                 case 3: label = "Soft reset current system"; break;
                 case 4: label = "Reload current media"; break;
                 case 5: snprintf(out, out_size, "BIOS path: %.86s", app->bios_dir[0] ? app->bios_dir : "."); return;
@@ -1934,9 +1929,7 @@ static void activate_menu_item(struct App* app)
                     reload_current_media_keep_menu(app);
                     break;
                 case 2:
-                    app->fast_video = !app->fast_video;
-                    set_message(app, "Fast video core: %s", app->fast_video ? "on" : "off");
-                    reload_current_media_keep_menu(app);
+                    set_message(app, "Fast video core is a build option (make FAST_VIDEO=YES)");
                     break;
                 case 3:
                     if(pcfx_headless_soft_reset(app->emu))
@@ -2519,7 +2512,7 @@ static void handle_event(struct App* app, const SDL_Event* e)
 static void print_usage(const char* argv0)
 {
     fprintf(stderr,
-            "Usage: %s [--bios-dir DIR|BIOS] [--save-dir DIR] [--fast-video|--no-fast-video] [--disable-3d-hardware|--enable-3d-hardware] [--auto] [--pcfx] [--pcfxga] [--fullscreen|--windowed] [--integer-scale|--native-aspect] [--horizontal auto|dots|clock] [--analog off|component|svideo] [--vdc-phase -64..64] [--stretch] [--nearest|--linear] [--scanlines|--no-scanlines] [--weave|--bob|--raw-interlace|--motion-adaptive|--pair-locked] [--mouse|--gamepad] [--mouse-p2|--gamepad-p2] [--cd-speed N] [--seek-audio-delay|--no-seek-audio-delay] [--adpcm-buggy=auto|off|on] [--bios-patches LIST]"
+            "Usage: %s [--bios-dir DIR|BIOS] [--save-dir DIR] [--disable-3d-hardware|--enable-3d-hardware] [--auto] [--pcfx] [--pcfxga] [--fullscreen|--windowed] [--integer-scale|--native-aspect] [--horizontal auto|dots|clock] [--analog off|component|svideo] [--vdc-phase -64..64] [--stretch] [--nearest|--linear] [--scanlines|--no-scanlines] [--weave|--bob|--raw-interlace|--motion-adaptive|--pair-locked] [--mouse|--gamepad] [--mouse-p2|--gamepad-p2] [--cd-speed N] [--seek-audio-delay|--no-seek-audio-delay] [--adpcm-buggy=auto|off|on] [--bios-patches LIST]"
 #ifdef PCFX_ENABLE_PHYSICAL_CD
             " [--physical-cd[=DEVICE]|--cdrom [INDEX]]"
 #endif
@@ -2603,10 +2596,6 @@ int main(int argc, char** argv)
             copy_str(app.save_dir, sizeof(app.save_dir), argv[++i]);
             save_dir_explicit = true;
         }
-        else if(!strcmp(argv[i], "--fast-video"))
-            app.fast_video = true;
-        else if(!strcmp(argv[i], "--no-fast-video"))
-            app.fast_video = false;
         else if(!strcmp(argv[i], "--disable-3d-hardware"))
             app.enable_3d_hardware = false;
         else if(!strcmp(argv[i], "--enable-3d-hardware"))
@@ -2862,7 +2851,6 @@ int main(int argc, char** argv)
     cfg.bios_dir = app.bios_dir;
     cfg.save_dir = app.save_dir;
     cfg.sound_rate = 44100;
-    cfg.fast_video = app.fast_video ? 1 : 0;
     cfg.disable_3d_hardware = app.enable_3d_hardware ? 0 : 1;
     cfg.prefer_fxga_bios = app.system_mode;
     cfg.bios_patch_flags = app.bios_patch_flags;

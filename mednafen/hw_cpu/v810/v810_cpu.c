@@ -275,8 +275,7 @@ void V810_CacheRestore(v810_timestamp_t *timestamp, const uint32 SA)
  * follows a flag-WRITING instruction eats a +2-cycle decode stall. Mednafen's base model
  * omits this (it counts the cache-hit, no-conflict optimum). Register-register data
  * dependencies do NOT stall (also confirmed); only flag use and load/store address
- * generation do. Enabled by default; -DV810_NO_FLAG_STALL reverts to the old model. */
-#ifndef V810_NO_FLAG_STALL
+ * generation do. */
 static int v810_flagset;   /* did the immediately-preceding instruction write PSW flags? */
 static const uint8 op_writes_flags[256] = {
   0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1,
@@ -296,22 +295,28 @@ static const uint8 op_writes_flags[256] = {
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 };
-#endif
 
-/* DRAM / uncached-fetch model, fitted to the DIAG11 tank speed test on a real console (2026-11-01, TENTATIVE):
- *   uncached fetch costs nothing beyond the instruction's base clocks (UNC1 = UNC2 = 0; the old model added 2 per 32-bit opcode),
- *   the penalty is the DRAM page change (core.c: 4 clk, was 3; stores are posted: 0 clk but still move the page),
- *   and a cache refill costs 7 clk (was 2).  Env knobs PCFXEMU_V810_UNC1/UNC2/REFILL, PCFXEMU_RAM_PAGE_PEN/WRITE_PEN/WRITE_SETS/SPLIT
- *   restore the old model (UNC2=2 REFILL=2 PAGE_PEN=3 WRITE_PEN=3). */
-int v810_ifetch_flag = 0;                 /* 1 while the access in flight is an instruction fetch (read by core.c RAMLPCHECK) */
-static int v810_unc_first = 0, v810_unc_second = 0, v810_refill = 7, v810_knobs_init = 0;
-static void v810_init_knobs(void)
+/* Instruction fetch timing, measured on a real console (DIAG12 K16/K17/K19, 2026-11-13, StarSoldier3D hwtests/16..19.png):
+ *  - A cache miss fills the whole 8-byte line (both words) for one refill cost: K16 runs 9-line blocks that evict each other
+ *    and executes either only the first word of every line (E) or both (B): 6.2 / 5.7 clk per line miss, i.e. B is NOT twice
+ *    E (a per-word fill would make it 2x).  V810_REFILL = 6 clk per line + the DRAM page change of the line's address.
+ *  - With the cache off every new 32-bit word of code costs V810_UNC_WORD clk (the bus fetches words, so the second half of
+ *    a word is free): K19 'add; bne' loop 8.13 clk/iteration (6 base), K17 (ld.w; nop) from the code's page 6.3 clk (4.7).
+ *  - A taken branch to a 32-bit instruction at 4n+2 costs +1 clk (the instruction straddles two fetch words); a 16-bit
+ *    instruction there costs nothing: K16 'nop+jr' with the nop at 8n+2 = 4.3 clk like 'jr->jr' at 4n (3.4) + 1 nop.
+ *    Only with the cache on (the uncached path pays per word instead). */
+int v810_ifetch_flag = 0;                 /* 1 while the access in flight is an instruction fetch (read by core.c) */
+#define V810_REFILL 6
+#define V810_UNC_WORD 1
+static uint32 v810_unc_word = ~0u;        /* address of the code word in the (uncached) fetch buffer */
+static int v810_bt2;                      /* the last taken branch went to a 4n+2 target (cache on); charged at the fetch */
+
+static inline uint32 V810_FILLWORD(v810_timestamp_t *timestamp, uint32 a)
 {
- const char *e;
- v810_knobs_init = 1;
- if((e = getenv("PCFXEMU_V810_UNC1"))) v810_unc_first = atoi(e);
- if((e = getenv("PCFXEMU_V810_UNC2"))) v810_unc_second = atoi(e);
- if((e = getenv("PCFXEMU_V810_REFILL"))) v810_refill = atoi(e);
+ if(MemReadBus32[a >> 24])
+  return MemRead32(timestamp, a);
+ (*timestamp)++;
+ return MemRead16(timestamp, a) | (MemRead16(timestamp, a | 2) << 16);
 }
 
 static inline uint32 V810_RDCACHE(v810_timestamp_t *timestamp, uint32 addr)
@@ -319,80 +324,28 @@ static inline uint32 V810_RDCACHE(v810_timestamp_t *timestamp, uint32 addr)
  const int CI = (addr >> 3) & 0x7F;
  const int SBI = (addr & 4) >> 2;
 
- if(Cache[CI].tag == (addr >> 10))
- {
-  if(!Cache[CI].data_valid[SBI])
-  {
-#ifdef V810_PROFILE
-   v810_prof_cache(V810_PROF_MISS_SUB, addr);
-   v810p_ram_ifetch = 1;
-#endif
-   if(!v810_knobs_init) v810_init_knobs(); (*timestamp) += v810_refill;       // or higher?  Penalty for cache miss seems to be higher than having cache disabled.
-   v810_ifetch_flag = 1;
-   if(MemReadBus32[addr >> 24])
-    Cache[CI].data[SBI] = MemRead32(timestamp, addr & ~0x3);
-   else
-   {
-    (*timestamp)++;
-
-    uint32 tmp;
-
-    tmp = MemRead16(timestamp, addr & ~0x3);
-    tmp |= MemRead16(timestamp, (addr & ~0x3) | 0x2) << 16;
-
-    Cache[CI].data[SBI] = tmp;
-   }
-#ifdef V810_PROFILE
-   v810p_ram_ifetch = 0;
-#endif
-   v810_ifetch_flag = 0;
-   Cache[CI].data_valid[SBI] = TRUE;
-  }
-#ifdef V810_PROFILE
-  else v810_prof_cache(V810_PROF_HIT, addr);
-#endif
- }
- else
+ if(Cache[CI].tag == (addr >> 10) && Cache[CI].data_valid[SBI])
  {
 #ifdef V810_PROFILE
-  v810_prof_cache(V810_PROF_MISS_TAG, addr);
-  v810p_ram_ifetch = 1;
+  v810_prof_cache(V810_PROF_HIT, addr);
 #endif
-  Cache[CI].tag = addr >> 10;
-
-  if(!v810_knobs_init) v810_init_knobs(); (*timestamp) += v810_refill;	// or higher?  Penalty for cache miss seems to be higher than having cache disabled.
-  v810_ifetch_flag = 1;
-  if(MemReadBus32[addr >> 24])
-   Cache[CI].data[SBI] = MemRead32(timestamp, addr & ~0x3);
-  else
-  {
-   (*timestamp)++;
-
-   uint32 tmp;
-
-   tmp = MemRead16(timestamp, addr & ~0x3);
-   tmp |= MemRead16(timestamp, (addr & ~0x3) | 0x2) << 16;
-
-   Cache[CI].data[SBI] = tmp;
-  }
-  v810_ifetch_flag = 0;
-  //Cache[CI].data[SBI] = MemRead32(timestamp, addr & ~0x3);
-#ifdef V810_PROFILE
-  v810p_ram_ifetch = 0;
-#endif
-  Cache[CI].data_valid[SBI] = TRUE;
-  Cache[CI].data_valid[SBI ^ 1] = FALSE;
+  return(Cache[CI].data[SBI]);
  }
-
- //{
- // // Caution: This can mess up DRAM page change penalty timings
- // uint32 dummy_timestamp = 0;
- // if(Cache[CI].data[SBI] != mem_rword(addr & ~0x3, dummy_timestamp))
- // {
- //  printf("Cache/Real Memory Mismatch: %08x %08x/%08x\n", addr & ~0x3, Cache[CI].data[SBI], mem_rword(addr & ~0x3, dummy_timestamp));
- // }
- //}
-
+#ifdef V810_PROFILE
+ v810_prof_cache(Cache[CI].tag == (addr >> 10) ? V810_PROF_MISS_SUB : V810_PROF_MISS_TAG, addr);
+ v810p_ram_ifetch = 1;
+#endif
+ /* line fill: the missed word first, then the other one (same DRAM page, so one page change at most) */
+ Cache[CI].tag = addr >> 10;
+ (*timestamp) += V810_REFILL;
+ v810_ifetch_flag = 1;
+ Cache[CI].data[SBI] = V810_FILLWORD(timestamp, addr & ~0x3);
+ Cache[CI].data[SBI ^ 1] = V810_FILLWORD(timestamp, (addr & ~0x7) | ((SBI ^ 1) << 2));
+ v810_ifetch_flag = 0;
+#ifdef V810_PROFILE
+ v810p_ram_ifetch = 0;
+#endif
+ Cache[CI].data_valid[0] = Cache[CI].data_valid[1] = TRUE;
  return(Cache[CI].data[SBI]);
 }
 
@@ -400,6 +353,7 @@ static inline uint16 V810_RDOP(v810_timestamp_t *timestamp, uint32 addr, uint32 
 {
  uint16 ret;
 
+ (void)meow;
  if(S_REG[CHCW] & 0x2)
  {
   uint32 d32 = V810_RDCACHE(timestamp, addr);
@@ -407,8 +361,11 @@ static inline uint16 V810_RDOP(v810_timestamp_t *timestamp, uint32 addr, uint32 
  }
  else
  {
-  if(!v810_knobs_init) v810_init_knobs();
-  (*timestamp) += (meow == 0) ? v810_unc_first : (meow == 2) ? v810_unc_second : meow;
+  if((addr & ~3u) != v810_unc_word)
+  {
+   (*timestamp) += V810_UNC_WORD;
+   v810_unc_word = addr & ~3u;
+  }
   v810_ifetch_flag = 1;
   ret = MemRead16(timestamp, addr);
   v810_ifetch_flag = 0;
@@ -416,7 +373,11 @@ static inline uint16 V810_RDOP(v810_timestamp_t *timestamp, uint32 addr, uint32 
  return(ret);
 }
 
-#define BRANCH_ALIGN_CHECK(x)	{ if((S_REG[CHCW] & 0x2) && (x & 0x2)) { ADDCLOCK(1); } }
+/* every taken branch comes through here: cache on, note a 4n+2 target; cache off, the fetch buffer is lost and the
+   refetch costs V810_UNC_BRANCH on top of the word (K19 cache-off 'add; bne' loop 8.13 clk/iteration = 6 + 1 + 1) */
+#define V810_UNC_BRANCH 1
+#define V810_IRQ_ENTRY_CACHED 52  /* see op_INT_HANDLER */
+#define BRANCH_ALIGN_CHECK(x)	{ if(S_REG[CHCW] & 0x2) v810_bt2 = ((x) & 0x2) != 0; else { v810_unc_word = ~0u; ADDCLOCK(V810_UNC_BRANCH); } }
 
 // Reinitialize the defaults in the CPU
 void V810_Reset() 
@@ -439,9 +400,9 @@ void V810_Reset()
 	ilevel = -1;
 
 	lastop = 0;
-#ifndef V810_NO_FLAG_STALL
 	v810_flagset = 0;
-#endif
+	v810_bt2 = 0;
+	v810_unc_word = ~0u;
 
 	in_bstr = FALSE;
 
@@ -1316,9 +1277,7 @@ int V810_StateAction(StateMem *sm, int load, int data_only)
   SFVAR(Halted),
 
   SFVAR(lastop),
-#ifndef V810_NO_FLAG_STALL
   SFVARN(v810_flagset, "FlagHistoryV8"),
-#endif
 
   SFARRAY32(cache_tag_temp, 128),
   SFARRAY32(cache_data_temp, 128 * 2),
@@ -1338,9 +1297,7 @@ int V810_StateAction(StateMem *sm, int load, int data_only)
   SFEND
  };
 
-#ifndef V810_NO_FLAG_STALL
- if(load) v810_flagset = 0;  /* fallback for pre-v8 states with no flag history */
-#endif
+ if(load) { v810_flagset = 0; v810_bt2 = 0; v810_unc_word = ~0u; }  /* fallback for pre-v8 states with no flag history */
  int ret = MDFNSS_StateAction(sm, load, data_only, StateRegs, "V810", false);
 
  if(load)

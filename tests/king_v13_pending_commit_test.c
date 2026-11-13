@@ -8,8 +8,6 @@ void SoundBox_SetKINGADPCMControl(uint32 value) {(void)value;}
 static king_t test;
 int main(void)
 {
- setenv("PCFXEMU_KRAM_MAPPED_OLD","1",1);   /* the mapped-window 4-grant model is retired (DIAG9 K11/K12 measured ST = OUT) but selectable */
- setenv("PCFXEMU_KRAM_BG_TAIL","0",1);            /* these pin the slot scheduler itself, without the BG-fetch tail fitted to K2 n=8 */
  king = &test;
  king->AR = 0x0E;
  king->KRAM_Mode = 1;
@@ -50,11 +48,11 @@ int main(void)
  HPhaseCounter=1024;
  fx_vce.in_hblank=0;
  fx_vce.raster_counter=100;
- assert(KING_KRAMSlotDrainDeadline(100,100,0,0) == 132);
- assert(KING_KRAMSlotDrainDeadline(100,100,0,1) == 116);
+ assert(KING_KBusGrantDeadline(100,100,0,4,0) == 132);
+ assert(KING_KBusGrantDeadline(100,100,0,4,1) == 116);
  king_kram_write_mapped = 0;		/* OUT.H path: one grant + 8 clocks of recovery */
- assert(KING_KRAMSlotDrainDeadline(100,100,0,0) == 128);
- assert(KING_KRAMSlotDrainDeadline(100,100,0,1) == 112);
+ assert(KING_KRAMSlotDrainDeadline(100,100,0,0) == 124);
+ assert(KING_KRAMSlotDrainDeadline(100,100,0,1) == 108);
  puts("PASS v13: retirement visibility, prior-write timestamp, bank isolation");
  return 0;
 }

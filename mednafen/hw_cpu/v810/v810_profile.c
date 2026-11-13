@@ -163,7 +163,7 @@ void v810_prof_report(unsigned long long frames)
 		unsigned long long readers = v810p_flag_stall + v810p_flag_noflag;
 		fprintf(stderr, "\n-- flag-use stalls (+2 when a Bcc/SETF/STSR follows a flag-writing op) --\n");
 		if(!readers)
-			fprintf(stderr, "(model off: built with -DV810_NO_FLAG_STALL)\n");
+			fprintf(stderr, "(no flag readers)\n");
 		else
 			fprintf(stderr, "flag-readers/field=%.0f  stalled=%.0f (%.1f%%)  dodged=%.0f\n"
 				"stall cost=%.0f cyc/field (%.2f%% of a field) — hoisting a flag-neutral op\n"

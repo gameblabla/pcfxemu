@@ -46,13 +46,8 @@
 
     /* Flag-use pipeline stall: +2 cycles when this (flag-reading) instruction
      * immediately follows a flag-writing one. See v810_cpu.c op_writes_flags[]. */
-    #ifndef V810_NO_FLAG_STALL
     #define V810_FLAG_STALL()   { if(v810_flagset) { ADDCLOCK(2); V810_PROF_FLAGSTALL(1); } else { V810_PROF_FLAGSTALL(0); } }
     #define V810_FLAG_TRACK()   { v810_flagset = op_writes_flags[opcode & 0xFF]; }
-    #else
-    #define V810_FLAG_STALL()
-    #define V810_FLAG_TRACK()
-    #endif
 
     #define CHECK_HALTED();	{ if(Halted && timestamp < next_event_ts) { timestamp = next_event_ts; } }
 
@@ -95,6 +90,9 @@
 	  v810_timestamp_t timestamp = timestamp_rl;
 
 	  tmpop = RB_RDOP(0, 0);
+
+	  /* taken branch to a 4n+2 target: +1 only if the instruction there is 32-bit (formats IV-VII, opcode >= 0x28) */
+	  if(v810_bt2) { v810_bt2 = 0; if((tmpop >> 10) >= 0x28) timestamp++; }
 
 	  timestamp_rl = timestamp;
 	 }
@@ -1040,6 +1038,13 @@
 
 	 S_REG[EIPC]  = V810_GetPC();
 	 S_REG[EIPSW] = S_REG[PSW];
+
+	 /* DIAG12 K19 (console, 2026-11-13): a KING raster IRQ through the BIOS vector with a game-shaped handler costs
+	  * 153 clk warm and 433 cold with the cache on, 195 with it off.  The fetch/DRAM model alone gives 101 / 373 / 205:
+	  * the cache-off case already fits, the cache-on cases are 52-60 clk short.  K19 cannot separate acceptance
+	  * latency, the ROM vector fetch and KING register I/O, so this is a FITTED constant, charged at acceptance. */
+	 if(S_REG[CHCW] & 0x2)
+	  timestamp_rl += V810_IRQ_ENTRY_CACHED;
 
 	 V810_SetPC(0xFFFFFE00 | (iNum << 4));
 

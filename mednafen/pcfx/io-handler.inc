@@ -160,7 +160,7 @@ static void MDFN_FASTCALL port_wbyte(v810_timestamp_t *timestamp, uint32 A, uint
   else if(A >= 0x600 && A <= 0x6FF)
   {
    uint32 wait;
-   (*timestamp) += 2;
+   (*timestamp) += KING_IsKRAMDataWrite(A) ? 0 : 2;   /* KRAM data writes are posted into the latch (K18) */
    wait = KING_KRAMWriteWaitCycles(*timestamp, A);
    (*timestamp) += wait;
    KING_Write8((*timestamp), A, V);
@@ -232,7 +232,7 @@ static void MDFN_FASTCALL port_whword(v810_timestamp_t *timestamp, uint32 A, uin
   else if(A >= 0x600 && A <= 0x6FF)
   {
    uint32 wait;
-   (*timestamp) += 2;
+   (*timestamp) += KING_IsKRAMDataWrite(A) ? 0 : 2;   /* KRAM data writes are posted into the latch (K18) */
    wait = KING_KRAMWriteWaitCycles(*timestamp, A);
    (*timestamp) += wait;
    KING_Write16((*timestamp), A, V);

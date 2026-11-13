@@ -32,7 +32,6 @@ typedef struct PCFX_HeadlessConfig
     const char* bios_dir;
     const char* save_dir;
     int sound_rate;
-    int fast_video; /* Nonzero selects the legacy fast RAINBOW backend. */
     int disable_3d_hardware; /* Nonzero disables the optional HuC6273/Aurora 3D chip. Default is enabled for every BIOS/system mode. */
     int prefer_fxga_bios; /* 0 = force PC-FX, 1 = force PC-FXGA, 2 = Auto based on media. */
     uint32_t bios_patch_flags; /* PCFX_BIOS_PATCH_* flags; applied in memory to known original console BIOS dumps. */

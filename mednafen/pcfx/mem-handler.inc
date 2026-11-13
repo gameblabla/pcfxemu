@@ -294,7 +294,6 @@ static void MDFN_FASTCALL mem_whword(v810_timestamp_t *timestamp, uint32 A, uint
  else if(A >= 0xBC000000 && A <= 0xBFFFFFFF)
  {
   uint32 wait;
-  (*timestamp) += 2;
   king_kram_write_mapped = 1;
   wait = KING_KRAMWriteWaitCycles(*timestamp, 0x604);
   king_kram_write_mapped = 0;

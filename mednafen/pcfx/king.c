@@ -2944,21 +2944,19 @@ static void kbt_report(unsigned long long frames)
  * previous one drains. This is now the sole timing path.
  * Source-defined request categories are tracked below; exact silicon phase
  * and request-to-grant latency are not in the manual. */
-/* DIAG7/DIAG9 K2 with all 8 slots busy (2544.6 ns/write on a console vs 2113 here): writes only get through in the
- * horizontal blank, and the console's usable window is ~60 clk shorter than "everything after the 1024-clk active picture",
- * i.e. BG fetch keeps its slot pattern for a little while past the right edge (line-ahead prefetch).  The tail only matters
- * when most slots are busy.  PCFXEMU_KRAM_BG_TAIL=<clk> overrides (0 = old model). */
-static uint32 king_bg_tail_clocks(void)
-{
- static int cached = -1;
- if(cached < 0)
- {
-  const char *e = getenv("PCFXEMU_KRAM_BG_TAIL");
-  cached = e && *e ? atoi(e) : 60;
-  if(cached < 0) cached = 0;
- }
- return (uint32)cached;
-}
+/* CPU KRAM write timing, measured on a real console (DIAG12 K18, 2026-11-13, StarSoldier3D hwtests/18.png; supersedes the
+ * DIAG7/DIAG9 K1/K2/K11/K12 photos, which read exactly 1.5x slower for the same kernels):
+ *   - a write occupies KING's one-entry latch for 8 clk (no BG fetch / vblank / the bank the BG does not read: 378 ns
+ *     dense, any address increment 1..512), and the CPU side of OUT.H / ST.H costs what a RAM st.h costs (K18 KN vs RM
+ *     with 8..64 ALU instructions between writes: equal);
+ *   - under StarSoldier3D's stage-1 microprogram (BG1+BG2 CG in bank A, 8 ROTATE in bank B, every slot of both banks
+ *     busy) a dense write costs 1606 ns in the active display, either bank: writes get through in the horizontal blank
+ *     (BG fetch keeps its pattern KING_BG_TAIL_CLK past the 1024-clk picture) plus one CPU grant every
+ *     KING_CPU_GRANT_DOTS dots of a fully busy line (FITTED: K18 'write + k ALU' 1699/1961/2992/4937/7158 ns for
+ *     k = 4..64 needs ~4 extra writes per line whatever k is; the hblank-only model gave 1964..12667). */
+#define KING_BG_TAIL_CLK	60
+#define KING_CPU_GRANT_DOTS	64
+#define KING_KRAM_LATCH_RECOVERY 4	/* after the grant dot (4 clk): 8 clk per write */
 
 static v810_timestamp_t KING_KBusGrantDeadline(v810_timestamp_t accepted,
                                                v810_timestamp_t now,
@@ -2980,14 +2978,14 @@ static v810_timestamp_t KING_KBusGrantDeadline(v810_timestamp_t accepted,
  unsigned grants = 0;
  /* Advance to a KING-dot boundary on the current active-line clock grid.
   * Outside active video no BG fetch slots are reserved in this model. */
- if(active)
+ if(active && (king->MPROGControl & 1u))
   delta += (4u - ((elapsed + start) & 3u)) & 3u;
  /* else: outside the active picture there is no slot grid to align to (the old (start & 3) alignment was relative to
   * the write's own timestamp and added ~1.5 clocks of phase noise; K2 blanking = 566.7 ns on hardware). */
  for(unsigned guard = 0; guard < 512 && grants < required_grants; guard++, delta += 4)
  {
   bool bg_request = false;
-  if(active && delta < remaining + king_bg_tail_clocks() && (king->MPROGControl & 1u))
+  if(active && delta < remaining + KING_BG_TAIL_CLK && (king->MPROGControl & 1u))
   {
    const unsigned slot = ((elapsed + delta) / 4u) & 7u;
    const uint16 mp = king->MPROGData[(mbank & 1u) * 8u + slot];
@@ -2996,6 +2994,8 @@ static v810_timestamp_t KING_KBusGrantDeadline(v810_timestamp_t accepted,
     const unsigned bg = (mp >> 6) & 3u;
     bg_request = ((king->priority >> (bg * 3u)) & 7u) != 0;
    }
+   if(bg_request && ((elapsed + delta) / 4u) % KING_CPU_GRANT_DOTS == KING_CPU_GRANT_DOTS - 1u)
+    bg_request = false;
   }
   if(!bg_request)
   {
@@ -3010,61 +3010,16 @@ static v810_timestamp_t KING_KBusGrantDeadline(v810_timestamp_t accepted,
  return now + delta;
 }
 
-/* CPU KRAM write cost, fitted to the DIAG7 K1/K2 photos of a real console (2026-11-01).  Measured per dense OUT.H:
- *   no BG fetch                 567.4 ns (12.2 clk), flat up to 4 NOPs of spacing, hidden by a 16-NOP gap (posted write)
- *   BG fetch slots 0..n-1 busy  n=1 598.8   n=2 698.4   n=4 714.7   n=8 2544.6 ns, active display only, same bank only
- * which a "one free dot grant (4 clk) to start, then the latch recovers 2 more dots (8 clk) whatever the BG does" model
- * reproduces (n=0 12 clk, n=1 12.8, n=2/4 15.0 clk).  The earlier "4 grants" model gave 761 ns and 18.8 clk at n=4.
- * PCFXEMU_KRAM_DRAIN_GRANTS=4 (+ recovery 0) restores the old behaviour. */
-static unsigned king_kram_drain_grants(void)
-{
- static int cached = -1;
- if(cached < 0)
- {
-  const char *e = getenv("PCFXEMU_KRAM_DRAIN_GRANTS");
-  cached = (e && e[0] >= '1' && e[0] <= '8' && e[1] == '\0') ? (e[0] - '0') : 1;
- }
- return (unsigned)cached;
-}
-
-static unsigned king_kram_recovery_clocks(void)
-{
- static int cached = -1;
- if(cached < 0)
- {
-  const char *e = getenv("PCFXEMU_KRAM_DRAIN_GRANTS");
-  cached = (e && e[0] == '4' && e[1] == '\0') ? 0 : 8;
- }
- return (unsigned)cached;
-}
-
-/* Set by the memory-mapped (ST.H/ST.W to 0xBC000000) store path.  The 12-clk figure above was measured with OUT.H only;
- * the 3D tank demo, which stores through the mapped window, runs 18-19 FPS on a console and 20-22 with the old
- * 16-clk model, so the mapped path keeps the old model until DIAG8 measures ST.H / ST.W / OUT.W directly. */
+/* Set by the memory-mapped (ST.B/ST.H/ST.W to 0xBC000000) store path: same cost as OUT (DIAG9 K11/K12, DIAG12 K18). */
 int king_kram_write_mapped;
 
+/* A KRAM write enters KING's input latch and releases the CPU while that halfword drains; a second write before then
+ * holds the CPU in WAIT until the latch is free. */
 static v810_timestamp_t KING_KRAMSlotDrainDeadline(v810_timestamp_t accepted,
                                                       v810_timestamp_t now, unsigned bank, unsigned mbank)
 {
- static int mapped_fast = -1;
- if(mapped_fast < 0) mapped_fast = getenv("PCFXEMU_KRAM_MAPPED_FAST") ? 1 : 0;
- /* DIAG9 K11/K12 on a console (2026-11-01): ST.H / ST.W / ST.B through the 0xBC000000 window cost exactly what OUT.H /
-  * OUT.W / OUT.B cost, dense (ST.H 567.2 ns, ST.W 1134.6, ST.B 567.3 vs OUT.H 567.4, OUT.W 1135.0, OUT.B 567.2) and under BG
-  * load (K12: ST.H 566/599/698/712, OUT.H 567/599/698/713 at 0/1/2/4 busy slots).  The old 4-grant model for the window
-  * (kept so the 3D tank demo matched its 18-19 FPS) is retired; PCFXEMU_KRAM_MAPPED_OLD=1 restores it. */
- static int mapped_old = -1;
- if(mapped_old < 0) mapped_old = getenv("PCFXEMU_KRAM_MAPPED_OLD") ? 1 : 0;
- if(king_kram_write_mapped && mapped_old && !mapped_fast)
-  return KING_KBusGrantDeadline(accepted, now, bank, 4, mbank);
- return KING_KBusGrantDeadline(accepted, now, bank, king_kram_drain_grants(), mbank) + king_kram_recovery_clocks();
+ return KING_KBusGrantDeadline(accepted, now, bank, 1, mbank) + KING_KRAM_LATCH_RECOVERY;
 }
-
-/* A KRAM write enters KING's input latch and releases the CPU while that
- * halfword drains.  Hardware observations put the complete back-to-back
- * OUT.H interval near 16 V810 clocks.  The V810 core and I/O handler have
- * already charged four clocks by the time this callback sees the write, so
- * 12 remain in this timestamp domain.  A second write before then holds the
- * CPU in WAIT until the latch is free. */
 
 /* DIAG7 K3 (VW;VW = 565.4 ns for two writes, KW;VW = VW;KW = 567.4 ns = fully overlapped): the VCE port is its own
  * device, busy ~6 clk (282.7 ns) per posted register write, independent of the KRAM latch. */
@@ -3082,6 +3037,11 @@ static void kst_dump(void)
  for(int b=0;b<2;b++) for(int a=0;a<2;a++)
   fprintf(stderr,"[KRAMW] bank %c %s: writes %llu wait %llu clk (%.2f/write)\n", 'A'+b, a?"active":"blank ",
     (unsigned long long)kst_w[b][a], (unsigned long long)kst_wait[b][a], kst_w[b][a]?(double)kst_wait[b][a]/kst_w[b][a]:0.0);
+}
+
+bool KING_IsKRAMDataWrite(uint32 A)
+{
+ return (A & 0x4) && king->AR == 0x0E;
 }
 
 uint32 KING_KRAMWriteWaitCycles(const v810_timestamp_t timestamp, uint32 A)
@@ -3885,18 +3845,7 @@ static inline void DRAWBG8x1_16M(uint32 *target, const uint16 *cgptr, const uint
  * read at cycle 2 and the first BAT-CG read at cycle 3, came out with half of every row taken from the neighbouring
  * cell, while emulators that fetch the whole cell at once drew it correctly.
  *
- * PCFXEMU_KING_BATCG_LATENCY=0 restores the old "always correct" fetch. */
-static bool king_batcg_latency_enabled(void)
-{
- static int cached = -1;
- if(cached < 0)
- {
-  const char *e = getenv("PCFXEMU_KING_BATCG_LATENCY");
-  cached = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
- }
- return cached != 0;
-}
-
+ */
 /* TENTATIVE strict-affine model, OFF unless PCFXEMU_KING_STRICT_AFFINE=1 (see DrawBG). */
 static bool king_strict_affine_enabled(void)
 {
@@ -4139,7 +4088,7 @@ static void DrawBG(uint32 *target, int n)
 
   /* BAT->CG latency.  Only the single-BAT (external block-sequential) schedule has a defined window; with several
    * BAT reads per cell (external dot-sequential) each one has its own two-cycle window and is not modelled. */
-  if(!rotate_mode && (bgmode & 0x8) && king_batcg_latency_enabled())
+  if(!rotate_mode && (bgmode & 0x8))
   {
    for(int i = 0; i < remap_thing; i++)
     if(cg_ofbat[i] && bat_fetches == 1 && king_batcg_too_early(bat_cycle, cg_cycle[i])) cg_late[i] = true;

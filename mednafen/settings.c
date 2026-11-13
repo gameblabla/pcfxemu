@@ -31,12 +31,8 @@ uint_fast32_t setting_pcfx_seek_audio_delay = 1;
 #ifndef PCFX_FAST_VIDEO_DEFAULT
 #define PCFX_FAST_VIDEO_DEFAULT 0
 #endif
-uint_fast32_t setting_video_fast_fallback = PCFX_FAST_VIDEO_DEFAULT;
-
-void MDFN_SetPCFXFastVideo(uint_fast32_t enabled)
-{
-   setting_video_fast_fallback = enabled ? 1 : 0;
-}
+/* RAINBOW backend: the accurate decoder, or the fast one for low-end builds (make FAST_VIDEO=YES).  Build option only. */
+const uint_fast32_t setting_video_fast_fallback = PCFX_FAST_VIDEO_DEFAULT;
 
 void MDFN_SetPCFXCDSpeed(uint_fast32_t speed)
 {
