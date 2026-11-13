@@ -60,6 +60,7 @@ extern uint32_t v810p_prev_pc, v810p_prev_op;
 extern int64_t v810p_prev_ts;
 
 void v810_prof_report(unsigned long long frames);
+void v810p_page_log(int kind, uint32_t addr);   /* V810_PAGE_TRACE=file [V810_PAGE_TRACE_MAX=n]: every main-RAM access in order, uint32 = addr | kind<<28 (0 data read, 1 code fetch/refill, 2 posted write) */
 
 /* exact PGO counters (V810_PGO_OUT=file at report time): executions per 2-byte slot of RAM, and taken-edge counts of bcond/jr/jal/jmp (RAM -> RAM only) */
 extern uint32_t v810p_pgo_cnt[V810_PROF_RAMSIZE >> 1];

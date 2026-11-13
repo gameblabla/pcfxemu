@@ -123,6 +123,15 @@ static double pct(unsigned long long x, unsigned long long tot)
 	return tot ? 100.0 * (double)x / (double)tot : 0.0;
 }
 
+static FILE *pl_f; static int pl_init; static unsigned long long pl_n, pl_max;
+void v810p_page_log(int kind, uint32_t addr)
+{
+	if(!pl_init) { const char *o = getenv("V810_PAGE_TRACE"), *m = getenv("V810_PAGE_TRACE_MAX"); pl_init = 1; pl_max = m ? strtoull(m, 0, 10) : 100000000ull; if(o) pl_f = fopen(o, "wb"); }
+	if(!pl_f || pl_n >= pl_max) return;
+	uint32_t v = (addr & 0x0FFFFFFFu) | ((uint32_t)kind << 28);
+	fwrite(&v, 4, 1, pl_f); pl_n++;
+	if(pl_n == pl_max) { fclose(pl_f); pl_f = 0; }
+}
 void v810_prof_report(unsigned long long frames)
 {
 	const double CYC_PER_FIELD = 21477000.0 / 60.0;   /* V810 21.477 MHz, 60 fields/s */

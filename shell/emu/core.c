@@ -389,7 +389,7 @@ extern unsigned long long v810p_dram_code_after_data, v810p_dram_code_after_code
 extern void v810_prof_report(unsigned long long frames);
 #include "hw_cpu/v810/v810_profile.h"
 #define RAMLP_PROFILE	\
-  if(v810p_ram_ifetch) v810p_dram_acc_code++; else v810p_dram_acc_data++;
+  { if(v810p_ram_ifetch) v810p_dram_acc_code++; else v810p_dram_acc_data++; v810p_page_log(v810p_ram_ifetch ? 1 : 0, A); }
 #define RAMLP_PROFILE_PEN	\
    if(v810p_ram_ifetch) {						\
      v810p_dram_pen_code++;						\
@@ -421,13 +421,16 @@ extern void v810_prof_report(unsigned long long frames);
 
 #ifdef V810_PROFILE
 #define RAMLP_PROFILE_WPEN(c)	{ v810p_dram_pen_wr_ev++; v810_prof_dram_pen(0, 1, A, (uint32_t)(c)); }
+#define RAMLP_LOG_W		v810p_page_log(2, A);
 #else
 #define RAMLP_PROFILE_WPEN(c)
+#define RAMLP_LOG_W
 #endif
 
 /* RAM writes are posted (see RAM_WRITE_CLK): wait only for the write before this one */
 #define RAMLPCHECK_W	\
 {					\
+  RAMLP_LOG_W				\
   if((*timestamp) < RAM_WrDone)		\
    (*timestamp) = RAM_WrDone;		\
   RAM_WrDone = (*timestamp) + RAM_WRITE_CLK; \
