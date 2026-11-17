@@ -3874,8 +3874,24 @@ static inline int32 max(int32 a, int32 b)
  return(b);
 }
 
+/* Rotated BG0 outside its main area (2026-11-17, StarSoldier3D on a real PC-FX): in endless mode (reg 0x16) the real chip samples the SUB
+ * screen (regs 0x22/0x23, tiled by the sub-screen size, doc C6272_2 3.6.3 1) also for a ROTATED plane; this core used to wrap the MAIN map.
+ * A game that left the sub CG on its floor map showed floor texels in the ceiling's out-of-map parts on hardware only (256-colour bitmap BG0 is
+ * the case seen; the 4/16/64K and BAT rotated paths still wrap). PCFX_KING_ROT_SUB=0 = the old wrap.
+ * PCFX_KING_ROT_YOFS=k: probe only, adds k to the rotated plane's line coordinate (hardware Y-origin experiments). */
+static int rot_sub_on = -1, rot_yofs = 0;
+static void rot_env(void)
+{
+ const char *e = getenv("PCFX_KING_ROT_SUB");
+ rot_sub_on = e ? atoi(e) != 0 : 1;
+ e = getenv("PCFX_KING_ROT_YOFS");
+ rot_yofs = e ? atoi(e) : 0;
+}
+
 static void DrawBG(uint32 *target, int n)
 {
+ if(rot_sub_on < 0)
+  rot_env();
  // TODO: Verify behavior when size is out of bounds on BG1-3.
  // With BG0 at least, it behaves as if the size is at its minimum, with caveats(TO BE INVESTIGATED).
  const uint32 bg_ss_table[2][0x10] = 
@@ -4142,7 +4158,7 @@ static void DrawBG(uint32 *target, int n)
 	 const int32 bat_height_mask = endless ? (bat_height - 1) : 0xFFFF;		\
          int32 a, b, c, d;	\
          int32 raw_x_coord = (int32)sign_11_to_s16(XScroll) - (int16)king->BGAffinCenterX;	\
-         int32 raw_y_coord = fx_vce.raster_counter + (int32)sign_11_to_s16(YScroll) - 22 - (int16)king->BGAffinCenterY;		\
+         int32 raw_y_coord = fx_vce.raster_counter + rot_yofs + (int32)sign_11_to_s16(YScroll) - 22 - (int16)king->BGAffinCenterY;		\
          int32 xaccum;	\
          int32 yaccum;	\
 	\
@@ -4231,6 +4247,11 @@ static void DrawBG(uint32 *target, int n)
           {
            uint16 bat = bat_base[(bat_offset + (bat_x + ((bat_y << bat_width_shift) >> 3)  )) & 0x1FFFF];
            cgptr = &cg_base[(cg_offset + (bat * 32) + ysmall * 4) & 0x1FFFF];
+          }
+          else if(endless && rot_sub_on && !n && (new_x >= (uint32)wmul || new_y >= (uint32)(1 << bat_height_shift)))
+          {	/* outside the main area: the sub screen, tiled by its own size */
+           const uint32 sx = new_x & (wmul_sub - 1), sy = new_y & wmask_sub;
+           cgptr = &cg_sub_base[(cg_sub_offset + ((sx >> 3) * 4) + (sy * wmul_sub / 2)) & 0x1FFFF];
           }
           else
           {
