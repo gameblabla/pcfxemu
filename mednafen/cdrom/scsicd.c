@@ -792,6 +792,7 @@ static void PCFX_SetSeekStatusDelay(uint32 lba, uint8 status, uint8 message)
 static void SendStatusAndMessage(uint8 status, uint8 message)
 {
 	PCFXHasDelayedStatus = false;
+	if(PCFXCDTrace && status) fprintf(stderr, "[CD] f%lld status %02x\n", (long long)(monotonic_timestamp / 358995), status);
 	// This should never ever happen, but that doesn't mean it won't. ;)
 	if(din->in_count == 0)  SCSI_FIFO_Flush(din);
 
@@ -3391,7 +3392,7 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 
 				if(PCFXCDTrace)
 				{
-					fprintf(stderr, "[CD] cdb:");
+					fprintf(stderr, "[CD] f%lld cdb:", (long long)(monotonic_timestamp / 358995));
 					for(int q = 0; q < 12; q++) fprintf(stderr, " %02x", cd.command_buffer[q]);
 					fprintf(stderr, "  (%s)\n", cmd_info_ptr->pretty_name);
 				}
