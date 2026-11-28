@@ -55,6 +55,7 @@
 #include "timer.h"
 #ifdef HAVE_HUC6273
 #include "huc6273.h"
+uint32 V810_GetPC(void);
 #endif
 #include "../cdrom/scsicd.h"
 #include "pcfx_yuv_color.h"
@@ -2447,6 +2448,17 @@ static void ktr_log(char rw, const v810_timestamp_t ts, uint32 A, uint16 V)
  e->ts = ts; e->A = (uint16)A; e->AR = king->AR; e->V = V; e->rw = rw;
 }
 
+/* Debug: PCFXEMU_AFFINE_TRACE=FILE logs every KING register write to 0x12 and 0x30..0x3D (BG scroll, affine) and the 0x0E microprogram
+ * writes with the field number, raster counter, timestamp and the CPU's PC: how a game drives a per-line BG0 matrix. */
+static FILE *atr_f; static int atr_on = -1; static unsigned atr_field;
+static void atr_log(const v810_timestamp_t ts, unsigned ar, uint16 V)
+{
+ if(atr_on < 0) { const char *e = getenv("PCFXEMU_AFFINE_TRACE"); atr_on = 0; if(e && *e) { atr_f = fopen(e, "w"); atr_on = atr_f != NULL; } }
+ if(!atr_on) return;
+ if(ar == 0x12 || (ar >= 0x30 && ar <= 0x3D) || (ar >= 0x20 && ar <= 0x2F) || ar == 0x0E || ar == 0x10 || ar == 0x11 || ar == 0x13)
+  fprintf(atr_f, "%u %3u %10d %02x %04x pc=%08x\n", atr_field, (unsigned)fx_vce.raster_counter, (int)ts, ar, V, (unsigned)V810_GetPC());
+}
+
 static uint16 KING_Read16_impl(const v810_timestamp_t timestamp, uint32 A);
 uint16 KING_Read16(const v810_timestamp_t timestamp, uint32 A)
 {
@@ -3166,6 +3178,7 @@ void KING_Write16(const v810_timestamp_t timestamp, uint32 A, uint16 V)
   }
 
   KP_REGW(king->AR);
+  atr_log(timestamp, king->AR, V);
 
 	      switch(king->AR)
 	      {
@@ -5415,7 +5428,7 @@ static void MDFN_FASTCALL KING_RunGfx(int32 clocks)
 
 			if(!fx_vce.raster_counter)
 			{
-			 ktr_frame();
+			 ktr_frame(); atr_field++;
 			 V810_Exit();
 			}
 
