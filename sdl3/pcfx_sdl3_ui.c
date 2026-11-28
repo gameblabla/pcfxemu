@@ -1161,8 +1161,8 @@ static const void* filtered_video_pixels(struct App* app, const void* pix,
         {
             pcfx_interlace_present(&app->interlace_state, app->interlace_buf, pix,
                 (size_t)pitch * (size_t)bytes_per_pixel, EMU_H,
-                (unsigned)bytes_per_pixel, pcfx_headless_video_last_field_is_odd(),
-                app->interlace_mode);
+                (unsigned)bytes_per_pixel, pcfx_headless_video_last_field_row(),
+                pcfx_headless_video_last_field_is_odd(), app->interlace_mode);
             app->processed_field_serial = app->emulated_field_serial;
         }
         return app->interlace_buf;

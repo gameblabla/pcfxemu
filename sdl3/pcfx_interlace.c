@@ -49,15 +49,19 @@ void pcfx_interlace_destroy(PCFXInterlaceState *s)
 }
 
 void pcfx_bob_field(void *dst, const void *src, size_t pitch,
-                    unsigned h, int odd)
+                    unsigned h, int row)
 {
     const uint8_t *s = src;
     uint8_t *d = dst;
-    unsigned parity = odd ? 0u : 1u;
+    const unsigned parity = row ? 1u : 0u;
     if(!s || !d || !pitch || h < 2u || (h & 1u)) return;
+    /* A field line belongs half-way between the other field's lines. Both fields are repeated
+       downwards, so each keeps its own height: the even-row field covers rows 2k and 2k + 1,
+       the odd-row field 2k + 1 and 2k + 2. (Repeating one field up and the other down put both
+       on the same pairs of rows, and 480i pictures, drawn half a line apart, jumped by half a
+       line every field.) */
     for(unsigned y = 0; y < h; ++y) {
-        unsigned source = (y & 1u) == parity ? y :
-                          (parity ? (y + 1u < h ? y + 1u : y - 1u) : y - 1u);
+        unsigned source = (y & 1u) == parity ? y : (y ? y - 1u : 1u);
         memcpy(d + (size_t)y*pitch, s + (size_t)source*pitch, pitch);
     }
 }
@@ -84,11 +88,11 @@ static unsigned pixel_sad(const uint8_t *a, const uint8_t *b, unsigned bpp)
 
 void pcfx_interlace_present(PCFXInterlaceState *state, void *dst, const void *src,
                             size_t pitch, unsigned h, unsigned bpp,
-                            int odd, PCFXInterlaceMode mode)
+                            int row, int odd, PCFXInterlaceMode mode)
 {
     const uint8_t *s = src;
     uint8_t *d = dst;
-    unsigned parity = odd ? 0u : 1u;
+    const unsigned parity = row ? 1u : 0u;      /* the rows the newest field is on */
     unsigned width;
     if(!state || !s || !d || s == d || !pitch || h < 2u || (h & 1u) ||
        (bpp != 2 && bpp != 4) || pitch % bpp || pitch != state->pitch_bytes ||
@@ -96,15 +100,16 @@ void pcfx_interlace_present(PCFXInterlaceState *state, void *dst, const void *sr
     width = (unsigned)(pitch / bpp);
 
     if(mode == PCFX_INTERLACE_PAIR_LOCK) {
-        /* The PC-FX paired-player changes source pictures on ODD fields.
-           Never combine an old even field with a new odd field. Require
-           odd -> even, and publish only after the latter completes. */
-        if(parity == 0u) {
-            for(unsigned y=0;y<h;y+=2u)
+        /* A pair is an odd field (the first in time, C6261 2.6) and the even
+           field after it: the PC-FX paired-player changes source pictures on
+           odd fields. Never combine an old even field with a new odd field;
+           publish only after the even field completes the pair. */
+        if(odd) {
+            for(unsigned y=parity;y<h;y+=2u)
                 memcpy(state->pair_pending+(size_t)y*pitch,s+(size_t)y*pitch,pitch);
             state->pair_mask = 1u;
         } else if(state->pair_mask == 1u) {
-            for(unsigned y=1;y<h;y+=2u)
+            for(unsigned y=parity;y<h;y+=2u)
                 memcpy(state->pair_pending+(size_t)y*pitch,s+(size_t)y*pitch,pitch);
             memcpy(state->pair_complete,state->pair_pending,pitch*h);
             state->pair_valid=1u;
@@ -113,10 +118,10 @@ void pcfx_interlace_present(PCFXInterlaceState *state, void *dst, const void *sr
         /* When pairing is not yet ready, hold the last *complete* pair.
            Before the first pair, bob rather than display black odd rows. */
         if(state->pair_valid) memcpy(d,state->pair_complete,pitch*h);
-        else pcfx_bob_field(d,s,pitch,h,odd);
+        else pcfx_bob_field(d,s,pitch,h,row);
     }
     else if(mode == PCFX_INTERLACE_WEAVE) memcpy(d, s, pitch*h);
-    else if(mode == PCFX_INTERLACE_BOB) pcfx_bob_field(d, s, pitch, h, odd);
+    else if(mode == PCFX_INTERLACE_BOB) pcfx_bob_field(d, s, pitch, h, row);
     else if(mode == PCFX_INTERLACE_RAW) {
         for(unsigned y=0; y<h; ++y) {
             uint8_t *out = d + (size_t)y*pitch;
@@ -158,8 +163,9 @@ void pcfx_interlace_present(PCFXInterlaceState *state, void *dst, const void *sr
                 if(moving) {
                     for(unsigned fy=block_y; fy<end_y; ++fy) {
                         unsigned out_y = 2u*fy+(parity^1u);
-                        unsigned source_y = 2u*fy+parity;
-                        /* Bob missing lines from newest field only. */
+                        unsigned source_y = out_y ? out_y - 1u : 1u;
+                        /* Bob missing lines from the newest field only, from the line above as
+                           pcfx_bob_field does, so a moving block keeps the field's height. */
                         memcpy(d + (size_t)out_y*pitch + (size_t)block_x*bpp,
                                s + (size_t)source_y*pitch + (size_t)block_x*bpp,
                                (end_x-block_x)*bpp);

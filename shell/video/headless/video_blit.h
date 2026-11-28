@@ -29,6 +29,9 @@ void pcfx_headless_video_set_interlaced(int interlaced);
 /* Last actually mixed field, not next-field TETSU status at vertical rollover. */
 void pcfx_headless_video_note_field(int odd);
 int pcfx_headless_video_last_field_is_odd(void);
+/* Interlaced: the framebuffer rows (0 even, 1 odd) a field's lines go to, and those of the last mixed field. */
+int pcfx_headless_video_field_row(int odd);
+int pcfx_headless_video_last_field_row(void);
 int pcfx_headless_video_is_interlaced(void);
 void pcfx_headless_video_set_display_width(int width);
 /* Output: 0=auto native dots with mixed-clock preservation (default),
@@ -38,7 +41,7 @@ int pcfx_headless_video_get_width_mode(void);
 /* Approximate bandwidth filter, presentation only. Raw mixer stays untouched. */
 void pcfx_headless_video_set_analog_mode(int mode);
 int pcfx_headless_video_get_analog_mode(void);
-/* +0.5 field-line spacing for the even interlaced field. */
+/* +0.5 field-line spacing for the field on the lower rows (the odd field). */
 int pcfx_headless_video_field_half_line_offset(void);
 const MDFN_Pixel* pcfx_headless_video_raw_pixels(int* width, int* height, int* pitch_pixels);
 const MDFN_Pixel* pcfx_headless_video_pixels(int* width, int* height, int* pitch_pixels);

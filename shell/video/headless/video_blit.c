@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 #include "video_blit.h"
 #include "pcfx_dotwidth.h"
 
@@ -76,14 +77,28 @@ void pcfx_headless_video_note_field(int odd)
     last_mixed_odd = !!odd;
 }
 
+/* The framebuffer rows (0 = even, 1 = odd) an interlaced field's lines are mixed into: the odd field on the odd (lower) rows, as
+   Mednafen does, unless PCFXEMU_ODD_FIELD_TOP=1 (king.c, DrawActive). */
+int pcfx_headless_video_field_row(int odd)
+{
+    static int odd_top = -1;
+    if(odd_top < 0)
+    {
+        const char* e = getenv("PCFXEMU_ODD_FIELD_TOP");
+        odd_top = e && *e == '1';
+    }
+    return (!!odd) ^ odd_top;
+}
+
 int pcfx_headless_video_last_field_is_odd(void) { return last_mixed_odd; }
+int pcfx_headless_video_last_field_row(void) { return pcfx_headless_video_field_row(last_mixed_odd); }
 int pcfx_headless_video_is_interlaced(void) { return active_interlaced; }
 /* A frame buffer cannot encode NTSC equalisation/serration sync pulses.
-   This exposes the documented field half-line offset to an analog waveform
+   This exposes the field half-line offset (the field on the lower rows) to an analog waveform
    exporter without pretending that the PNG or SDL texture contains sync. */
 int pcfx_headless_video_field_half_line_offset(void)
 {
-    return active_interlaced && !last_mixed_odd ? 1 : 0;
+    return active_interlaced && pcfx_headless_video_last_field_row() ? 1 : 0;
 }
 
 void pcfx_headless_video_set_full_width(int fxga_active)

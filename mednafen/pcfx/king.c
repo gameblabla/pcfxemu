@@ -5050,10 +5050,13 @@ static void MixLayers(void)
     MDFN_Pixel *target;
     uint32 BPC_Cache = (LAYER_NONE << 28); // Backmost pixel color(cache)
 #ifdef PCFX_HEADLESS
-        /* C6261 section 2.6: odd field first, even field vertically offset.
-           Weave *different* decoded field lines, never copy/scale the prior field. */
+        /* Weave *different* decoded field lines, never copy/scale the prior field. Which field's lines lie lower: Mednafen's
+           ((raster - 22) * 2 + odd_field: the odd field, SR bit 14 set, on the lower lines), which interlaced software is written for
+           (FE_game's 480i renderer and stills rasterise the odd field half a line lower; with the odd field on top every pair of lines
+           showed swapped). C6261 2.6 says the odd field comes first in time; it does not settle the position.
+           PCFXEMU_ODD_FIELD_TOP=1 puts the odd field on the upper lines instead (for comparisons with a console). */
         if(fx_vce.active_picture_mode & 0x2u)
-          target = pXBuf + internal_pitch * (2u * (fx_vce.raster_counter - 22u) + (fx_vce.odd_field ? 0u : 1u));
+          target = pXBuf + internal_pitch * (2u * (fx_vce.raster_counter - 22u) + pcfx_headless_video_field_row(fx_vce.odd_field));
         else
 #endif
           target = pXBuf + internal_pitch * (fx_vce.raster_counter - 22u);
