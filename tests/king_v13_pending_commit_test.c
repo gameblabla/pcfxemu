@@ -39,20 +39,19 @@ int main(void)
  assert(king->KRAM[0][33] == 0x2222 && king->KRAM[1][33] == 0xFACE);
  /* The slot scheduler routes the microprogram half by KRAM address bit 17 (DIAG7 K2: a bank-A microprogram never slows
   * writes to bank B).  `bank` is the K-BUS page, `mbank` the address bit. */
- king_kram_write_mapped = 1;		/* mapped path: the original 4-grant model */
  king->MPROGControl = 1;
  king->priority = 1;
  memset(king->MPROGData, 0xff, sizeof(king->MPROGData));
  for(int i=0;i<4;i++) king->MPROGData[i]=0;
- HPhase=HPHASE_ACTIVE;
- HPhaseCounter=1024;
- fx_vce.in_hblank=0;
+ HPhase=HPHASE_HBLANK_PART4;		/* the BG fetch starts now (KING_FETCH_LEAD before the picture) */
+ HPhaseCounter=KING_FETCH_LEAD;
+ fx_vce.in_hblank=1;
  fx_vce.raster_counter=100;
- assert(KING_KBusGrantDeadline(100,100,0,4,0) == 132);
- assert(KING_KBusGrantDeadline(100,100,0,4,1) == 116);
- king_kram_write_mapped = 0;		/* OUT.H path: one grant + 8 clocks of recovery */
- assert(KING_KRAMSlotDrainDeadline(100,100,0,0) == 124);
- assert(KING_KRAMSlotDrainDeadline(100,100,0,1) == 108);
+ assert(KING_KBusGrantDeadline(100,100,0,4,0,false) == 132);
+ assert(KING_KBusGrantDeadline(100,100,0,4,1,false) == 116);
+ /* a CPU write: one grant + 8 clocks of recovery */
+ assert(KING_KRAMSlotDrainDeadline(100,100,0,0,false) == 128);
+ assert(KING_KRAMSlotDrainDeadline(100,100,0,1,false) == 112);
  puts("PASS v13: retirement visibility, prior-write timestamp, bank isolation");
  return 0;
 }

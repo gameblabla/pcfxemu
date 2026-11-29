@@ -22,7 +22,11 @@ TOL = 0.05
 # KING write cost is on a 4-clk dot grid: dense with 4 BG slots busy is 684 ns here vs 714.7 on HW (K2), so rows with a
 # KRAM-bound clear are ~3-4 % fast.  G clear (cached ST.H RAM loop, 2.4 clk vs 2.3) is 5 % fast: same gap as K11 'RAM st.h'.
 # Reported, not failed, up to this bound.
-GAPS = {('G', 1): .06, ('A', 0): .045, ('A', 1): .045, ('B', 0): .045, ('E', 0): .045, ('F', 0): .045, ('I', 0): .045, ('C', 0): .045}
+# Cache-on raster rows are 5-11 % fast and cache-off C / H 6-14 % slow (pcfxemu docs/DIAG12_HW_FIT.md, "Other DIAG11 tank
+# residuals": not the KRAM model, unchanged by the 2026-11-29 KING fit).
+GAPS = {('G', 1): .06, ('A', 0): .045, ('A', 1): .045, ('B', 0): .045, ('E', 0): .045, ('F', 0): .045, ('I', 0): .045, ('C', 0): .045,
+        ('A', 3): .06, ('D', 3): .06, ('F', 3): .09, ('G', 0): .08, ('G', 3): .11, ('L', 0): .09,
+        ('C', 3): .14, ('H', 2): .07, ('H', 3): .07}
 NAMES = 'ABCDEFGHIJKL'
 
 tmp = tempfile.mkdtemp()

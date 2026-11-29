@@ -10,18 +10,19 @@ static uint8 MDFN_FASTCALL port_rbyte(v810_timestamp_t *timestamp, uint32 A)
  }
  else if(A >= 0x300 && A <= 0x3FF) // FXVCE
  {
-  (*timestamp) += 4;
+  (*timestamp) += KING_IOBusRead(*timestamp, A);
+  KING_Update(*timestamp);        /* the raster counter and blanking flag as of this read */
   return(FXVCE_Read16(A));
  }
  else if(A >= 0x400 && A <= 0x5FF) // 0x400-0x4FF: VDC-A ; 0x500-0x5FF: VDC-B
  {
-  (*timestamp) += 4;
+  (*timestamp) += KING_IOBusRead(*timestamp, A);
   return(VDC_Read16(fx_vdc_chips[(A >> 8) & 0x1], (A & 4) >> 2, false));
  }
  else if(A >= 0x600 && A <= 0x6FF)
  {
   uint8 v;
-  (*timestamp) += 4;
+  (*timestamp) += KING_IOBusRead(*timestamp, A);
   (*timestamp) += KING_KRAMReadWaitCycles(*timestamp, A);
   v = KING_Read8((*timestamp), A);
   (*timestamp) += KING_DMAWedgeStallCycles();
@@ -43,7 +44,13 @@ static uint8 MDFN_FASTCALL port_rbyte(v810_timestamp_t *timestamp, uint32 A)
    case 0x80: return(BackupControl);
    case 0x00: return(Last_VDC_AR[0]);
    case 0x40: return(Last_VDC_AR[1]);
+   case 0xC0: return(0x0001);      /* gate array version: a console reads 0001 (FE_game KRAM lab page 3) */
   }
+ }
+ else if(A >= 0xd00 && A <= 0xDFF) // system board: 0x0D00 DRAM refresh mask (reads 0), 0x0D40 I/O wait states
+ {
+  if((A & 0xC0) == 0x40) return(KING_SysWaitStatesRead());
+  return(0);
  }
  else if(A >= 0xe00 && A <= 0xeff)
  {
@@ -69,23 +76,25 @@ static uint16 MDFN_FASTCALL port_rhword(v810_timestamp_t *timestamp, uint32 A)
 {
  if(A <= 0x0FF)
   return(FXINPUT_Read16(A, (*timestamp)));
- else if(A >= 0x100 && A <= 0x3FF) // SOUNDBOX dummy
+ else if(A >= 0x100 && A <= 0x2FF) // SOUNDBOX dummy
  {
   (*timestamp) += 4;
-  if(A >= 0x300)
-  {
-	return(FXVCE_Read16(A));
-  }
+ }
+ else if(A >= 0x300 && A <= 0x3FF) // FXVCE
+ {
+  (*timestamp) += KING_IOBusRead(*timestamp, A);
+  KING_Update(*timestamp);        /* the raster counter and blanking flag as of this read */
+  return(FXVCE_Read16(A));
  }
  else if(A >= 0x400 && A <= 0x5FF) // 0x400-0x4FF: VDC-A ; 0x500-0x5FF: VDC-B
  {
-  (*timestamp) += 4;
+  (*timestamp) += KING_IOBusRead(*timestamp, A);
   return(VDC_Read16(fx_vdc_chips[(A >> 8) & 0x1], (A & 4) >> 2, false));
  }
  else if(A >= 0x600 && A <= 0x6FF)
  {
   uint16 v;
-  (*timestamp) += 4;
+  (*timestamp) += KING_IOBusRead(*timestamp, A);
   (*timestamp) += KING_KRAMReadWaitCycles(*timestamp, A);
   v = KING_Read16((*timestamp), A);
   (*timestamp) += KING_DMAWedgeStallCycles();
@@ -104,7 +113,13 @@ static uint16 MDFN_FASTCALL port_rhword(v810_timestamp_t *timestamp, uint32 A)
    case 0x80: return(BackupControl);
    case 0x00: return(Last_VDC_AR[0]);
    case 0x40: return(Last_VDC_AR[1]);
+   case 0xC0: return(0x0001);      /* gate array version: a console reads 0001 (FE_game KRAM lab page 3) */
   }
+ }
+ else if(A >= 0xd00 && A <= 0xDFF) // system board: 0x0D00 DRAM refresh mask (reads 0), 0x0D40 I/O wait states
+ {
+  if((A & 0xC0) == 0x40) return(KING_SysWaitStatesRead());
+  return(0);
  }
  else if(A >= 0xe00 && A <= 0xeff)
  {
@@ -142,13 +157,12 @@ static void MDFN_FASTCALL port_wbyte(v810_timestamp_t *timestamp, uint32 A, uint
   }
   else if(A >= 0x300 && A <= 0x3FF) // FXVCE
   {
-   (*timestamp) += 2;
-   (*timestamp) += KING_VCEWriteWaitCycles(*timestamp);
+   (*timestamp) += KING_IOBusWrite(*timestamp, A);
    FXVCE_Write16(A, V);
   }
   else if(A >= 0x400 && A <= 0x5FF) // 0x400-0x4FF: VDC-A ; 0x500-0x5FF: VDC-B
   {
-   (*timestamp) += 2;
+   (*timestamp) += KING_IOBusWrite(*timestamp, A);
 
    if(!(A & 4))
     Last_VDC_AR[(A >> 8) & 0x1] = V;
@@ -159,10 +173,11 @@ static void MDFN_FASTCALL port_wbyte(v810_timestamp_t *timestamp, uint32 A, uint
   }
   else if(A >= 0x600 && A <= 0x6FF)
   {
-   uint32 wait;
-   (*timestamp) += KING_IsKRAMDataWrite(A) ? 0 : 2;   /* KRAM data writes are posted into the latch (K18) */
-   wait = KING_KRAMWriteWaitCycles(*timestamp, A);
-   (*timestamp) += wait;
+   /* a KRAM data word goes through the latch; anything else is a plain write cycle (see KING_IOBusWrite) */
+   if(KING_IsKRAMDataWrite(A))
+    (*timestamp) += KING_KRAMWriteWaitCycles(*timestamp, A);
+   else
+    (*timestamp) += KING_IOBusWrite(*timestamp, A);
    KING_Write8((*timestamp), A, V);
   }
   else if(A >= 0x700 && A <= 0x7FF)
@@ -183,6 +198,10 @@ static void MDFN_FASTCALL port_wbyte(v810_timestamp_t *timestamp, uint32 A, uint
     default:   FXDBG("Port 8-bit write: %08x %02x", A, V);
                break;
    }
+  }
+  else if(A >= 0xd00 && A <= 0xdff)
+  {
+   if((A & 0xC0) == 0x40) KING_SysWaitStatesWrite(V);
   }
   else if(A >= 0xe00 && A <= 0xeff)
   {
@@ -214,13 +233,12 @@ static void MDFN_FASTCALL port_whword(v810_timestamp_t *timestamp, uint32 A, uin
   }
   else if(A >= 0x300 && A <= 0x3FF)
   {
-   (*timestamp) += 2;
-   (*timestamp) += KING_VCEWriteWaitCycles(*timestamp);
+   (*timestamp) += KING_IOBusWrite(*timestamp, A);
    FXVCE_Write16(A, V);
   }
   else if(A >= 0x400 && A <= 0x5FF) // 0x400-0x4FF: VDC-A ; 0x500-0x5FF: VDC-B
   {
-   (*timestamp) += 2;
+   (*timestamp) += KING_IOBusWrite(*timestamp, A);
 
    if(!(A & 4))
     Last_VDC_AR[(A >> 8) & 0x1] = V;
@@ -231,10 +249,11 @@ static void MDFN_FASTCALL port_whword(v810_timestamp_t *timestamp, uint32 A, uin
   }
   else if(A >= 0x600 && A <= 0x6FF)
   {
-   uint32 wait;
-   (*timestamp) += KING_IsKRAMDataWrite(A) ? 0 : 2;   /* KRAM data writes are posted into the latch (K18) */
-   wait = KING_KRAMWriteWaitCycles(*timestamp, A);
-   (*timestamp) += wait;
+   /* a KRAM data word goes through the latch; anything else is a plain write cycle (see KING_IOBusWrite) */
+   if(KING_IsKRAMDataWrite(A))
+    (*timestamp) += KING_KRAMWriteWaitCycles(*timestamp, A);
+   else
+    (*timestamp) += KING_IOBusWrite(*timestamp, A);
    KING_Write16((*timestamp), A, V);
   }
   else if(A >= 0x700 && A <= 0x7FF)
@@ -252,6 +271,10 @@ static void MDFN_FASTCALL port_whword(v810_timestamp_t *timestamp, uint32 A, uin
     default:   FXDBG("Port 16-bit write: %08x %04x", A, V);
 	       break;
    }
+  }
+  else if(A >= 0xd00 && A <= 0xdff)
+  {
+   if((A & 0xC0) == 0x40) KING_SysWaitStatesWrite(V);
   }
   else if(A >= 0xe00 && A <= 0xeff)
   { 

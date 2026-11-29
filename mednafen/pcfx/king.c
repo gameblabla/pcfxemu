@@ -663,7 +663,11 @@ typedef struct
 	uint16 MPROGData[0x10];
 	v810_timestamp_t KRAMWriteBusyUntil;
 	v810_timestamp_t KRAMReadBusyUntil;   /* DIAG7: consecutive KRAM reads are >= 16 clk apart */
-	v810_timestamp_t VCEWriteBusyUntil;   /* DIAG7: a HuC6261 register write keeps the VCE port busy ~6 clk */
+	v810_timestamp_t IOBusBusyUntil;      /* the video chips' I/O bus: end of the last queued write cycle */
+	v810_timestamp_t IOBusPrevUntil;      /* end of the one queued before it (a 2-entry write queue) */
+	v810_timestamp_t KRAMWriteIssued;     /* when the CPU issued its last KRAM data write */
+	uint8 IOSinceKRAMWrite;               /* another I/O access since then */
+	uint8 SysWaitStates;                  /* system board 0x0D40 bits 0-1: I/O wait states */
         /* v13: optional single-entry posted CPU KRAM write: address and data
          * remain invisible to KRAM consumers until the modeled drain time. */
         uint8 KRAMWritePending;
@@ -1507,7 +1511,9 @@ void KING_EndFrame(v810_timestamp_t timestamp)
  /* CPU/device timestamps restart at zero for the next field.  Keep only the
   * outstanding portion of the posted-write drain across that rebase. */
  if(king->KRAMReadBusyUntil > timestamp) king->KRAMReadBusyUntil -= timestamp; else king->KRAMReadBusyUntil = 0;
- if(king->VCEWriteBusyUntil > timestamp) king->VCEWriteBusyUntil -= timestamp; else king->VCEWriteBusyUntil = 0;
+ if(king->IOBusBusyUntil > timestamp) king->IOBusBusyUntil -= timestamp; else king->IOBusBusyUntil = 0;
+ if(king->IOBusPrevUntil > timestamp) king->IOBusPrevUntil -= timestamp; else king->IOBusPrevUntil = 0;
+ king->KRAMWriteIssued = king->KRAMWriteIssued > timestamp ? king->KRAMWriteIssued - timestamp : 0;
  if(king->KRAMWriteBusyUntil > timestamp)
   king->KRAMWriteBusyUntil -= timestamp;
  else
@@ -1646,15 +1652,10 @@ static unsigned KING_KBusPriority(unsigned source, bool hblank)
  return 0;
 }
 
+static bool KING_BGFetchAt(unsigned mbank, uint32 t, bool *grant);
 static bool KING_KBusBGAt(unsigned bank, uint32 when, uint32 origin)
 {
- if(HPhase != HPHASE_ACTIVE || fx_vce.in_hblank || !(king->MPROGControl & 1u)) return false;
- const uint32 remaining = HPhaseCounter > 0 ? (uint32)HPhaseCounter : 0;
- if(when < origin || when - origin >= remaining) return false;
- const uint32 elapsed = HPhaseCounter <= 1024 ? 1024u - (uint32)HPhaseCounter : 0;
- const unsigned slot = ((elapsed + when - origin) / 4u) & 7u;
- const uint16 mp = king->MPROGData[(bank & 1u) * 8u + slot];
- return !(mp & 0x100u) && ((king->priority >> (((mp >> 6) & 3u) * 3u)) & 7u);
+ return when >= origin && KING_BGFetchAt(bank, when - origin, NULL);
 }
 
 /* v16: grant reservations carry an optional SCSI-word token. If a later
@@ -2952,96 +2953,143 @@ static void kbt_report(unsigned long long frames)
 #endif
 
 
-/* HuC6272 §§3.1–3.2: one CPU write latch; a new write waits until the
- * previous one drains. This is now the sole timing path.
- * Source-defined request categories are tracked below; exact silicon phase
- * and request-to-grant latency are not in the manual. */
-/* CPU KRAM write timing, measured on a real console (DIAG12 K18, 2026-11-13, StarSoldier3D hwtests/18.png; supersedes the
- * DIAG7/DIAG9 K1/K2/K11/K12 photos, which read exactly 1.5x slower for the same kernels):
- *   - a write occupies KING's one-entry latch for 8 clk (no BG fetch / vblank / the bank the BG does not read: 378 ns
- *     dense, any address increment 1..512), and the CPU side of OUT.H / ST.H costs what a RAM st.h costs (K18 KN vs RM
- *     with 8..64 ALU instructions between writes: equal);
- *   - under StarSoldier3D's stage-1 microprogram (BG1+BG2 CG in bank A, 8 ROTATE in bank B, every slot of both banks
- *     busy) a dense write costs 1606 ns in the active display, either bank: writes get through in the horizontal blank
- *     (BG fetch keeps its pattern KING_BG_TAIL_CLK past the 1024-clk picture) plus one CPU grant every
- *     KING_CPU_GRANT_DOTS dots of a fully busy line (FITTED: K18 'write + k ALU' 1699/1961/2992/4937/7158 ns for
- *     k = 4..64 needs ~4 extra writes per line whatever k is; the hblank-only model gave 1964..12667). */
-#define KING_BG_TAIL_CLK	60
-#define KING_CPU_GRANT_DOTS	64
-#define KING_KRAM_LATCH_RECOVERY 4	/* after the grant dot (4 clk): 8 clk per write */
+/* HuC6272 §§3.1–3.2: one CPU write latch; a new write waits until the previous one drains.
+ *
+ * Measured on a real console (FE_game KRAM lab, pages 1, 2 and 4, 2026-11-29, FE_game/hw_results; this supersedes DIAG12
+ * K18's 8-clk latch: the same console session read 566 ns dense in the vertical blank, as DIAG7/DIAG9/DIAG11 did):
+ *   - a write holds the latch 12 clk (566 ns dense with no fetch, in the vertical blank, or into the bank no BG reads);
+ *   - KING fetches a line's BG data for KING_FETCH_CLK clocks starting KING_FETCH_LEAD clocks before the active picture
+ *     (page 2: 24 words started d ticks after the raster counter changes all wait for one window, 233 clk before to
+ *     102 clk after the change; the active picture starts 255 clk after it).  With every slot of the bank busy (a 64K BG,
+ *     or 8 ROTATE slots) a write gets through only outside that period: 'A act' 2289 ns = 333 clk free per 1365-clk line
+ *     / 12 clk, '24 words' at every d fall on the same window, KRAM reads 70.5 clk (16.8 x 1365 / 333);
+ *   - one exception, FITTED: a write the CPU issued KING_SPACED_WRITE_CLK or more after its previous KRAM write, with no
+ *     other I/O access between, also gets one grant every KING_CPU_GRANT_DOTS dots of the busy period ('write + 16 / 32
+ *     adds' 2990 / 4940 ns need ~3.6 extra writes per line, of which the I/O write queue gives ~2; dense writes, 'write +
+ *     8 adds', a write right behind a seek or a register write, the map's upload loop and page 2's bursts get none).
+ *     Why is not known;
+ *   - the write's bus cycle is held until the latch takes the word, then completes like any I/O write (IOBUS_WRITE_CLK). */
+#define KING_LINE_CLK            1365
+#define KING_FETCH_LEAD          73
+#define KING_FETCH_CLK           1032
+#define KING_COUNTER_DELAY       38    /* the raster counter (and KING's raster IRQ) change this long after the hblank starts */
+#define KING_CPU_GRANT_DOTS      160
+#define KING_SPACED_WRITE_CLK    14
+#define KING_KRAM_LATCH_RECOVERY 8     /* after the grant dot (4 clk): 12 clk per write */
+#define IOBUS_WRITE_CLK          6     /* see KING_IOBusWrite */
+#define IOBUS_ISSUE_CLK          0
+
+/* Clocks since the active picture of the current line started (0..1364), and since the raster counter last changed. */
+static uint32 KING_LinePos(void)
+{
+ const uint32 hc = HPhaseCounter > 0 ? (uint32)HPhaseCounter : 0u;
+ const uint32 part4 = fx_vce.dot_clock ? 120u + (uint32)vdc_hsync_phase_ticks : 128u;
+ switch(HPhase)
+ {
+  case HPHASE_ACTIVE: return hc <= 1024u ? 1024u - hc : 0u;
+  case HPHASE_HBLANK_PART1: return 1072u + KING_COUNTER_DELAY - (hc <= 48u + KING_COUNTER_DELAY ? hc : 48u + KING_COUNTER_DELAY);
+  case HPHASE_HBLANK_PART3: return KING_LINE_CLK - part4 - (hc <= KING_LINE_CLK - 1072u - KING_COUNTER_DELAY - part4 ? hc : 0u);
+  default: return KING_LINE_CLK - (hc <= part4 ? hc : part4);
+ }
+}
+
+/* Is the BG fetch using bank-half `mbank`'s slot `t` clocks from now?  *grant: the fitted CPU grant dot. */
+static bool KING_BGFetchAt(unsigned mbank, uint32 t, bool *grant)
+{
+ if(grant) *grant = false;
+ if(!(king->MPROGControl & 1u)) return false;
+ const uint32 pos0 = KING_LinePos();
+ const uint32 since_counter = (pos0 + KING_LINE_CLK - 1072u - KING_COUNTER_DELAY) % KING_LINE_CLK;
+ const uint32 line = fx_vce.raster_counter + (since_counter + t) / KING_LINE_CLK;
+ if(line < 22 || line >= 262) return false;
+ const uint32 fp = (pos0 + t + KING_FETCH_LEAD) % KING_LINE_CLK;
+ if(fp >= KING_FETCH_CLK) return false;
+ const uint16 mp = king->MPROGData[(mbank & 1u) * 8u + ((fp / 4u) & 7u)];
+ if(mp & 0x100u) return false;
+ if(!((king->priority >> (((mp >> 6) & 3u) * 3u)) & 7u)) return false;
+ if(grant) *grant = (fp / 4u) % KING_CPU_GRANT_DOTS == KING_CPU_GRANT_DOTS - 1u;
+ return true;
+}
 
 static v810_timestamp_t KING_KBusGrantDeadline(v810_timestamp_t accepted,
                                                v810_timestamp_t now,
                                                unsigned bank, unsigned required_grants,
-                                               unsigned mbank)
+                                               unsigned mbank, bool spaced)
 {
- /* Each KING dot lasts four V810 clocks. Estimate completion after four
-  * grantable KING dots. HPhaseCounter is the remaining active-picture
-  * clock count at `now`, as updated by KING_Update(). */
- /* DIAG7 K2 (real console): BG fetch only steals KRAM bus slots in the ACTIVE display lines (raster 22..261): a
-  * write in blanking costs the same as with no microprogram at all, and a microprogram in bank A never slows writes to
-  * bank B (bank = KRAM address bit 17, which is also what picks the microprogram half).  Both were missing before. */
- const bool active = HPhase == HPHASE_ACTIVE && !fx_vce.in_hblank &&
-                     fx_vce.raster_counter >= 22 && fx_vce.raster_counter < 262;
- const uint32 remaining = active && HPhaseCounter > 0 ? (uint32)HPhaseCounter : 0u;
- const uint32 elapsed = active && remaining <= 1024u ? 1024u - remaining : 0u;
- const uint32 start = (uint32)(accepted - now);
- uint32 delta = start;
+ /* A free KING dot (4 clk) on the fetch grid: the bank's slot is not fetching for a visible BG (DIAG7 K2: none in the
+  * vertical blank, a microprogram half never slows the other bank) and no peripheral holds it. */
+ const uint32 fp = (KING_LinePos() + KING_FETCH_LEAD) % KING_LINE_CLK;    /* the dot grid starts with the fetch period */
+ uint32 delta = (uint32)(accepted - now);
  unsigned grants = 0;
- /* Advance to a KING-dot boundary on the current active-line clock grid.
-  * Outside active video no BG fetch slots are reserved in this model. */
- if(active && (king->MPROGControl & 1u))
-  delta += (4u - ((elapsed + start) & 3u)) & 3u;
- /* else: outside the active picture there is no slot grid to align to (the old (start & 3) alignment was relative to
-  * the write's own timestamp and added ~1.5 clocks of phase noise; K2 blanking = 566.7 ns on hardware). */
- for(unsigned guard = 0; guard < 512 && grants < required_grants; guard++, delta += 4)
+ if(king->MPROGControl & 1u)
+  delta += (4u - ((fp + delta) & 3u)) & 3u;
+ for(unsigned guard = 0; guard < 1024 && grants < required_grants; guard++, delta += 4)
  {
-  bool bg_request = false;
-  if(active && delta < remaining + KING_BG_TAIL_CLK && (king->MPROGControl & 1u))
-  {
-   const unsigned slot = ((elapsed + delta) / 4u) & 7u;
-   const uint16 mp = king->MPROGData[(mbank & 1u) * 8u + slot];
-   if(!(mp & 0x100u))
-   {
-    const unsigned bg = (mp >> 6) & 3u;
-    bg_request = ((king->priority >> (bg * 3u)) & 7u) != 0;
-   }
-   if(bg_request && ((elapsed + delta) / 4u) % KING_CPU_GRANT_DOTS == KING_CPU_GRANT_DOTS - 1u)
-    bg_request = false;
-  }
-  if(!bg_request)
-  {
-   const uint32 grant_time = now + delta;
-   const unsigned i = (grant_time / 4u) & (KING_KBUS_SLOTS - 1u);
-   const bool peripheral = king->KBusSlotSource[bank & 1u][i] &&
-      king->KBusSlotTime[bank & 1u][i] == grant_time;
-   if(!peripheral) grants++;
-  }
+  bool grant_dot;
+  if(KING_BGFetchAt(mbank, delta, &grant_dot) && !(spaced && grant_dot)) continue;
+  const uint32 grant_time = now + delta;
+  const unsigned i = (grant_time / 4u) & (KING_KBUS_SLOTS - 1u);
+  const bool peripheral = king->KBusSlotSource[bank & 1u][i] && king->KBusSlotTime[bank & 1u][i] == grant_time;
+  if(!peripheral) grants++;
  }
  /* Last grant consumes the dot interval, not merely its leading edge. */
  return now + delta;
 }
 
-/* Set by the memory-mapped (ST.B/ST.H/ST.W to 0xBC000000) store path: same cost as OUT (DIAG9 K11/K12, DIAG12 K18). */
-int king_kram_write_mapped;
-
 /* A KRAM write enters KING's input latch and releases the CPU while that halfword drains; a second write before then
  * holds the CPU in WAIT until the latch is free. */
 static v810_timestamp_t KING_KRAMSlotDrainDeadline(v810_timestamp_t accepted,
-                                                      v810_timestamp_t now, unsigned bank, unsigned mbank)
+                                                      v810_timestamp_t now, unsigned bank, unsigned mbank, bool spaced)
 {
- return KING_KBusGrantDeadline(accepted, now, bank, 1, mbank) + KING_KRAM_LATCH_RECOVERY;
+ return KING_KBusGrantDeadline(accepted, now, bank, 1, mbank, spaced) + KING_KRAM_LATCH_RECOVERY;
 }
 
-/* DIAG7 K3 (VW;VW = 565.4 ns for two writes, KW;VW = VW;KW = 567.4 ns = fully overlapped): the VCE port is its own
- * device, busy ~6 clk (282.7 ns) per posted register write, independent of the KRAM latch. */
-uint32 KING_VCEWriteWaitCycles(const v810_timestamp_t timestamp)
+/* The I/O bus to the video chips (TETSU 0x300, VDC 0x400/0x500, KING 0x600, and their 0xA0000000.. windows), measured on a
+ * console (FE_game KRAM lab pages 3-5, 2026-11-29): a write is a 6-clk bus cycle, posted (the CPU pays 2 clk and goes on;
+ * the next access waits for the bus): selects back to back 6.0 clk each, a register select + data 12.1, a KRAM write
+ * address set (select, out.w = 2 cycles, select) 24.2, a KRAM word then 4 adds then that set 30.4.  A read waits for the
+ * bus and takes 4 clk more (TETSU / KING status 7.6 / 7.5 with the loop).  System board register 0x0D40 (I/O wait states,
+ * only bits 0-1 kept; the BIOS leaves 0, the fastest) adds that many clk to every cycle: KING reg 12.1 / 14.1 / 16.1 /
+ * 18.1, TETSU read 7.6 / 8.6 / 9.7 / 10.7, VDC select 6.0 / 7.1 / 8.1 / 9.1 for 0..3; a KRAM access hides it (it waits
+ * longer for KING anyway). */
+/* A write that is not a KRAM data word: room in the queue, then its cycle after the previous one.  A KING register
+ * access (data port, AR != 0x0E) is held while a CPU KRAM write is still in the latch (FE_game KRAM lab page 4: C6272_1
+ * says so for the write address, 0x0D; the console holds 0x38 too: 'a KRAM word, then a KING register' 90.8 clk under the
+ * map's fetch against 24.2 with none). */
+uint32 KING_IOBusWrite(const v810_timestamp_t timestamp, uint32 A)
 {
- uint32 wait = 0;
- if(king->VCEWriteBusyUntil > timestamp) wait = (uint32)(king->VCEWriteBusyUntil - timestamp);
- king->VCEWriteBusyUntil = timestamp + wait + 6;
- return wait;
+ const uint32 wait = king->IOBusPrevUntil > timestamp ? (uint32)(king->IOBusPrevUntil - timestamp) : 0u;
+ v810_timestamp_t start = timestamp + wait;
+ if(king->IOBusBusyUntil > start) start = king->IOBusBusyUntil;
+ if(A >= 0x600 && A <= 0x6FF && (A & 0x4) && king->AR != 0x0E)
+ {
+  KING_Update(timestamp);
+  if(king->KRAMWriteBusyUntil > start) start = king->KRAMWriteBusyUntil;
+ }
+ king->IOBusPrevUntil = king->IOBusBusyUntil;
+ king->IOBusBusyUntil = start + IOBUS_WRITE_CLK + king->SysWaitStates;
+ king->IOSinceKRAMWrite = 1;
+ return wait + IOBUS_ISSUE_CLK;
 }
+
+/* A read waits for every queued write (and, on KING's data port, for a pending KRAM write), then takes 4 clk. */
+uint32 KING_IOBusRead(const v810_timestamp_t timestamp, uint32 A)
+{
+ v810_timestamp_t start = king->IOBusBusyUntil > timestamp ? king->IOBusBusyUntil : timestamp;
+ if(A >= 0x600 && A <= 0x6FF && (A & 0x4) && king->AR != 0x0E)
+ {
+  KING_Update(timestamp);
+  if(king->KRAMWriteBusyUntil > start) start = king->KRAMWriteBusyUntil;
+ }
+ const uint32 cost = (uint32)(start - timestamp) + 4u + king->SysWaitStates;
+ king->IOBusPrevUntil = king->IOBusBusyUntil = timestamp + cost;
+ king->IOSinceKRAMWrite = 1;
+ return cost;
+}
+
+uint16 KING_SysWaitStatesRead(void) { return king->SysWaitStates; }
+void KING_SysWaitStatesWrite(uint16 V) { king->SysWaitStates = (uint8)(V & 3u); }
+
 
 static uint64_t kst_w[2][2], kst_wait[2][2];   /* [bank][active] */
 static void kst_dump(void)
@@ -3065,17 +3113,24 @@ uint32 KING_KRAMWriteWaitCycles(const v810_timestamp_t timestamp, uint32 A)
   return 0;
 
  KING_Update(timestamp);
- ready = king->KRAMWriteBusyUntil;
- if(ready > timestamp)
-  wait = (uint32)(ready - timestamp);
+ /* the CPU waits for room in the write queue; the word's bus cycle starts when the bus and the latch are free */
+ const bool spaced = !king->IOSinceKRAMWrite && timestamp >= king->KRAMWriteIssued + KING_SPACED_WRITE_CLK;
+ king->KRAMWriteIssued = timestamp;
+ king->IOSinceKRAMWrite = 0;
+ wait = king->IOBusPrevUntil > timestamp ? (uint32)(king->IOBusPrevUntil - timestamp) : 0u;
+ ready = timestamp + wait;
+ if(king->IOBusBusyUntil > ready) ready = king->IOBusBusyUntil;
+ if(king->KRAMWriteBusyUntil > ready) ready = king->KRAMWriteBusyUntil;
 
  {
   static int st=-1; if(st<0){ const char*e=getenv("PCFXEMU_KRAMW_STATS"); st=(e&&*e=='1'); if(st) atexit(kst_dump);} 
   if(st){ const unsigned b=(king->KRAMWA>>17)&1u; const unsigned a=(HPhase == HPHASE_ACTIVE && !fx_vce.in_hblank && fx_vce.raster_counter>=22 && fx_vce.raster_counter<262); kst_w[b][a]++; kst_wait[b][a]+=wait; if(kst_w[0][1]==3000000){ fprintf(stderr,"[KRAMW] MPROGControl %04x priority %04x bgmode %04x MPROG:", king->MPROGControl, king->priority, king->bgmode); for(int i=0;i<16;i++) fprintf(stderr," %03x", king->MPROGData[i]); fprintf(stderr,"\n"); } }
  }
- king->KRAMWriteBusyUntil = KING_KRAMSlotDrainDeadline(timestamp + wait, timestamp,
+ king->KRAMWriteBusyUntil = KING_KRAMSlotDrainDeadline(ready, timestamp,
                                                      KING_KRAMPage((king->KRAMWA >> 31) & 1u),
-                                                     (king->KRAMWA >> 17) & 1u);
+                                                     (king->KRAMWA >> 17) & 1u, spaced);
+ king->IOBusPrevUntil = king->IOBusBusyUntil;
+ king->IOBusBusyUntil = ready + IOBUS_WRITE_CLK + king->SysWaitStates;
 #ifdef V810_PROFILE
  kbt_write_count++;
  { unsigned b=kbt_source_bucket();
@@ -3122,7 +3177,7 @@ uint32 KING_KRAMWriteWaitCycles(const v810_timestamp_t timestamp, uint32 A)
  }
  if(fx_vce.in_hblank) kbt_hblank_writes++; else kbt_active_writes++;
 #endif
- return wait;
+ return wait + IOBUS_ISSUE_CLK;
 }
 
 /* HuC6272 §3.1.2: a CPU KRAM data read waits for an outstanding
@@ -3141,7 +3196,7 @@ uint32 KING_KRAMReadWaitCycles(v810_timestamp_t timestamp, uint32 A)
  /* DIAG7 K1/K3: back-to-back KRAM reads come 16.5 clk apart (773.5 ns dense; KR;KR 1537 ns) although each returns its
   * data to the CPU after ~12 clk (KR;KW = 24.3 clk = 12.1 + a 12.2 clk write). */
  king->KRAMReadBusyUntil = ready + 16;
- const v810_timestamp_t completed=KING_KBusGrantDeadline(ready,timestamp,bank,1,(king->KRAMRA >> 17) & 1u);
+ const v810_timestamp_t completed=KING_KBusGrantDeadline(ready,timestamp,bank,1,(king->KRAMRA >> 17) & 1u,false);
  const uint32 wait=(uint32)(completed-timestamp+1);
 #ifdef V810_PROFILE
  kbt_read_count++;
@@ -3333,9 +3388,9 @@ void KING_Write16(const v810_timestamp_t timestamp, uint32 A, uint16 V)
 
 			   KP_CPU_WR(page, king->KRAMWA & 0x3FFFF);
                            {
-                            /* KING_Update(timestamp) above has retired the
-                             * preceding latch if its WAIT has elapsed. */
-                            KING_CommitPendingKRAM(timestamp);
+                            /* the write queue can hand KING a word while the previous one still
+                             * waits for its grant: that one lands first, whatever its time */
+                            KING_CommitPendingKRAM(king->KRAMWritePendingAt);
                             king->KRAMWritePendingPage = (uint8)page;
                             king->KRAMWritePendingAddress = king->KRAMWA & 0x3FFFFu;
                             king->KRAMWritePendingValue = V;
@@ -5386,7 +5441,7 @@ static void MDFN_FASTCALL KING_RunGfx(int32 clocks)
                         for(uint_fast8_t chip = 0; chip < 2; chip++)
                          VDC_HSync(vdc_chips[chip], true);
 
-			HPhaseCounter += 48;
+			HPhaseCounter += 48 + KING_COUNTER_DELAY;
 			break;
 
     case HPHASE_HBLANK_PART3:
@@ -5451,9 +5506,9 @@ static void MDFN_FASTCALL KING_RunGfx(int32 clocks)
             // The adjustable VDC HSYNC edge is an uncalibrated alignment parameter.
 
 			if(fx_vce.dot_clock)
-			 HPhaseCounter += 173 - vdc_hsync_phase_ticks;
+			 HPhaseCounter += 173 - KING_COUNTER_DELAY - vdc_hsync_phase_ticks;
 			else
-			 HPhaseCounter += 165;
+			 HPhaseCounter += 165 - KING_COUNTER_DELAY;
 			break;
 
     case HPHASE_HBLANK_PART4:
@@ -5647,7 +5702,11 @@ int KING_StateAction(StateMem *sm, int load, int data_only)
   SFVARN(king->dma_cycle_counter, "dma_cycle_counter"),
   SFVARN(king->KRAMWriteBusyUntil, "KRAMWriteBusyUntil"),
   SFVARN(king->KRAMReadBusyUntil, "KRAMReadBusyUntil"),
-  SFVARN(king->VCEWriteBusyUntil, "VCEWriteBusyUntil"),
+  SFVARN(king->IOBusBusyUntil, "IOBusBusyUntil"),
+  SFVARN(king->IOBusPrevUntil, "IOBusPrevUntil"),
+  SFVARN(king->KRAMWriteIssued, "KRAMWriteIssued"),
+  SFVARN(king->IOSinceKRAMWrite, "IOSinceKRAMWrite"),
+  SFVARN(king->SysWaitStates, "SysWaitStates"),
   SFVARN(king->KRAMWritePending, "KRAMWritePending"),
   SFVARN(king->KRAMWritePendingPage, "KRAMWritePendingPage"),
   SFVARN(king->KRAMWritePendingAddress, "KRAMWritePendingAddress"),

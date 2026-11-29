@@ -1,4 +1,4 @@
-/* Opt-in KRAM grant scheduler invariants. Run against the actual KING source. */
+/* KRAM grant scheduler invariants (FE_game KRAM lab, 2026-11-29 console).  Run against the actual KING source. */
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -6,6 +6,13 @@
 #include "../mednafen/pcfx/king.c"
 void SoundBox_SetKINGADPCMControl(uint32 value) {(void)value;}
 static king_t test;
+/* put the line at `fp` clocks into KING's BG fetch period (fp 0: KING_FETCH_LEAD before the active picture) */
+static void at_fetch(uint32 fp)
+{
+ const uint32 pos = (fp + KING_LINE_CLK - KING_FETCH_LEAD) % KING_LINE_CLK;
+ if(pos < 1024) { HPhase = HPHASE_ACTIVE; HPhaseCounter = 1024 - pos; fx_vce.in_hblank = 0; }
+ else { assert(pos >= KING_LINE_CLK - 128); HPhase = HPHASE_HBLANK_PART4; HPhaseCounter = KING_LINE_CLK - pos; fx_vce.in_hblank = 1; }
+}
 int main(void)
 {
  king = &test;
@@ -13,57 +20,34 @@ int main(void)
  king->priority = 1;
  king->MPROGControl = 1;
  memset(king->MPROGData, 0xff, sizeof(king->MPROGData));
- HPhase = HPHASE_ACTIVE;
- HPhaseCounter = 1024;
- fx_vce.in_hblank = 0;
- fx_vce.raster_counter = 100;		/* BG fetch only steals slots in raster 22..261 (DIAG7 K2) */
-
- /* ---- memory-mapped (ST.H / ST.W to 0xBC000000) path: the original 4-grant model, kept until DIAG9 K12 measures it ---- */
- king_kram_write_mapped = 1;
- /* Four dot grants at 4 clocks each, no other clients. */
- assert(KING_KBusGrantDeadline(100,100,0,4,0) == 116);
- assert(KING_KBusGrantDeadline(100,100,1,4,1) == 116);
- /* Bank A: four BG requests, then four slots available for CPU. */
- for(int i=0;i<4;i++) king->MPROGData[i] = 0;
- assert(KING_KBusGrantDeadline(100,100,0,4,0) == 132);
- /* Bank B is independent; unoccupied A slots do not burden B. */
- assert(KING_KBusGrantDeadline(100,100,0,4,1) == 116);
- /* Putting ALU work between writes hides the latch drain. */
- HPhaseCounter = 988;
- assert(KING_KBusGrantDeadline(136,136,0,4,0) == 164);
- HPhaseCounter = 1024;
- /* No BG consumption in horizontal blanking, nor in the vertical blanking lines. */
- fx_vce.in_hblank=1;
- assert(KING_KBusGrantDeadline(100,100,0,4,0) == 116);
- fx_vce.in_hblank=0;
- fx_vce.raster_counter = 10;
- assert(KING_KBusGrantDeadline(100,100,0,4,0) == 116);
  fx_vce.raster_counter = 100;
- /* Full BG occupancy: only the fitted CPU grant every KING_CPU_GRANT_DOTS (64) dots gets through (DIAG12 K18). */
- for(int i=4;i<8;i++) king->MPROGData[i]=0;
- assert(KING_KBusGrantDeadline(100,100,0,4,0) == 100 + 255 * 4 + 4);	/* grants at dots 63, 127, 191, 255 */
+ at_fetch(0);
+ assert(KING_LinePos() == KING_LINE_CLK - KING_FETCH_LEAD);
 
- /* ---- OUT.H path (DIAG12 K18 on a console): ONE free dot grant to start, then KING_KRAM_LATCH_RECOVERY (4) clocks:
-  *      dense OUT.H 378 ns = 8 clk, 100 -> 108 with no BG. ---- */
- king_kram_write_mapped = 0;
- memset(king->MPROGData, 0xff, sizeof(king->MPROGData));
- assert(KING_KRAMSlotDrainDeadline(100,100,0,0) == 108);
- assert(KING_KRAMSlotDrainDeadline(100,100,1,1) == 108);
+ /* four free dots, no other clients */
+ assert(KING_KBusGrantDeadline(100,100,0,4,0,false) == 116);
+ /* a write: one free dot, then the recovery: 12 clk (566 ns dense) */
+ assert(KING_KRAMSlotDrainDeadline(100,100,0,0,false) == 112);
+ /* bank A: slots 0-3 fetch a BG; the write waits for slot 4; bank B (address bit 17) unaffected */
  for(int i=0;i<4;i++) king->MPROGData[i] = 0;
- assert(KING_KRAMSlotDrainDeadline(100,100,0,0) == 124);	/* four busy slots, then the grant, then the recovery */
- assert(KING_KRAMSlotDrainDeadline(100,100,0,1) == 108);	/* bank B (address bit 17) unaffected */
- HPhaseCounter = 988;
- assert(KING_KRAMSlotDrainDeadline(136,136,0,0) == 156);
- HPhaseCounter = 1024;
- fx_vce.in_hblank=1;
- assert(KING_KRAMSlotDrainDeadline(100,100,0,0) == 108);
- fx_vce.in_hblank=0;
+ assert(KING_KRAMSlotDrainDeadline(100,100,0,0,false) == 128);
+ assert(KING_KRAMSlotDrainDeadline(100,100,0,1,false) == 112);
+ /* outside the fetch period, and in the vertical blanking lines, no slot is taken */
+ at_fetch(KING_FETCH_CLK);
+ assert(KING_KRAMSlotDrainDeadline(100,100,0,0,false) == 112);
+ at_fetch(0);
  fx_vce.raster_counter = 10;
- assert(KING_KRAMSlotDrainDeadline(100,100,0,0) == 108);
+ assert(KING_KRAMSlotDrainDeadline(100,100,0,0,false) == 112);
  fx_vce.raster_counter = 100;
+ /* every slot busy (a 64K BG): a write waits for the end of the fetch period... */
  for(int i=4;i<8;i++) king->MPROGData[i]=0;
- assert(KING_KRAMSlotDrainDeadline(100,100,0,0) == 100 + 63 * 4 + 4 + KING_KRAM_LATCH_RECOVERY);	/* grant at dot 63 */
- puts("PASS v12: slot grant / A-B isolation / overlap / HBlank / VBlank / full occupancy (4-grant scheduler and OUT.H 1-grant+4)");
+ assert(KING_KRAMSlotDrainDeadline(100,100,0,0,false) == 100 + KING_FETCH_CLK + 4 + KING_KRAM_LATCH_RECOVERY);
+ /* ...unless the bus was idle before it (FITTED): one grant every KING_CPU_GRANT_DOTS dots */
+ assert(KING_KRAMSlotDrainDeadline(100,100,0,0,true) == 100 + (KING_CPU_GRANT_DOTS - 1) * 4 + 4 + KING_KRAM_LATCH_RECOVERY);
+ /* a BG hidden by priority fetches nothing */
+ king->priority = 0;
+ assert(KING_KRAMSlotDrainDeadline(100,100,0,0,false) == 112);
+ puts("PASS v12: free dots, 12-clk latch, A/B isolation, fetch period, VBlank, full occupancy, spaced grants, hidden BG");
  return 0;
 }
 

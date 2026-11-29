@@ -21,7 +21,12 @@ Before: 27 of 99.
 | OUT.H / ST.H CPU side | same as a RAM st.h (K18 KN = RM from 8 ALU up) | +2 clk I/O | +0 for KRAM data-port writes |
 | stage-1 program, every slot busy | 1606 ns dense; 'write + k ALU' 1699/1961/2992/4937/7158 | hblank only: 2547; 2722..12672 | hblank + one CPU grant every `KING_CPU_GRANT_DOTS` (64) dots (FITTED) |
 
-## OPEN CONFLICT: KRAM write cost
+## SETTLED (2026-11-29): KRAM write cost
+The FE_game KRAM lab (`docs/FE_LAB_HW_FIT.md`) read 566 ns dense in the vertical blank on a console, as DIAG7/9/11 did:
+the model is back to a 12-clk latch, K18's KRAM rows are no longer checked, and the 64-dot grant is replaced by the lab's
+fetch window.  The original note follows.
+
+### (was) OPEN CONFLICT: KRAM write cost
 K18 (DIAG12) reads exactly 1.5x faster than every older console photo of the same operation:
 DIAG7 K1 dense OUT.H 567.4 ns, DIAG7 K2 blanking 566.7, DIAG9 K11/K12 ST.H 567.2, DIAG11 tank row J
 ("KingClear only, microprogram off", 30720 dense OUT.H) 17.45 ms = 568 ns/write. Same kernels, same 5 MHz dot clock,
