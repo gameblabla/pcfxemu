@@ -5,7 +5,7 @@ Console photos: `FE_game/hw_results/` (pages 1-6 of `make -C pcfx lab` in FE_gam
 (`FE_LAB_DIR` = the folder with `fe_lab.cue` and `kramlab.map`, `-v` prints every row).  It drives pages 5 and 6 with
 a pad script.
 
-Result: 147 of 159 rows within 5 % of the console, 11 known gaps (listed in the test), 1 row of page 6 data per variant.
+Result: 162 of 174 rows within tolerance (5 %; page 6 15 % cold, 12 % around the warm envelope), 11 known gaps (listed in the test).
 Before: 43 of 159.  The older console suites still pass: DIAG12 (K16, K17, K19, K18's RAM rows), DIAG9 width (27
 failures before, 1 documented gap now), DIAG11 tank (21 failures before, the 9 known cache/raster residuals now).
 
@@ -24,8 +24,9 @@ failures before, 1 documented gap now), DIAG11 tank (21 failures before, the 9 k
 
 The lab's `raster()` reads 0x300 twice and compares, as the TETSU erratum requires; the torn read itself is not modelled.
 
-## CD (page 6)
-See `docs/cd-drive-model.md`, "Timing".
+## CD (page 6), EXPERIMENTAL
+Rotation phase, READ latency, spin-up, REQ delay and read-ahead: see `docs/cd-drive-model.md`, "Timing".  The test pins
+the cold run to the video's first run (+-15 %) and a warm run to the envelope of its runs 2..4.
 
 ## Known gaps
 In `tests/fe_lab_test.py` (GAPS): the timer interrupt's warm/cold costs (console 195/205 empty, 325/423 battle floor,

@@ -51,6 +51,11 @@ static int pcfx_find_sector_group(int sector_num)
     return PCFX_NUM_SECTOR_GROUPS - 1;
 }
 
+int PCFX_CDSectorsPerRevolution(int sector)
+{
+    return pcfx_sector_groups[pcfx_find_sector_group(sector)].sec_per_revolution;
+}
+
 static float pcfx_track_delta(int start_sector, int target_sector)
 {
     const int start_index = pcfx_find_sector_group(start_sector);

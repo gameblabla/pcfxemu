@@ -92,6 +92,16 @@ Now:
   doom_pcfx, wolf_pcfx, waifupcfx and the KING bench disc render **identical frames**
   before and after (1800 frames each).
 
+## Timing (EXPERIMENTAL, on by default)
+
+Fitted to one console's page-6 runs of the FE_game KRAM lab (2026-11-29; `docs/FE_LAB_HW_FIT.md`, constants and reasons
+at the top of `scsicd.c`): the disc's angular position follows emulated time, so a read waits 0..1 revolution for its first
+sector (half a revolution is taken out of the DIAG5 seek table); READ answers after 4 fields (TEST UNIT READY keeps 7);
+after the motor starts, 26 fields to lock and 7x slower sectors for 370 fields; the drive raises REQ 2.5 us after ACK in
+DATA IN (CPU PIO); it reads ahead up to 32 sectors after a read, and a READ starting inside them skips the seek.  Few
+runs back it (one cold, three warm): treat the numbers as a first fit.  Burned-disc retries (the console's occasional
+70..156 fields) are not modelled.
+
 ## What is still not modelled
 
 * Retry counts and timing of failed reads (an error is reported at once).

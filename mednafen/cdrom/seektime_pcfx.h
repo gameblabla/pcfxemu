@@ -6,6 +6,7 @@ extern "C" {
 #endif
 
 float PCFX_CDSeekMS(int start_sector, int target_sector);
+int PCFX_CDSectorsPerRevolution(int sector);
 
 #ifdef __cplusplus
 }

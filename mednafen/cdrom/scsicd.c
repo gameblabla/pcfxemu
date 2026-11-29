@@ -316,7 +316,39 @@ static int PCFXDeferKey, PCFXDeferAsc, PCFXDeferAscq;
 static bool PCFXUnitAttention;
 static int32 PCFXInitTimer;
 static int64 PCFXIdleClocks;
+static int64 PCFXSpinStart;		/* monotonic time the motor last started */
+static int32 PCFXReqWait;		/* DATA IN: clocks until the drive raises REQ for the next byte (-1: none due) */
+static uint32 PCFXRAStart;		/* read-ahead: the first sector after the last read, ... */
+static int64 PCFXRATime;		/* ... when the drive started reading it, ... */
+static bool PCFXRAValid;		/* ... and whether it is still reading ahead */
+static int32 PCFXBufferedLeft;		/* sectors of the current read served from the buffer */
 static bool PCFXEccStalled;
+
+/* ---- EXPERIMENTAL (on by default): timing fitted to the FE_game KRAM lab, page 6 (2026-11-29: five photos and a video of a console reading 64 KB from
+ * LBA 0 five ways, again and again; pcfxemu docs/FE_LAB_HW_FIT.md):
+ *  * a warm drive: KING DMA into KRAM 20..24 fields most of the time, 29, 36, 37 now and then: the spread comes in steps of
+ *    ~4 fields, one revolution at 2x on the inner tracks.  The sector under the head is a function of time here, so a read
+ *    waits 0..1 revolution for its first sector after the seek (the DIAG5 seek table averaged half a revolution in: it is
+ *    taken back out);
+ *  * READ answers sooner than TEST UNIT READY: PCFX_READ_LATENCY_FIELDS (warm DMA 20 = latency + short seek + rotation +
+ *    12.8 fields of 32 sectors; two 16-sector commands 31..33);
+ *  * the first read after the motor idled: 103 fields against ~40 warm, then 89 against 43 and 45 against 22 for the next
+ *    two: the motor locks PCFX_SPINUP_LOCK_FIELDS after starting and reads PCFX_SPINUP_SLOW times slower at first, back to
+ *    full speed PCFX_SPINUP_RAMP_FIELDS after it started (DIAG5's first 8-sector read, 93 fields, fits too);
+ *  * CPU PIO (libpcfx's REQ/ACK loop) 36..44 fields against 33 in the old model: the drive raises REQ for the next byte
+ *    PCFX_REQ_DELAY_NS after ACK falls;
+ *  * libpcfx's DMA bounce (two 16-sector READs back to back, a KRAM copy between) 31..33 fields: the second READ finds
+ *    its sectors read ahead.  After a read the drive goes on reading up to PCFX_READAHEAD sectors at disc speed; a READ
+ *    that starts inside them needs no seek, gets them at PCFX_BUFFER_SECTOR_DIV times the disc's speed and goes on from
+ *    there.
+ * Burned-disc retries (the console's occasional 70..156 fields) are not modelled. */
+#define PCFX_READ_LATENCY_FIELDS 4.0f
+#define PCFX_SPINUP_LOCK_FIELDS  26.0f
+#define PCFX_SPINUP_SLOW         7.0f
+#define PCFX_SPINUP_SLOW_FIELDS  370.0f
+#define PCFX_REQ_DELAY_NS        2500
+#define PCFX_READAHEAD           32
+#define PCFX_BUFFER_SECTOR_DIV   4
 static float PCFXLatencyFields(void)
 {
 	static float v = -1.0f;
@@ -328,12 +360,7 @@ static bool PCFXEnvFlag(const char *name)
 	const char *e = getenv(name);
 	return e && e[0] && e[0] != '0';
 }
-static int PCFXSectorSlowPercent(void)
-{
-	static int v = -1;
-	if(v < 0) { const char *e = getenv("PCFXEMU_CD_SECTOR_SLOW"); v = (e && e[0]) ? atoi(e) : 100; }
-	return v;
-}
+
 static int64 pce_lastsapsp_timestamp;
 
 scsicd_t cd;
@@ -473,6 +500,10 @@ static void VirtualReset(void)
 		PCFXUnitAttention = !PCFXEnvFlag("PCFXEMU_CD_NO_RESET_MODEL");
 		PCFXInitTimer = PCFXEnvFlag("PCFXEMU_CD_NO_RESET_MODEL") ? 0 : PCFX_MSToClocks(1000.0f);
 		PCFXIdleClocks = (int64)1 << 40;	/* motor state unknown after a reset: first read pays the spin-up */
+		PCFXSpinStart = 0;
+		PCFXReqWait = -1;
+		PCFXRAValid = false;
+		PCFXBufferedLeft = 0;
 	}
 	PCFXSeekTimer = 0;
 	PCFXAudioDelay = 0;
@@ -709,6 +740,13 @@ static int32 PCFX_MSToClocks(float ms)
 static int32 PCFX_SectorClocks(void)
 {
 	return (int32)(((uint64)2048 * System_Clock + (CD_DATA_TRANSFER_RATE / 2)) / CD_DATA_TRANSFER_RATE);
+}
+
+/* a sector's time at the motor's current speed (slower for a while after it started) */
+static int32 PCFX_SpinSectorClocks(void)
+{
+	const int64 slow = PCFX_MSToClocks(PCFX_SPINUP_SLOW_FIELDS * PCFX_FIELD_MS);
+	return monotonic_timestamp - PCFXSpinStart < slow ? (int32)(PCFX_SectorClocks() * PCFX_SPINUP_SLOW) : PCFX_SectorClocks();
 }
 
 /* TODO : To RESEARCH — the measured READ latency is separate from these
@@ -2424,16 +2462,53 @@ static void DoREADBase(uint32 sa, uint32 sc)
 		 * KING_PIOReadResetLatch() in king.c. */
 		KING_PIOReadResetLatch();
 		CDIF_HintReadSector_C(Cur_CDIF, sa);	//, sa + sc);
-		CDReadTimer = PCFX_SectorClocks();
-		if(PCFX_ShouldEmulateSeek())
-			CDReadTimer += PCFX_MSToClocks(PCFX_CDSeekMS((int)pcfx_head_pos, (int)sa));
+		int64 land = 0;				/* clocks from now until the head is on the target track */
+		bool buffered = false;
+		PCFXBufferedLeft = 0;
 		if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
 		{
+			if(PCFXRAValid)		/* where the read-ahead got to */
+			{
+				int64 got = (monotonic_timestamp - PCFXRATime) / PCFX_SectorClocks();
+				if(got > PCFX_READAHEAD) got = PCFX_READAHEAD;
+				if(sa >= PCFXRAStart && sa < PCFXRAStart + (uint32)got)
+				{
+					buffered = true;
+					PCFXBufferedLeft = (int32)(PCFXRAStart + (uint32)got - sa);
+				}
+				if(PCFX_ShouldEmulateSeek())
+					pcfx_head_pos = PCFXRAStart + (uint32)got;
+				PCFXRAValid = false;
+			}
 			PCFXEccStalled = false;
-			if(!PCFXEnvFlag("PCFXEMU_CD_NO_SPINUP") && PCFXIdleClocks > PCFX_MSToClocks(1500.0f))	/* motor idled: ~0.6 s spin-up (measured: first read 93 fields) */
-				CDReadTimer += PCFX_MSToClocks(35.0f * PCFX_FIELD_MS);
+			if(!PCFXEnvFlag("PCFXEMU_CD_NO_SPINUP") && PCFXIdleClocks > PCFX_MSToClocks(1500.0f))	/* the motor idled and stopped */
+			{
+				PCFXSpinStart = monotonic_timestamp;
+				land += PCFX_MSToClocks(PCFX_SPINUP_LOCK_FIELDS * PCFX_FIELD_MS);
+			}
 			PCFXIdleClocks = 0;
 		}
+		CDReadTimer = PCFX_SectorClocks();
+		if(buffered)
+			CDReadTimer = PCFX_SectorClocks() / PCFX_BUFFER_SECTOR_DIV;
+		else if(PCFX_ShouldEmulateSeek())
+		{
+			const int spr = PCFX_CDSectorsPerRevolution((int)sa);
+			const double sector = (double)PCFX_SectorClocks();
+			float ms = PCFX_CDSeekMS((int)pcfx_head_pos, (int)sa);
+			if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+			{
+				/* half a revolution of the measured seek was rotation: wait for the real one */
+				const float half = (float)(spr * sector * 500.0 / System_Clock);
+				ms = ms > half ? ms - half : 0.0f;
+				land += PCFX_MSToClocks(ms);
+				const double phase = fmod((double)(monotonic_timestamp + land) / sector, (double)spr);
+				land += (int64)(fmod((double)(sa % (uint32)spr) - phase + 2.0 * spr, (double)spr) * sector);
+			}
+			else
+				land += PCFX_MSToClocks(ms);
+		}
+		CDReadTimer += (int32)land;
 	}
 	else
 	{
@@ -2950,6 +3025,8 @@ static inline void RunPCFXLatency(int32 run_time)
 
 	if(PCFXIdleClocks < ((int64)1 << 40))
 		PCFXIdleClocks += run_time;
+	if(PCFXReqWait > 0)
+		PCFXReqWait = PCFXReqWait > run_time ? PCFXReqWait - run_time : 0;
 	if(PCFXInitTimer > 0)
 		PCFXInitTimer -= run_time;
 
@@ -3282,7 +3359,12 @@ static inline void RunCDRead(int32 run_time)
 					if(SectorCount)
 					{
 						cd.data_transfer_done = false;
-						CDReadTimer += (uint64) 1 * 2048 * System_Clock / CD_DATA_TRANSFER_RATE * ((WhichSystem == SCSICD_PCFX && !PCFXLegacyCD) ? PCFXSectorSlowPercent() : 100) / 100;
+						if(WhichSystem != SCSICD_PCFX || PCFXLegacyCD)
+							CDReadTimer += (int32)((uint64) 1 * 2048 * System_Clock / CD_DATA_TRANSFER_RATE);
+						else if(--PCFXBufferedLeft > 0)
+							CDReadTimer += PCFX_SectorClocks() / PCFX_BUFFER_SECTOR_DIV;
+						else
+							CDReadTimer += PCFX_SpinSectorClocks();
 						/* Catch-up: this routine only runs while CDReadTimer > 0 and SCSICD_Run() is called when the CPU
 						 * touches the drive.  If the CPU went a long time without doing so (a 700-word KRAM copy, the
 						 * header parse) the timer was overshot by more than one sector period, so the sum above is still
@@ -3293,6 +3375,12 @@ static inline void RunCDRead(int32 run_time)
 					else
 					{
 						cd.data_transfer_done = true;
+						if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+						{
+							PCFXRAValid = true;
+							PCFXRAStart = SectorAddr;
+							PCFXRATime = monotonic_timestamp;
+						}
 					}
 				}
 			}// end else to if(!Cur_CDIF->ReadSector
@@ -3402,7 +3490,11 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 					 * phase, REQ low, until it has decided what to do with the CDB. */
 					memcpy(PCFXCmdCdb, cd.command_buffer, sizeof(PCFXCmdCdb));
 					PCFXCmdFunc = cmd_info_ptr->func;
-					PCFXCmdTimer = PCFX_MSToClocks(PCFXLatencyFields() * PCFX_FIELD_MS);
+					{
+						const uint8 op = cd.command_buffer[0];
+						const bool rd = op == 0x08 || op == 0x28 || op == 0xA8;
+						PCFXCmdTimer = PCFX_MSToClocks((rd ? PCFX_READ_LATENCY_FIELDS : PCFXLatencyFields()) * PCFX_FIELD_MS);
+					}
 					if(PCFXCmdTimer < 1)
 						PCFXCmdTimer = 1;	/* zero latency: run on the next scheduler step */
 				}
@@ -3505,6 +3597,12 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 			 }
 			 else
 			 {
+			  if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && PCFXReqWait < 0)
+			   PCFXReqWait = (int32)((int64)System_Clock * PCFX_REQ_DELAY_NS / 1000000000);
+			 }
+			 if(din->in_count && !REQ_signal && !ACK_signal && PCFXReqWait <= 0)
+			 {
+			  PCFXReqWait = -1;
 			  cd_bus.DB = SCSI_FIFO_ReadByte(din);
 			  SetREQ(true);
 			 }
@@ -3541,6 +3639,9 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 
 	if(PCFXCmdTimer > 0 && PCFXCmdTimer < next_time)
 		next_time = PCFXCmdTimer;
+
+	if(PCFXReqWait > 0 && PCFXReqWait < next_time)
+		next_time = PCFXReqWait;
 
 	if(PCFXDeferCCTimer > 0 && PCFXDeferCCTimer < next_time)
 		next_time = PCFXDeferCCTimer;
@@ -3681,6 +3782,12 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 	  SFVAR(CDReadTimer),
 	  SFVAR(pcfx_head_pos),
 	  SFVAR(PCFXSeekTimer),
+	  SFVAR(PCFXSpinStart),
+	  SFVAR(PCFXReqWait),
+	  SFVAR(PCFXRAStart),
+	  SFVAR(PCFXRATime),
+	  SFVAR(PCFXRAValid),
+	  SFVAR(PCFXBufferedLeft),
 	  SFVAR(PCFXAudioDelay),
 	  SFVAR(PCFXSeekTarget),
 	  SFVAR(PCFXDelayedStatus),

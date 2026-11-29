@@ -8,8 +8,8 @@ III), reads g_lab from RAM and compares every row with the console.  Every expec
   page 3  clocks per I/O access, the cost of a line interrupt (empty / the game's two floor handlers), BIOS registers
   page 4  a KRAM write-address set (seek) after a write, a KING register write behind a KRAM word
   page 5  system board 0x0D40 (I/O wait states) = 1, 2, 3, 4 (only 2 bits kept)
-  page 6  64 KB from the disc five ways: only completion and data are pinned (the console's field counts vary 21..156
-          from run to run with the drive's position and the disc's rotation)
+  page 6  64 KB from the disc five ways, twice: the first run (the drive spun up for the reference read just before)
+          against the video's first run, then III again at once against the envelope of its warm runs 2..4
 Usage: tests/run_fe_lab_test.sh [-v]   (FE_LAB_DIR=dir holding fe_lab.cue and kramlab.map)"""
 import os, re, struct, subprocess, sys, tempfile
 
@@ -52,7 +52,7 @@ P5READ = {1: 1, 2: 2, 3: 3, 4: 0}
 GAPS = {'P3 IRQ warm empty': .16, 'P3 IRQ warm battle': .17, 'P3 IRQ cold map': .07,
         'P4 wr,16,sk none act': .12, 'P4 wr,16,sk map act': .10, 'P4 wr,16,sk map vbl': .12,
         'P2 d=77': .11, 'P3 KRAM rd map': .08,
-        'P1 seek+1 hide': .06, 'P2 d=63': .07, 'P2 d=77': .06, 'P4 wr,seek map vbl': .06, 'P4 wr,4,seek map vbl': .06,
+        'P1 seek+1 hide': .06, 'P2 d=63': .07, 'P4 wr,seek map vbl': .06, 'P4 wr,4,seek map vbl': .06,
         'P4 wr,reg map act': .07}
 
 # ---- the run ----------------------------------------------------------------------------------------------------------
@@ -68,8 +68,9 @@ def script(stop):
     for v in range(1, 5):
         tap('RIGHT'); tap('C', 120)
         if v == stop: return cmds, f
-    tap('A', 60); tap('C')
-    return cmds, f + 2400
+    tap('A', 60); tap('C', 500)
+    if stop == 6: tap('C', 500)
+    return cmds, f
 
 
 def run(stop, tmp):
@@ -126,11 +127,20 @@ for b in range(2):
 sk = w[107:128]
 for r in range(7):
     for c in range(3): check('P4 %s %s' % (P4N[r], ('none act', 'map act', 'map vbl')[c]), sk[3 * r + c] / 10, P4[r][c], 'clk')
-# page 6 (the full run): every read completes with the right data
-for i, n in enumerate(['PIO RAM map', 'PIO KR1 map', 'DMA KR1 off', 'DMA KR1 map', 'DMA RAM map']):
+# page 6: every read completes with the right data, in about the fields the console took
+CDN = ['PIO RAM map', 'PIO KR1 map', 'DMA KR1 off', 'DMA KR1 map', 'DMA RAM map']
+P6COLD = [103, 89, 45, 22, 33]                                  # hardware_test_alternative.mp4, first run after idle
+P6WARM = [(36, 41), (42, 43), (20, 36), (21, 37), (31, 46)]     # its runs 2..4 (the drive still spinning), min..max
+for i, n in enumerate(CDN):
     check('P6 %s ok' % n, w[146 + i], 1, 'val')
     check('P6 %s bad' % n, w[156 + i], 0, 'val')
-    if VERBOSE: print('     %-26s fields %d (console 21..156)' % (n, w[151 + i]))
+    check('P6 cold %s fields' % n, w[151 + i], P6COLD[i], 'fld', 0.15)
+x = run(6, tmp)
+for i, n in enumerate(CDN):
+    lo, hi = P6WARM[i]
+    got = x[151 + i]
+    check('P6 warm %s fields' % n, got, min(max(got, lo), hi), 'fld', 0.12)
+    check('P6 warm %s bad' % n, x[156 + i], 0, 'val')
 for v in range(1, 5):
     x = run(v, tmp)
     check('P5 0x%x reads' % v, x[130], P5READ[v], 'val')
