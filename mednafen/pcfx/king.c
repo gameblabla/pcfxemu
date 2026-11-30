@@ -1301,6 +1301,37 @@ static bool DoRealDMA(uint8 db)
  return true;
 }
 
+static uint32 KING_LinePos(void);
+#define KING_LINE_CLK            1365
+#define KING_COUNTER_DELAY       38    /* the raster counter (and KING's raster IRQ) change this long after the hblank starts */
+/* TETSU's status port (0x300) read by the CPU at `timestamp`, KING already brought up to it.
+ * FE_game hardware test disc (T1, console photos 2026-11-30, FE_game/tests_rs): two raster reads back to back see
+ * the counter change between them in 4297-4298 of 400000 pairs on the console, where reads that sample at the end of
+ * their bus cycle tear in ~1230 (the line change falls between the samples ~11 % of the time instead of ~39 %), and
+ * never a value other than the next line.  FITTED, mechanism unknown: a read that follows another TETSU read within
+ * TETSU_FOLLOW_CLK already sees the next line TETSU_FOLLOW_LEAD clocks before the counter changes. */
+#define TETSU_FOLLOW_CLK         12
+#define TETSU_FOLLOW_LEAD        16
+static v810_timestamp_t TETSULastRead;
+
+uint16 FXVCE_ReadStatus16(const v810_timestamp_t timestamp, uint32 A)
+{
+ uint16 v = FXVCE_Read16(A);
+ const bool follows = timestamp >= TETSULastRead && timestamp - TETSULastRead <= TETSU_FOLLOW_CLK;
+ TETSULastRead = timestamp;
+ if(!(A & 0x4) && follows)
+ {
+  const uint32 since_counter = (KING_LinePos() + KING_LINE_CLK - 1072u - KING_COUNTER_DELAY) % KING_LINE_CLK;
+  if(KING_LINE_CLK - since_counter <= TETSU_FOLLOW_LEAD)
+  {
+   const unsigned mode = fx_vce.active_picture_mode & 3u;
+   const unsigned lines = (mode & 2u) ? (fx_vce.odd_field ? 263u : 262u) : ((mode & 1u) ? 262u : 263u);
+   v = (uint16)((v & ~0x3FE0u) | (((fx_vce.raster_counter + 1u) % lines) << 5));
+  }
+ }
+ return v;
+}
+
 uint16 FXVCE_Read16(uint32 A)
 {
   // bit  4-0: Register number
@@ -2967,17 +2998,17 @@ static void kbt_report(unsigned long long frames)
  *     other I/O access between, also gets one grant every KING_CPU_GRANT_DOTS dots of the busy period ('write + 16 / 32
  *     adds' 2990 / 4940 ns need ~3.6 extra writes per line, of which the I/O write queue gives ~2; dense writes, 'write +
  *     8 adds', a write right behind a seek or a register write, the map's upload loop and page 2's bursts get none).
- *     Why is not known;
+ *     Why is not known.  The FE_game hardware test disc's T3/T5 (a KRAM word every ~14 clk of loop work, 2466 ns on the
+ *     console) get none either, so the spacing is 18 clk, not 14;
  *   - the write's bus cycle is held until the latch takes the word, then completes like any I/O write (IOBUS_WRITE_CLK). */
-#define KING_LINE_CLK            1365
 #define KING_FETCH_LEAD          73
 #define KING_FETCH_CLK           1032
-#define KING_COUNTER_DELAY       38    /* the raster counter (and KING's raster IRQ) change this long after the hblank starts */
 #define KING_CPU_GRANT_DOTS      160
-#define KING_SPACED_WRITE_CLK    14
+#define KING_SPACED_WRITE_CLK    18
 #define KING_KRAM_LATCH_RECOVERY 8     /* after the grant dot (4 clk): 12 clk per write */
 #define IOBUS_WRITE_CLK          6     /* see KING_IOBusWrite */
 #define IOBUS_ISSUE_CLK          0
+#define VDC_VRAM_WRITE_CLK       18    /* a VDC VRAM data write (VWR) while the VDC fetches for the picture: FE_game hardware test T6 */
 
 /* Clocks since the active picture of the current line started (0..1364), and since the raster counter last changed. */
 static uint32 KING_LinePos(void)
@@ -3068,6 +3099,8 @@ uint32 KING_IOBusWrite(const v810_timestamp_t timestamp, uint32 A)
  }
  king->IOBusPrevUntil = king->IOBusBusyUntil;
  king->IOBusBusyUntil = start + IOBUS_WRITE_CLK + king->SysWaitStates;
+ if(A >= 0x400 && A <= 0x5FF && (A & 0x4) && VDC_VRAMWriteSlotted(fx_vdc_chips[(A >> 8) & 1u]))
+  king->IOBusBusyUntil = start + VDC_VRAM_WRITE_CLK + king->SysWaitStates;
  king->IOSinceKRAMWrite = 1;
  return wait + IOBUS_ISSUE_CLK;
 }

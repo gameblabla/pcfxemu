@@ -22,6 +22,7 @@ void KING_Write8(const v810_timestamp_t timestamp, uint32 A, uint8 V);
 void KING_Write16(const v810_timestamp_t timestamp, uint32 A, uint16 V);
 bool KING_IsKRAMDataWrite(uint32 A);
 uint32 KING_KRAMWriteWaitCycles(const v810_timestamp_t timestamp, uint32 A);
+uint16 FXVCE_ReadStatus16(const v810_timestamp_t timestamp, uint32 A);
 uint32 KING_IOBusWrite(const v810_timestamp_t timestamp, uint32 A);
 uint32 KING_IOBusRead(const v810_timestamp_t timestamp, uint32 A);
 uint16 KING_SysWaitStatesRead(void);

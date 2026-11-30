@@ -1825,3 +1825,10 @@ int VDC_StateAction(VDC *vdc, StateMem *sm, int load, int data_only, const char 
 
  return(ret);
 }
+
+/* Is a CPU VRAM data write (register 2, VWR) held for a free VRAM slot?  During the display period with the
+ * background or sprites on, the HuC6270 fetches for the picture and lets the CPU in only between fetches. */
+bool VDC_VRAMWriteSlotted(VDC *vdc)
+{
+ return (select & 0x1F) == 0x02 && VPhase == VPHASE_VDW && !burst_mode;
+}

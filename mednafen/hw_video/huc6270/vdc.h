@@ -174,6 +174,7 @@ int32 VDC_VSync(VDC *vdc, bool vb);
 void VDC_Write(VDC *vdc, uint32 A, uint8 V);
 uint8 VDC_Read(VDC *vdc, uint32 A, bool peek);
 void VDC_Write16(VDC *vdc, bool A, uint16 V);
+bool VDC_VRAMWriteSlotted(VDC *vdc);
 uint16 VDC_Read16(VDC *vdc, bool A, bool peek);
 int32 VDC_Run(VDC *vdc, int32 clocks, uint16 *pixels, bool skip);
 void VDC_FixTileCache(VDC *vdc, uint16 A);

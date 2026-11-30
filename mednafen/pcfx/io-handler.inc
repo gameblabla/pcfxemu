@@ -12,7 +12,7 @@ static uint8 MDFN_FASTCALL port_rbyte(v810_timestamp_t *timestamp, uint32 A)
  {
   (*timestamp) += KING_IOBusRead(*timestamp, A);
   KING_Update(*timestamp);        /* the raster counter and blanking flag as of this read */
-  return(FXVCE_Read16(A));
+  return(FXVCE_ReadStatus16(*timestamp, A));
  }
  else if(A >= 0x400 && A <= 0x5FF) // 0x400-0x4FF: VDC-A ; 0x500-0x5FF: VDC-B
  {
@@ -84,7 +84,7 @@ static uint16 MDFN_FASTCALL port_rhword(v810_timestamp_t *timestamp, uint32 A)
  {
   (*timestamp) += KING_IOBusRead(*timestamp, A);
   KING_Update(*timestamp);        /* the raster counter and blanking flag as of this read */
-  return(FXVCE_Read16(A));
+  return(FXVCE_ReadStatus16(*timestamp, A));
  }
  else if(A >= 0x400 && A <= 0x5FF) // 0x400-0x4FF: VDC-A ; 0x500-0x5FF: VDC-B
  {

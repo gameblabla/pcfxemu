@@ -33,3 +33,20 @@ In `tests/fe_lab_test.py` (GAPS): the timer interrupt's warm/cold costs (console
 195/524 map floor; the emulator's I-cache gives 165/199, 273/437, 186/495, while K19's raster IRQ still fits), 'a word,
 16 adds, a seek' (36.4 vs 32.8 clk: the console overlaps more than a 2-entry queue), KRAM reads under the map's fetch
 (65 vs 70.5 clk), page 2's d = 77 (the burst ends ~1.5 words early).
+
+## FE_game hardware test disc (2026-11-30)
+Console photos: `FE_game/tests_rs/` (page 1 of `make -C pcfx hwtest`, `src/prog/hwtest.c`; two power-ons, identical but
+for T8 by one tick).  Regression: `tests/run_fe_hwt_test.sh` (`FE_HWT_DIR` = the folder with `fe_hwtest.cue`, `-v`).
+No check found a wrong word on the console (T1..T6 errors 0, KING select readback 0, VDC random reads 0), so these
+are timing fits only.
+
+| what | console | before | now |
+|---|---|---|---|
+| T3/T5: a KRAM word every ~14 clk of loop work under the map's fetch | 2466 ns | 2340: the "spaced write" grant (`KING_SPACED_WRITE_CLK` 14) let it in | spacing 18 clk: this loop gets no grant, like a dense one (2438); the lab's 'write + 16 / 32 adds' still get theirs |
+| T6: VDC 0 VRAM data writes (VWR) during the display, BG on | 839 ns per word (18.0 clk) | 792: a plain 6-clk posted write | `VDC_VRAM_WRITE_CLK` 18: the write's bus cycle while the VDC fetches for the picture (`VDC_VRAMWriteSlotted`: VDW phase, not burst mode); 838. Selects and writes in the blank stay 6 |
+| T1: raster read twice back to back, pairs that see the line change | 4298 of 400000 | 1227 | FITTED, mechanism unknown: a TETSU read within 12 clk of the previous one sees the next line 16 clk early (`FXVCE_ReadStatus16`); 4354. Pairs never show another value, on the console or here. A lag on the first read instead fitted T1 too but moved the lab's page 2 (it finds the line change with such pairs) |
+
+Known gaps (in the test): T1 / T2 ns (ALU loops around TETSU reads run 3 % / 6.5 % fast; a 1-clk load-use interlock on
+RAM loads fitted T2 and the lab, but made DIAG11 tank rows C and H, already slower than the console, fail), T5's
+interrupt count (1174 vs 1200: the timer interrupt is cheap, P3 IRQ).  The emulator is ~1.5 % fast on almost every lab
+row, too; T4 (KRAM seek + read under the fetch) is 1 % slow.
