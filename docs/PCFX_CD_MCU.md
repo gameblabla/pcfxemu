@@ -151,7 +151,10 @@ then checking each answer against the code that reads it.
   capacity check and answers END OF VOLUME (25h) when there is no capacity (probed
   with no disc). The HLE uses READ's limit for that check. The firmware's exact
   comparison was not traced. No disc data is read.
-- **SEND DIAGNOSTIC (1Dh) is still INVALID COMMAND.** The firmware's handler (`6FC2`)
-  runs a mechanism self-test through the `9003` window and the PA handshake (`6FE2`,
-  `672D`). With the `9xxx` answers held constant the probe does not finish, so its
-  result needs the mechanism model in the LLE notes above.
+- **SEND DIAGNOSTIC (1Dh) is GOOD in the HLE** (SELF=1 and SELF=0, no data phase).
+  The firmware's handler (`6FC2`) runs a mechanism self-test through the `9003`
+  window and the PA handshake (`6FE2`, `672D`). With the `9xxx` answers held
+  constant the probe does not finish, so the firmware's own result is not known.
+  The HLE assumes a healthy drive passes, as NEC SCSICMD_E 1-14 describes, and
+  reports no self-test failure. Until the mechanism model exists this is an
+  assumption, not a measured answer.

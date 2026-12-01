@@ -415,6 +415,14 @@ int main(void)
 		assert(vendor_select(0x00, 15) == 0);
 	}
 
+	/* ---------- 12. SEND DIAGNOSTIC (1Dh) is a command the drive runs, not an invalid one ---------- */
+	{
+		static const uint8_t self_test[6] = { 0x1D, 0x04, 0, 0, 0, 0 }, no_test[6] = { 0x1D, 0, 0, 0, 0, 0 };
+		assert(scsi(self_test, 6, NULL, 0, NULL, 0, NULL) == 0);	/* GOOD */
+		assert(scsi(no_test, 6, NULL, 0, NULL, 0, NULL) == 0);
+		puts("ok  SEND DIAGNOSTIC (1Dh) with SELF=1 and SELF=0 ends GOOD (was INVALID COMMAND)");
+	}
+
 	printf("PASS cd_drive_mode_test (%s)\n", dir);
 	return 0;
 }

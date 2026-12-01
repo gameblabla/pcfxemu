@@ -1715,6 +1715,19 @@ static void DoVERIFY(const uint8 *cdb)
 	SendStatusAndMessage(STATUS_GOOD, 0x00);
 }
 
+/********************************************************
+*							*
+*	SCSI-2 CD Command 0x1D - SEND DIAGNOSTIC	*
+*							*
+********************************************************/
+/* NEC SCSICMD_E 1-14: SELF=1 runs the drive's own self-test series, SELF=0 runs none. A healthy drive passes, so
+ * both answer GOOD. The firmware's handler (6FC2) was not run to its end (its self-test waits on the 9xxx mechanism
+ * answers, see docs/PCFX_CD_MCU.md), so no failure is reported here. No data phase. */
+static void DoNEC_SENDDIAG(const uint8 *cdb)
+{
+	SendStatusAndMessage(STATUS_GOOD, 0x00);
+}
+
 static void DoREQUESTSENSE(const uint8 *cdb)
 {
 	uint8 data_in[8192];
@@ -2986,7 +2999,7 @@ static SCSICH PCFXCommandDefs[] =
  { 0x17, 0, DoNEC_RELEASE, "Release" },			// 9.2.11, firmware 6E0C
  { 0x1A, 0, DoMODESENSE6, "Mode Sense(6)" },
  { 0x1B, SCF_REQUIRES_MEDIUM, DoSTARTSTOPUNIT6, "Start/Stop Unit" },		// 9.2.17
- // TODO: { 0x1D, , DoSENDDIAG, "Send Diagnostic" },		// 8.2.15
+ { 0x1D, 0, DoNEC_SENDDIAG, "Send Diagnostic" },		// 8.2.15
  { 0x1E, 0, DoPREVENTALLOWREMOVAL, "Prevent/Allow Media Removal" },
 
  { 0x25, SCF_REQUIRES_MEDIUM, DoREADCDCAP10, "Read CD-ROM Capacity" },	// 14.2.8
