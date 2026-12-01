@@ -1652,6 +1652,25 @@ static void DoNEC_EJECT(const uint8 *cdb)
 	CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_REQUEST_IN_CDB);
 }
 
+/********************************************************
+*							*
+*	Undocumented 0x3B WRITE BUFFER / 0x3C READ BUFFER	*
+*	(one handler in the drive firmware, 4DF4)		*
+*							*
+********************************************************/
+/* The firmware checks the CDB before it moves any data (DRIVE_MCU_FINDINGS.md, 4.1):
+ * byte 1 must be 01h, byte 2 (buffer ID) 00h, byte 9 (control) 00h; anything else is
+ * INVALID PARAMETER. The data phase of a well-formed command is not modelled here
+ * (its direction and target are open items), so that case keeps the INVALID COMMAND
+ * answer. */
+static void DoNEC_BUFFERCMD(const uint8 *cdb)
+{
+	if(cdb[1] != 0x01 || cdb[2] != 0x00 || cdb[9] != 0x00)
+	 CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+	else
+	 CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_COMMAND);
+}
+
 static void DoREQUESTSENSE(const uint8 *cdb)
 {
 	uint8 data_in[8192];
@@ -2933,8 +2952,8 @@ static SCSICH PCFXCommandDefs[] =
  // TODO: { 0x2F, SCF_REQUIRES_MEDIUM, DoVERIFY10, "Verify(10)" },		// 16.2.11
 
  { 0x34, SCF_REQUIRES_MEDIUM, DoPREFETCH, "Prefetch" },
- // TODO: { 0x3B, 0, 10, DoWRITEBUFFER, "Write Buffer" },		// 8.2.17
- // TODO: { 0x3C, 0, 10, DoREADBUFFER, "Read Buffer" },		// 8.2.12
+ { 0x3B, 0, DoNEC_BUFFERCMD, "Write Buffer" },		// 8.2.17, firmware 4DF4
+ { 0x3C, 0, DoNEC_BUFFERCMD, "Read Buffer" },		// 8.2.12, firmware 4DF4
 
  { 0x42, SCF_REQUIRES_MEDIUM, DoREADSUBCHANNEL, "Read Subchannel" },
  { 0x43, SCF_REQUIRES_MEDIUM, DoREADTOC, "Read TOC" },
