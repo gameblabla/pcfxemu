@@ -102,6 +102,14 @@ DATA IN (CPU PIO); it reads ahead up to 32 sectors after a read, and a READ star
 runs back it (one cold, three warm): treat the numbers as a first fit.  Burned-disc retries (the console's occasional
 70..156 fields) are not modelled.
 
+**Selection while CD-DA plays** (fitted 2026-12-01, `PCFX_CD_SEL_TICK=0` turns it off): the drive answers SEL (BSY, then
+the COMMAND phase) only at its next CD-DA sector, every 1/75 s, so a host waits 0..13.3 ms. Not measured on the bus:
+fitted to FE_game's campfire footage (`FE_game/vids/fe_verify.mkv`), where the game selects the drive for a subchannel
+query with interrupts off a few lines before its floor. On the console 14 of about 38 queries left a black band from the
+horizon down, 4..52 lines long, which an immediate answer cannot produce. With the tick, 3000 emulated fields give 12
+bands (36 %, console about 37 %), but they run longer (mean about 47 lines, console about 21), so the real drive
+answers sooner than a whole sector in some cases.
+
 ## What is still not modelled
 
 * Retry counts and timing of failed reads (an error is reported at once).

@@ -318,6 +318,18 @@ static int32 PCFXInitTimer;
 static int64 PCFXIdleClocks;
 static int64 PCFXSpinStart;		/* monotonic time the motor last started */
 static int32 PCFXReqWait;		/* DATA IN: clocks until the drive raises REQ for the next byte (-1: none due) */
+/* Selection while CD-DA plays: the drive answers SEL (BSY, then the COMMAND phase) only at its next CD-DA sector
+ * (1/75 s), so a host that selects it waits 0..13.3 ms.  Not measured on the bus: fitted to FE_game's campfire
+ * footage (fe_verify.mkv 2026-12-01), where the game selects the drive with interrupts off a few lines before its floor
+ * and 14 of ~38 subchannel queries left a 4..52-line black band from the horizon down (docs/cd-drive-model.md).
+ * PCFX_CD_SEL_TICK=0 answers at once, as before. */
+static uint8 PCFXSelWait, PCFXSelOK;
+static bool PCFXSelTick(void)
+{
+	static int v = -1;
+	if(v < 0) { const char *e = getenv("PCFX_CD_SEL_TICK"); v = !(e && e[0] == '0'); }
+	return v != 0;
+}
 static uint32 PCFXRAStart;		/* read-ahead: the first sector after the last read, ... */
 static int64 PCFXRATime;		/* ... when the drive started reading it, ... */
 static bool PCFXRAValid;		/* ... and whether it is still reading ahead */
@@ -3141,6 +3153,7 @@ static inline void RunCDDA(uint32 system_timestamp, int32 run_time)
 				}
 
 				cdda.CDDAReadPos = 0;
+				if(PCFXSelWait) PCFXSelOK = 1;	/* the drive looks at the bus once per sector */
 
 				uint8 tmpbuf[2352 + 96];
 
@@ -3415,7 +3428,16 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 	}
 	else if(CurrentPhase == PHASE_BUS_FREE)
 	{
-		if(SEL_signal) ChangePhase(PHASE_COMMAND);
+		if(!SEL_signal)
+			PCFXSelWait = PCFXSelOK = 0;
+		else if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && PCFXSelTick() && !PCFXSelOK &&
+		        (cdda.CDDAStatus == CDDASTATUS_PLAYING || cdda.CDDAStatus == CDDASTATUS_SCANNING))
+			PCFXSelWait = 1;
+		else
+		{
+			PCFXSelWait = PCFXSelOK = 0;
+			ChangePhase(PHASE_COMMAND);
+		}
 	}
 	else if(ATN_signal && !REQ_signal && !ACK_signal)
 	{
@@ -3784,6 +3806,8 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 	  SFVAR(PCFXSeekTimer),
 	  SFVAR(PCFXSpinStart),
 	  SFVAR(PCFXReqWait),
+	  SFVAR(PCFXSelWait),
+	  SFVAR(PCFXSelOK),
 	  SFVAR(PCFXRAStart),
 	  SFVAR(PCFXRATime),
 	  SFVAR(PCFXRAValid),
