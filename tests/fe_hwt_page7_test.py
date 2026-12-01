@@ -9,7 +9,7 @@ loop's exact period against the 1365-clk line (with interrupts off a loop whose 
 and never tears), not by TETSU.  It cannot match until the CPU loop timing is exact (the loop-speed gap below).
 Usage: tests/run_fe_hwt_page7_test.sh [-v]   (FE_HWT_DIR = the folder with fe_hwtest.cue and hwtest.map)"""
 import os, re, struct, subprocess, sys, tempfile
-HWT = os.environ.get('FE_HWT_DIR', '/home/anonymous/Documents/DEV/FE_game/build/pcfx_hwtest')
+HWT = os.environ.get('FE_HWT_DIR', '/home/anonymous/Documents/DEV/FE_game/build/hwtest_20261201b')   # the disc filmed 2026-12-01 (later builds add pages 11..16 and move the code)
 EMU = os.environ.get('PCFXEMU', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pcfx-headless'))
 BIOS = os.environ.get('PCFX_BIOS', os.path.expanduser('~/.pcfxemu/pcfx.rom'))
 VERBOSE = '-v' in sys.argv
