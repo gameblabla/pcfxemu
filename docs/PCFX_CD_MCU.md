@@ -12,6 +12,7 @@ folder). Its findings are in `DRIVE_MCU_FINDINGS.md` there.
 | `mednafen/cdrom/upd7810_ops.inc`, `upd7810_tables.inc` | Opcode functions and the opcode tables. **Generated** by `tools/gen_upd7810.py` from MAME's `upd7810_opcodes.cpp` and `upd7810_table.cpp`. Do not edit by hand. |
 | `tools/gen_upd7810.py` | The generator. `python3 tools/gen_upd7810.py <mame>/src/devices/cpu/upd7810 mednafen/cdrom` |
 | `tests/upd7810_firmware_test.c` | Runs the firmware image on the bare core and checks the boot sequence. |
+| `tests/upd7810_handler_probe.c` | Runs one command handler of the firmware with a chosen CDB and state, and reports how it ends (GOOD, or the error sub-code and sense). Used for the HLE answers in "HLE changes made from the firmware". |
 
 MAME's upd7810 code is BSD-3-Clause (copyright Juergen Buchmueller and the MAME
 team). The generated files keep the license header. The generator keeps only the
