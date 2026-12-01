@@ -15,11 +15,17 @@ BIOS = os.environ.get('PCFX_BIOS', os.path.expanduser('~/.pcfxemu/pcfx.rom'))
 VERBOSE = '-v' in sys.argv
 tmp = tempfile.mkdtemp()
 cmd = os.path.join(tmp, 'p.cmd')
-# RUN x6 to page 7 (pages 3 and 5 compute for a while), then I three times: passes A, B, C
-open(cmd, 'w').write(''.join('%d START\n%d NONE\n' % (f, f + 10) for f in (1600, 1700, 3000, 3200, 3400, 5000, 5200, 5400, 5500)) +
-                     ''.join('%d A\n%d NONE\n' % (f, f + 10) for f in (5600, 8200, 9400)))
+# One held press per page (90 fields, so a page busy computing still sees it), then I three times: passes A, B, C.
+# The old script pressed RUN 9 times and counted on the emulator dropping some of them.
+SEQ = [('START', 400), ('START', 2600), ('START', 600), ('START', 2600), ('START', 300), ('START', 300),
+       ('A', 2600), ('A', 1300), ('A', 1300)]
+f, c = 1900, []
+for b, w in SEQ:
+    c.append('%d %s\n%d NONE\n' % (f, b, f + 90)); f += 90 + w
+FRAMES = f
+open(cmd, 'w').write(''.join(c))
 ram = os.path.join(tmp, 'r.ram')
-subprocess.run([EMU, '--pcfx', '--bios-dir', BIOS, '--frames', '9500', '--save-dir', tmp, '--commands', cmd, '--dump', 'ram', ram,
+subprocess.run([EMU, '--pcfx', '--bios-dir', BIOS, '--frames', str(FRAMES), '--save-dir', tmp, '--commands', cmd, '--dump', 'ram', ram,
                 os.path.join(HWT, 'fe_hwtest.cue')], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 MAP = open(os.path.join(HWT, 'hwtest.map')).read()
 sym = lambda n: int(re.search(r'^\s+0x([0-9a-f]+)\s+' + n + r'\s*$', MAP, re.M).group(1), 16)
