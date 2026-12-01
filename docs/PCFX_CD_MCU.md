@@ -1,0 +1,106 @@
+# PC-FX CD drive MCU (uPD78C10): CPU core and LLE status
+
+The PC-FX CD drive runs its own microcontroller. The firmware is a 32 KB EPROM
+(27C256, Rev A and Rev B; see `Microcontroller/` in the PCFX_SCSI_Research
+folder). Its findings are in `DRIVE_MCU_FINDINGS.md` there.
+
+## What is in the tree
+
+| File | What it is |
+|---|---|
+| `mednafen/cdrom/upd7810.h`, `upd7810.c` | uPD7810 / uPD78C10 CPU core in GNU C. The peripheral code (ports, interrupts, serial, timers, A/D) is a hand port of MAME's `upd7810.cpp` (7810 family). |
+| `mednafen/cdrom/upd7810_ops.inc`, `upd7810_tables.inc` | Opcode functions and the opcode tables. **Generated** by `tools/gen_upd7810.py` from MAME's `upd7810_opcodes.cpp` and `upd7810_table.cpp`. Do not edit by hand. |
+| `tools/gen_upd7810.py` | The generator. `python3 tools/gen_upd7810.py <mame>/src/devices/cpu/upd7810 mednafen/cdrom` |
+| `tests/upd7810_firmware_test.c` | Runs the firmware image on the bare core and checks the boot sequence. |
+
+MAME's upd7810 code is BSD-3-Clause (copyright Juergen Buchmueller and the MAME
+team). The generated files keep the license header. The generator keeps only the
+7810-family opcodes (985 of MAME's 1009 functions); the 7801, 7807, 78C05 and
+78C06 variants are not included.
+
+The core keeps MAME's register and flag semantics. Two C-level choices differ
+from MAME:
+
+- The context pointer is `cpu`, not `m`, because MAME's opcode bodies use a
+  local called `m`.
+- Callbacks replace MAME's devcb objects: `upd7810_host_t` carries the external
+  bus read/write, port in/out, serial and timer pins, and the A/D inputs.
+
+Internal RAM (`FF00h`-`FFFFh`) overlays the external bus while `MM` bit 3 is set.
+MAME does this through its `ram_view`, and the generator maps `MOV MM,A` onto it.
+
+## Verified
+
+- Builds with no warnings under the headless build (`make -f Makefile.headless`).
+- `tests/upd7810_firmware_test.c` passes on Rev A and Rev B. The boot sequence
+  matches the findings: `MM` is `0Fh`, the internal RAM and SRAM clears run, and
+  the program reaches its main loop at `0A00h`.
+
+## Not done: the LLE bridge
+
+The core runs the firmware, but nothing connects it to the emulator's SCSI path
+yet. `scsicd.c` is still the HLE. The firmware's hardware interface is mapped only
+in part:
+
+- **`A080`–`A08F` (gate array IC402, the host bus side).** `A08B` is the data
+  register. `A08C` bit 5 is the "byte pending from host" handshake (tested at
+  `4733` and `48C5`). `A088` is read after the data phase. `A089`, `A08D`, `A08E`
+  and `A08F` are control bits set through `4062` and `4071`. The `A080`/`A081`,
+  `A082`/`A083` and `A086`/`A087` pairs hold 16-bit counts and addresses.
+- **`8000`–`9FFF`.** `900B` gets the bus phase code (`DE` at selection). `900E`,
+  `900F` and `9011` are set at boot. The `9000` window is not plain RAM: `67BB`
+  reads a latched parallel bus through `PA` (`PA` bit 3 is `inrst_n`). So `9003`
+  is an event register for the mechanism ICs, and `41F1` waits for its bit 6.
+- **`A/D` inputs.** `AN4`-`AN7` are the lid switch, the sled end switch and two
+  unused inputs (`28C2` loop, `C460`-`C463`).
+- **Serial port.** The sync serial port talks to the DSP and SSP (`CALT 86`,
+  `2E4A`). The listing's pin names (`SQSO`/`SQCK`, on `PC0`/`PC2`) are the
+  original author's assumption, not checked against hardware.
+- **Interrupts.** The `INT1/INT2_n` vector (`0010`) goes to `018F`, which jumps to
+  `62B8` when INT2 is unmasked. `62B8` reads the `9003` event register and dispatches
+  on its bits (bit 0 → `C4D3` bit 5 and `41F1`, bit 2 → `63A6`, bit 4 → `62FA`). So
+  INT2 is a mechanism-event path. Nothing in that handler is shown to be the SCSI
+  selection. The earlier note "INT2 is the selection event from the gate array (`PC3`)"
+  was taken from a listing comment and is not verified. `INT1` is the subcode block
+  sync. `INTT` is the timer tick. The selection path is still unidentified: `C4DC`
+  bit 1 gates `CALL 4704` at `0A42`, and it is set only at `58BD`, in the
+  command-completion routine, not by an interrupt.
+
+Experiment (`lle.c`, not in the tree): a TEST UNIT READY was driven through a
+minimal gate-array model with a selection pulse. The firmware handled `INT2`
+(the `41F1` acknowledge path with `9003` bit 6 held high), returned to its
+service loop, and did not enter the command phase (`4704`). The `9003` event bit
+was swept over `01`, `02`, `04`, `08`, `10`, `20` and `80`, and the result was the
+same for all of them. What is missing is the gate array's selection semantics and
+the flag that gates `CALL 4704` (`C4DC` bit 1, checked at `0A42`).
+
+Next steps, in order:
+
+1. Pin down the selection and command-phase handshake on `A08C`/`A08B`/`A089`, and
+   what sets `C4DC` bit 1. Check each step against the firmware code, not against
+   the existing comments, some of which are wrong. The bus side is now decoded in
+   `Microcontroller/BOOT_BUS_TRANSCRIPT.md` (from the DSLogic boot capture, with
+   `tools/scsi_bus_decode.py`). It gives the real selection timing, the CDBs and
+   the replies, to test the bridge against.
+2. Model `9000`-`900F` as the mechanism interface. Start with the values the
+   firmware needs to report "disc present, spindle locked, sled home".
+3. Connect the gate array to `scsicd.c`'s bus signals (`SCSICD_Set*`/`Get*`),
+   behind an option (for example `PCFX_DRIVE_MCU=<firmware>`), so the HLE stays
+   the default until the LLE path passes the existing tests.
+
+## HLE changes made from the firmware
+
+- **WRITE BUFFER (3Bh) and READ BUFFER (3Ch)** are in the command table now. Both
+  go to `DoNEC_BUFFERCMD`, which checks the CDB the way the firmware's shared
+  handler does (`4DF4`): byte 1 must be `01h`, byte 2 `00h`, byte 9 `00h`, or the
+  command gets INVALID PARAMETER. A well-formed CDB still gets INVALID COMMAND,
+  because the firmware's data phase for these commands has not been traced. The
+  LLE path is the way to settle that.
+- **EJECT (DCh) and PREVENT/ALLOW (1Eh).** The findings said the HLE ejects on
+  DCh. It does not. `DoNEC_EJECT` and `DoPREVENTALLOWREMOVAL` already return
+  ILLEGAL REQUEST with INVALID REQUEST IN CDB (27h). That matches the firmware,
+  where both opcodes jump to `61E4` at `6F85`. The EJECT routine after `6F85` is
+  dead code. The findings document has been corrected.
+- **Still unimplemented in the HLE:** RESERVE (16h), RELEASE (17h), SEND
+  DIAGNOSTIC (1Dh) and VERIFY (2Fh, AFh). The firmware dispatches all four. The HLE
+  answers INVALID COMMAND for them. The correct answers need the LLE path.
