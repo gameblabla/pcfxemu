@@ -88,6 +88,44 @@ Next steps, in order:
    behind an option (for example `PCFX_DRIVE_MCU=<firmware>`), so the HLE stays
    the default until the LLE path passes the existing tests.
 
+## Bring-up findings (2026-12-01)
+
+`tests/upd7810_bringup_trace.c` runs the Rev A image on the bare core with a
+guessed bus (options in its header). What the firmware needs, traced from the
+code and checked by the runs:
+
+- **Board ID.** `41C1` reads AN0-AN3 and stores `C4D0 = B ^ 0Fh`. With AN0, AN2
+  and AN3 high and AN1 low (the PC-FX pull-ups, per the comment at `41C1`), the
+  ID is 2 (`C4CC`). `C4D0` bit 3 must then be clear for the command section.
+- **Command gate.** `0A03` needs `C4DF` bit 6 set, and `0A08` needs `C4D0`
+  bit 3 clear. Both hold after init. The command section then reaches
+  `0A32`, which calls the tick `CALT 90h` (`12CC`). In mode 0 that tick ends in
+  `JMP 0A00` through `12C6`, so `0A3C`-`0A63` (the `0A42` gate and the `4704`
+  CDB receive) is not reached in the runs so far.
+- **Mode machine.** The tick dispatches on the mode byte `C40E` through the
+  table at `1FCC`. Mode 0 goes to `1FF3`: if `C403 != 1` it runs `CALT 9Ah`
+  (`12C6`, the restart). `C403` is written only inside the mode handlers, so
+  mode 0 does not leave by itself. Only `CALT 8Eh` (`2578`: `C40E = A`,
+  `C403 = 1`) releases it.
+- **What calls `CALT 8Eh`.** The servo routines at `0494`-`051A`, and the mode
+  handlers. With AN4-AN7 low (the default) none of them run. With AN4-AN7 high
+  (`80h`, `FFh` or `40h`) `2578` runs and the firmware walks the spin-up steps:
+  `C40E` = 02, 00, 06, 04 and `C402` = 0-4. Within 100 M machine cycles it falls
+  back to mode 0 and restarts. In 300 M cycles it never reaches `0A42`.
+- **Init ack.** `41F1` waits for `9003` bit 6 (the ACK). With bit 6 clear the
+  firmware stalls there. Bit 6 set is needed, and nothing else in `9003` was
+  tested as a gate.
+- **Interrupts.** INTT (`0008` → `018A`, which only sets `C40D` bit 7) runs about
+  1,600 times per 30 M cycles. INT2 is masked during init (`41F1` sets `MKL` bit
+  4 at `420E`) and is unmasked only at `4256` (reached from `59B9` → `4218`) and
+  at `0BF9`. An INT2 pulse therefore has no effect in mode 0.
+
+So the blocker is the servo side: which `9003` bits and AN4-AN7 levels the
+spindle, focus and sled report, and in what order. None of that is in the SCSI
+capture. The next step is a mechanism model (`9000`-`900F` and `A080`-`A08F`
+answers) chosen by trying what lets the firmware pass `2578` and reach `0A42`,
+then checking each answer against the code that reads it.
+
 ## HLE changes made from the firmware
 
 - **WRITE BUFFER (3Bh) and READ BUFFER (3Ch)** are in the command table now. Both
