@@ -2708,13 +2708,13 @@ static uint16 KING_Read16_impl(const v810_timestamp_t timestamp, uint32 A)
                         }
 			break;
 
-		case 0x0F: ret = king->PageSetting;
+		/* FE_game hardware test disc page 7 C (console photos 2026-12-01): 0x0F's high half reads 0; 0x10..0x15 (and
+		 * their 0x90.. aliases) all read the BG mode register, in both halves. */
+		case 0x0F: ret = msh ? 0 : king->PageSetting;
 			   break;
 
-                case 0x10: ret = REGGETHW(king->bgmode, msh);
-			   break;
-
-		case 0x15: ret = king->MPROGControl;
+                case 0x10: case 0x11: case 0x12: case 0x13: case 0x14: case 0x15:
+			   ret = king->bgmode & 0xFFFF;
 			   break;
 
 		case 0x61: ret = king->KRAM_Mode;
@@ -3024,8 +3024,25 @@ static uint32 KING_LinePos(void)
  }
 }
 
-/* Is the BG fetch using bank-half `mbank`'s slot `t` clocks from now?  *grant: the fitted CPU grant dot. */
-static bool KING_BGFetchAt(unsigned mbank, uint32 t, bool *grant)
+/* Is a BG fetch holding KRAM bank `mbank` `t` clocks from now, against a CPU read (`read`) or write?  *grant: the fitted
+ * CPU grant dot.
+ * A slot holds the KRAM bank its BG's data lives in (the CG address, or the BAT address for a BAT code), not the bank of
+ * its microprogram half: FE_game hardware test disc page 7 (console photos 2026-12-01, all 16 slots one code): with BG2's
+ * CG in bank B, cg2 slots leave bank A writes at the NOP cost (1.30 us) and hold bank B writes (2.78 us), while BG0/BG1/
+ * BG3, BAT and ROTATE codes hold bank A only (3.75-3.85 us, bank B 0.57 us); the KRAM lab's ROTATE half (BG0's CG in
+ * bank B) holds bank B.  (The page's 16 / 64K / BAT columns look fetch-free after WA because the test restores 0x15 from
+ * a read, and 0x15 reads the BG mode register: an even mode turns the microprogram off.) */
+static bool KING_FetchHoldsBank(uint16 mp, unsigned mbank)
+{
+ if(mp & 0x100u) return false;
+ const unsigned bg = (mp >> 6) & 3u;
+ if(!((king->priority >> (bg * 3u)) & 7u)) return false;
+ const unsigned type = (mp >> 3) & 3u;
+ const uint32 addr = (type == 2u ? king->BGBATAddr[bg] : king->BGCGAddr[bg]) * 1024u;
+ return ((addr >> 17) & 1u) == mbank;
+}
+
+static bool KING_BGFetchAtK(unsigned mbank, uint32 t, bool *grant)
 {
  if(grant) *grant = false;
  if(!(king->MPROGControl & 1u)) return false;
@@ -3035,12 +3052,13 @@ static bool KING_BGFetchAt(unsigned mbank, uint32 t, bool *grant)
  if(line < 22 || line >= 262) return false;
  const uint32 fp = (pos0 + t + KING_FETCH_LEAD) % KING_LINE_CLK;
  if(fp >= KING_FETCH_CLK) return false;
- const uint16 mp = king->MPROGData[(mbank & 1u) * 8u + ((fp / 4u) & 7u)];
- if(mp & 0x100u) return false;
- if(!((king->priority >> (((mp >> 6) & 3u) * 3u)) & 7u)) return false;
+ const unsigned s = (fp / 4u) & 7u;
+ if(!KING_FetchHoldsBank(king->MPROGData[s], mbank & 1u) &&
+    !KING_FetchHoldsBank(king->MPROGData[8u + s], mbank & 1u)) return false;
  if(grant) *grant = (fp / 4u) % KING_CPU_GRANT_DOTS == KING_CPU_GRANT_DOTS - 1u;
  return true;
 }
+static bool KING_BGFetchAt(unsigned mbank, uint32 t, bool *grant) { return KING_BGFetchAtK(mbank, t, grant); }
 
 static v810_timestamp_t KING_KBusGrantDeadline(v810_timestamp_t accepted,
                                                v810_timestamp_t now,
@@ -3057,7 +3075,7 @@ static v810_timestamp_t KING_KBusGrantDeadline(v810_timestamp_t accepted,
  for(unsigned guard = 0; guard < 1024 && grants < required_grants; guard++, delta += 4)
  {
   bool grant_dot;
-  if(KING_BGFetchAt(mbank, delta, &grant_dot) && !(spaced && grant_dot)) continue;
+  if(KING_BGFetchAtK(mbank, delta, &grant_dot) && !(spaced && grant_dot)) continue;
   const uint32 grant_time = now + delta;
   const unsigned i = (grant_time / 4u) & (KING_KBUS_SLOTS - 1u);
   const bool peripheral = king->KBusSlotSource[bank & 1u][i] && king->KBusSlotTime[bank & 1u][i] == grant_time;

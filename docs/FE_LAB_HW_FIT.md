@@ -50,3 +50,15 @@ Known gaps (in the test): T1 / T2 ns (ALU loops around TETSU reads run 3 % / 6.5
 RAM loads fitted T2 and the lab, but made DIAG11 tank rows C and H, already slower than the console, fail), T5's
 interrupt count (1174 vs 1200: the timer interrupt is cheap, P3 IRQ).  The emulator is ~1.5 % fast on almost every lab
 row, too; T4 (KRAM seek + read under the fetch) is 1 % slow.
+
+## FE_game hardware test disc, page 7 (KING fuzz, console photos 2026-12-01)
+
+- A microprogram slot holds the KRAM bank its BG's data is in (CG address, BAT address for a BAT code), not the bank of
+  its microprogram half: BG2-CG slots (BG2 in bank B) leave bank A writes at the NOP cost and hold bank B; BG0/BG1/BG3,
+  BAT and ROTATE slots hold bank A only.  Fixes WA cg2 (3.85 -> 1.2 us), WB under bank-A codes (2.49 -> 0.54 us) and
+  W32 (4.78 -> 1.09 us).
+- KING registers 0x10..0x15 (and the 0x90.. aliases) all read the BG mode register in both halves; 0x0F's high half
+  reads 0.  This also explains the page's "mode effect" on reads: the test restores 0x15 from a read, so in an even BG
+  mode (16, 64K, 64K BAT) it turns the microprogram off for RR/RS/W32/VB.
+- tests/run_fe_hwt_page7_test.sh pins passes A-C (81 rows, 0 FAIL).  Known gap: loops with no fetch in the way (NOP,
+  the blank, microprogram off) are 5-10 % fast, the same CPU loop-speed gap as page 1's T1/T2 and page 5's L1-L4.
