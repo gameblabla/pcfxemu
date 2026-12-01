@@ -1315,6 +1315,7 @@ static bool DoRealDMA(uint8 db)
 }
 
 static uint32 KING_LinePos(void);
+v810_timestamp_t KING_LineZeroTS;    /* when the current line's active part (KING_LinePos() 0) began; lines are KING_LINE_CLK long */
 #define KING_LINE_CLK            1365
 #define KING_COUNTER_DELAY       38    /* the raster counter (and KING's raster IRQ) change this long after the hblank starts */
 /* TETSU's status port (0x300) read by the CPU at `timestamp`, KING already brought up to it.
@@ -1614,6 +1615,7 @@ void KING_ResetTS(v810_timestamp_t ts_base)
 {
  SCSICD_ResetTS(ts_base);
 
+ KING_LineZeroTS = ts_base - (v810_timestamp_t)(king->lastts - KING_LineZeroTS);
  king->lastts = ts_base;
 
  if(king->dma_cycle_counter & 0x40000000)
@@ -3199,9 +3201,10 @@ static v810_timestamp_t KING_KRAMSlotDrainDeadline(v810_timestamp_t accepted,
  * run 7..13 % slow (all pass without it), and the hwtest disc's T1 torn count (tests/fe_hwt_test.py) is 10197 against
  * the console's 4298 (7171 without the hold, from the SETF timing; 4300 with neither).  Something the hold stands for
  * is not a fixed per-line window.
- * Hwtest page 11 (console 2026-12-01 12-14-46.mkv) times single accesses: the console holds once a line ~25..32 clk at line
- * position ~1260..1320 (A ~1100 here), on RAM stores, I/O reads and cache-off fetches alike.  A = 1100 puts the hold there but
- * makes the KRAM lab's active-display write rows 6..21 % slow and T4 15 % slow, so A stays 330 until that is understood. */
+ * Hwtest page 11 (console 2026-12-01 12-14-46.mkv, tests/fe_hwt_p11_test.py) shows no hold here: the console's is at line
+ * position ~1100, on the CPU's bus (RAM stores, cache-off fetches, the timer, KING-bus reads; not RAM loads, not posted
+ * writes).  That one is modelled in shell/emu/core.c (PCFX_BUSHOLD_*), off by default: turning it on and this one off moves
+ * the older rows this one was fitted to (page 7 'WB cg2', lab P2), so what this window stands for is still open. */
 static int IOHoldA = -1, IOHoldB = 0;
 static v810_timestamp_t KING_IOHold(const v810_timestamp_t timestamp, v810_timestamp_t start)
 {
@@ -3252,6 +3255,12 @@ uint32 KING_IOBusRead(const v810_timestamp_t timestamp, uint32 A)
  king->IOBusPrevUntil = king->IOBusBusyUntil = timestamp + cost;
  king->IOSinceKRAMWrite = 1;
  return cost;
+}
+
+/* clk until the I/O bus has finished every queued write (core.c PCFX_IODRAIN) */
+uint32 KING_IOBusDrain(const v810_timestamp_t timestamp)
+{
+ return king->IOBusBusyUntil > timestamp ? (uint32)(king->IOBusBusyUntil - timestamp) : 0u;
 }
 
 uint16 KING_SysWaitStatesRead(void) { return king->SysWaitStates; }
@@ -5561,7 +5570,8 @@ static void MDFN_FASTCALL KING_RunGfx(int32 clocks)
    HPhase = (HPhase + 1) % HPHASE_COUNT;
    switch(HPhase)
    {
-    case HPHASE_ACTIVE: vdc_lb_pos = 0;
+    case HPHASE_ACTIVE: KING_LineZeroTS = (v810_timestamp_t)(king_gfx_ts + HPhaseCounter);
+			vdc_lb_pos = 0;
 			fx_vce.in_hblank = false;
 			DoHBlankVCECaching();
 			DrawActive();

@@ -115,21 +115,29 @@ static uint16 MDFN_FASTCALL mem_rhword(v810_timestamp_t *timestamp, uint32 A)
  }
  else if(A >= 0xA0000000 && A <= 0xA3FFFFFF)
  {
+  BUSHOLD_R
+  KBUS_R
   (*timestamp) += KING_IOBusRead(*timestamp, A);
   return(FXVCE_Read16(0x4));
  }
  else if(A >= 0xA4000000 && A <= 0xA7FFFFFF)
  {
+  BUSHOLD_R
+  KBUS_R
   (*timestamp) += KING_IOBusRead(*timestamp, A);
   return(VDC_Read16(fx_vdc_chips[0], 1, false));
  }
  else if(A >= 0xA8000000 && A <= 0xABFFFFFF)
  {
+  BUSHOLD_R
+  KBUS_R
   (*timestamp) += KING_IOBusRead(*timestamp, A);
   return(VDC_Read16(fx_vdc_chips[1], 1, false));
  }
  else if(A >= 0xAC000000 && A <= 0xAFFFFFFF)
  {
+  BUSHOLD_R
+  KBUS_R
   (*timestamp) += KING_IOBusRead(*timestamp, A);
   (*timestamp) += KING_KRAMReadWaitCycles(*timestamp, 0x604);
   uint16 ret = KING_Read16((*timestamp), 0x604);
@@ -277,22 +285,30 @@ static void MDFN_FASTCALL mem_whword(v810_timestamp_t *timestamp, uint32 A, uint
  }
  else if(A >= 0xB0000000 && A <= 0xB3FFFFFF)
  {
+  BUSHOLD_W
+  KBUS_W
   (*timestamp) += KING_IOBusWrite(*timestamp, A);
   FXVCE_Write16(0x4, V);
  }
  else if(A >= 0xB4000000 && A <= 0xB7FFFFFF)
  {
+  BUSHOLD_W
+  KBUS_W
   (*timestamp) += KING_IOBusWrite(*timestamp, A);
   VDC_Write16(fx_vdc_chips[0], 1, V);
  }
  else if(A >= 0xB8000000 && A <= 0xBBFFFFFF)
  {
+  BUSHOLD_W
+  KBUS_W
   (*timestamp) += KING_IOBusWrite(*timestamp, A);
   VDC_Write16(fx_vdc_chips[1], 1, V);
  }
  else if(A >= 0xBC000000 && A <= 0xBFFFFFFF)
  {
   uint32 wait;
+  BUSHOLD_W
+  KBUS_W
   wait = KING_KRAMWriteWaitCycles(*timestamp, 0x604);
   (*timestamp) += wait;
   KING_Write16((*timestamp), 0x604, V);

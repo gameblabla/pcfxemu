@@ -125,6 +125,66 @@ extern int v810_ifetch_flag;
  *    store moves the open page: K17 'st X; ld Y' = 14.0 vs 'st X; ld X' = 8.0).  A second store waits for the first
  *    (K17 st;k nop;st 8K apart: 10.1 at k=0, 10.4 at k=2, hidden from k=4), and a read that finds a write in flight
  *    waits for it plus a 2-clk turnaround (K17 'st X; ld X' 8.0 vs 'ld X; ld X' 5.0). */
+/* Page 11 of the FE_game hardware test disc (console capture 2026-12-01 12-14-46.mkv, tests/fe_hwt_p11_test.py) times single
+ * accesses in a stopwatch loop.  The console holds the bus once a line for ~23..32 clk, ~1260..1320 clk after the raster
+ * counter's change, in the blank as in the display (so not KING's fetch): RAM stores, cache-off fetches, the 0xFC0 timer and
+ * KING-bus reads are held; RAM loads and posted KING-bus writes are not.  The model below (PCFX_BUSHOLD_*) places that hold
+ * (R = KING line position 1100, W = 29) and puts every page 11 row's position and extra clk where the console has them, but
+ * it is OFF by default: with it (and without KING_IOHold, the older fit at line position 330 it should replace) the older
+ * captures move: page 7 'WB cg2' -16 %, lab P2 d=21..70 -5..-12 %, page 12 'gap' torn counts +12..53 %; KRAM reads held in
+ * the blank make T4 +15 % (the hblank KRAM read window's end is a cliff).  So the page 8 / lab rows KING_IOHold was fitted to
+ * carry an effect that is not this hold.  PCFX_BUSHOLD_W=29 turns it on; PCFX_BUSHOLD_MASK picks what it holds:
+ *   1 RAM loads  2 RAM stores (CPU)  4 RAM stores (DRAM side)  8 cache-off / refill fetches  16 KING-bus reads (before)
+ *   32 KING-bus writes  64 system board reads (timer)  128 system board writes  0x100 KING-bus reads (the data's return)
+ * 0x14C fits page 11 best and keeps T4.  Three more page 11 base costs, also off (each moves an older row):
+ *   PCFX_TIMER_EXTRA=1   a 0xFC0 timer read costs 4 clk, not 3 (page 11 '-' 12.1, 'tmr' 21.3; lab D40 read stays 3.5)
+ *   PCFX_KSWITCH_R=3     a KING-bus read right after a RAM / system board access costs 3 more (page 11 tets/ksta/vdc 29.5)
+ *   PCFX_IODRAIN=4       an I/O read waits until the posted I/O writes have drained, its own issue included (page 11 wsk
+ *                        37.6; page 15's reads after palette writes) -- breaks lab P2 d=56/70 and P6's CD field counts */
+extern v810_timestamp_t KING_LineZeroTS;
+static int BusHoldR = -1, BusHoldW = 0, BusHoldClose = 1, BusHoldMask = 0x14C;
+static int IODrain = 0, TimerExtra = 0, KingSwitchR = 0, BusLastKING = 0;
+static v810_timestamp_t RAM_LastTS;	/* the last DRAM cycle, to see whether a hold (refresh) came between */
+static void BusHoldInit(void)
+{
+ const char *e = getenv("PCFX_BUSHOLD_R"); BusHoldR = (e && *e) ? atoi(e) : 1100;
+ e = getenv("PCFX_BUSHOLD_W"); BusHoldW = (e && *e) ? atoi(e) : 0;
+ e = getenv("PCFX_BUSHOLD_MASK"); BusHoldMask = (e && *e) ? (int)strtol(e, NULL, 0) : 0x14C;
+ e = getenv("PCFX_BUSHOLD_CLOSE"); BusHoldClose = (e && *e) ? atoi(e) : 1;
+ e = getenv("PCFX_IODRAIN"); IODrain = (e && *e) ? atoi(e) : 0;
+ e = getenv("PCFX_TIMER_EXTRA"); TimerExtra = (e && *e) ? atoi(e) : 0;
+ e = getenv("PCFX_KSWITCH_R"); KingSwitchR = (e && *e) ? atoi(e) : 0;
+}
+/* `ts` moved past the hold if a bus cycle starting then would fall in it; *start = when the last hold began */
+static inline v810_timestamp_t PCFX_BusHoldAt(v810_timestamp_t ts, v810_timestamp_t *start)
+{
+ int32 into = (int32)(ts - KING_LineZeroTS - BusHoldR) % 1365;
+ if(into < 0) into += 1365;
+ if(into < BusHoldW) { ts += BusHoldW - into; into = BusHoldW; }
+ if(start) *start = ts - into;
+ return ts;
+}
+#define BUSHOLDC(c)	{ if(BusHoldR < 0) BusHoldInit(); if(BusHoldW > 0 && (BusHoldMask & (c))) (*timestamp) = PCFX_BusHoldAt(*timestamp, NULL); }
+#define KPOSTHOLD	{ if(BusHoldW > 0 && (BusHoldMask & 0x100)) (*timestamp) = PCFX_BusHoldAt(*timestamp, NULL); }
+#define KBUSA(A)	((A) >= 0x300 && (A) <= 0x6FF)
+#define KBUS_R		{ if(!BusLastKING) (*timestamp) += KingSwitchR; BusLastKING = 1; }
+#define KBUS_W		{ BusLastKING = 1; }
+#define OBUS		{ BusLastKING = 0; }
+#define BUSHOLD_R	{ BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 16 : 64) if(IODrain) (*timestamp) += KING_IOBusDrain((*timestamp) - (IODrain - 1)); }
+#define BUSHOLD_W	BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 32 : 128)
+/* a DRAM cycle: held like any bus cycle, and a hold since the last DRAM cycle closed the open page */
+#define RAMHOLD	\
+{					\
+  if(BusHoldR < 0) BusHoldInit();	\
+  if(BusHoldW > 0)			\
+  {					\
+   v810_timestamp_t hs;			\
+   const v810_timestamp_t h_ = PCFX_BusHoldAt(*timestamp, &hs); \
+   if(BusHoldMask & (v810_ifetch_flag ? 8 : 1)) (*timestamp) = h_; \
+   if(BusHoldClose && RAM_LastTS < hs) RAM_LPA = 1; \
+   RAM_LastTS = (*timestamp);		\
+  }					\
+}
 #define RAM_PAGE_PEN	3
 #define RAM_WRITE_CLK	2
 #define RAM_TURN_CLK	2
@@ -410,6 +470,8 @@ extern void v810_prof_report(unsigned long long frames);
   RAMLP_PROFILE				\
   if(!v810_ifetch_flag && (*timestamp) < RAM_WrDone)	\
    (*timestamp) = RAM_WrDone + RAM_TURN_CLK; \
+  RAMHOLD				\
+  if(!v810_ifetch_flag) BusLastKING = 0; \
   if((A & RAM_PageNOTMask) != RAM_LPA)	\
   {					\
    (*timestamp) += RAM_PAGE_PEN;	\
@@ -427,19 +489,36 @@ extern void v810_prof_report(unsigned long long frames);
 #define RAMLP_LOG_W
 #endif
 
-/* RAM writes are posted (see RAM_WRITE_CLK): wait only for the write before this one */
-#define RAMLPCHECK_W	\
-{					\
-  RAMLP_LOG_W				\
-  if((*timestamp) < RAM_WrDone)		\
-   (*timestamp) = RAM_WrDone;		\
-  RAM_WrDone = (*timestamp) + RAM_WRITE_CLK; \
-  if((A & RAM_PageNOTMask) != RAM_LPA)	\
-  {					\
-   RAM_WrDone += RAM_PAGE_PEN; RAMLP_PROFILE_WPEN(RAM_PAGE_PEN) \
-   RAM_LPA = A & RAM_PageNOTMask;	\
-  }					\
+/* RAM writes are posted into a two-deep queue (see RAM_WRITE_CLK): a store waits only for the write before the last one.
+ * FE_game hwtest page 11 (console 2026-12-01): 'stopwatch read, st.h, st.w, st.w' 19.3 clk a pass, 22.0 with a one-deep
+ * queue, 18.0 with two; DIAG12 K17 and the KRAM lab (P3 IRQ warm, the handler's pushes) fit it too. */
+#define RAM_WR_QUEUE	2
+static v810_timestamp_t RAM_WrPrev;	/* when the write queued before the last one completes */
+static inline void RAM_Store(v810_timestamp_t *timestamp, uint32 A)
+{
+ v810_timestamp_t ws, hs = 0;
+ if(BusHoldR < 0) BusHoldInit();
+ if((*timestamp) < (RAM_WR_QUEUE > 1 ? RAM_WrPrev : RAM_WrDone))
+  (*timestamp) = (RAM_WR_QUEUE > 1 ? RAM_WrPrev : RAM_WrDone);
+ if(BusHoldW > 0 && (BusHoldMask & 2)) (*timestamp) = PCFX_BusHoldAt(*timestamp, NULL);
+ ws = (*timestamp) > RAM_WrDone ? (*timestamp) : RAM_WrDone;
+ if(BusHoldW > 0)
+ {
+  const v810_timestamp_t h_ = PCFX_BusHoldAt(ws, &hs);
+  if(BusHoldMask & 4) ws = h_;
+  if(BusHoldClose && RAM_LastTS < hs) RAM_LPA = 1;
+  RAM_LastTS = ws;
+ }
+ BusLastKING = 0;
+ RAM_WrPrev = RAM_WrDone;
+ RAM_WrDone = ws + RAM_WRITE_CLK;
+ if((A & RAM_PageNOTMask) != RAM_LPA)
+ {
+  RAM_WrDone += RAM_PAGE_PEN; RAMLP_PROFILE_WPEN(RAM_PAGE_PEN)
+  RAM_LPA = A & RAM_PageNOTMask;
+ }
 }
+#define RAMLPCHECK_W	{ RAMLP_LOG_W RAM_Store(timestamp, A); }
 
 static v810_timestamp_t next_pad_ts, next_timer_ts, next_adpcm_ts, next_king_ts;
 
@@ -494,6 +573,8 @@ static void RebaseTS(const v810_timestamp_t timestamp, const v810_timestamp_t ne
 	next_adpcm_ts -= (timestamp - new_base_timestamp);
 	next_king_ts -= (timestamp - new_base_timestamp);
 	RAM_WrDone = (RAM_WrDone > timestamp) ? new_base_timestamp + (RAM_WrDone - timestamp) : 0;
+	RAM_LastTS = new_base_timestamp - (timestamp - RAM_LastTS);
+	RAM_WrPrev = (RAM_WrPrev > timestamp) ? new_base_timestamp + (RAM_WrPrev - timestamp) : 0;
 	//printf("RTS: %d %d %d %d\n", next_pad_ts, next_timer_ts, next_adpcm_ts, next_king_ts);
 }
 
@@ -648,6 +729,8 @@ static void PCFX_Reset(void)
 
  RAM_LPA = 0;
  RAM_WrDone = 0;
+ RAM_LastTS = 0;
+ RAM_WrPrev = 0;
 
  ExBusReset = 0;
  BackupControl = 0;

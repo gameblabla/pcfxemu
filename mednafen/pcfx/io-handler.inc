@@ -2,6 +2,7 @@
 
 static uint8 MDFN_FASTCALL port_rbyte(v810_timestamp_t *timestamp, uint32 A)
 {
+ BUSHOLD_R
  if(A <= 0x0FF)
   return(FXINPUT_Read8(A, (*timestamp)));
  else if(A >= 0x100 && A <= 0x2FF) // SOUNDBOX dummy
@@ -10,18 +11,21 @@ static uint8 MDFN_FASTCALL port_rbyte(v810_timestamp_t *timestamp, uint32 A)
  }
  else if(A >= 0x300 && A <= 0x3FF) // FXVCE
  {
+  KBUS_R
   (*timestamp) += KING_IOBusRead(*timestamp, A);
   KING_Update(*timestamp);        /* the raster counter and blanking flag as of this read */
   return(FXVCE_ReadStatus16(*timestamp, A));
  }
  else if(A >= 0x400 && A <= 0x5FF) // 0x400-0x4FF: VDC-A ; 0x500-0x5FF: VDC-B
  {
+  KBUS_R
   (*timestamp) += KING_IOBusRead(*timestamp, A);
   return(VDC_Read16(fx_vdc_chips[(A >> 8) & 0x1], (A & 4) >> 2, false));
  }
  else if(A >= 0x600 && A <= 0x6FF)
  {
   uint8 v;
+  KBUS_R
   (*timestamp) += KING_IOBusRead(*timestamp, A);
   (*timestamp) += KING_KRAMReadWaitCycles(*timestamp, A);
   v = KING_Read8((*timestamp), A);
@@ -58,6 +62,7 @@ static uint8 MDFN_FASTCALL port_rbyte(v810_timestamp_t *timestamp, uint32 A)
  }
  else if(A >= 0xf00 && A <= 0xfff)
  {
+  OBUS (*timestamp) += TimerExtra;
   return(FXTIMER_Read8(A, (*timestamp)));
  }
  #ifdef HAVE_HUC6273
@@ -72,8 +77,13 @@ static uint8 MDFN_FASTCALL port_rbyte(v810_timestamp_t *timestamp, uint32 A)
  return(0x00);
 }
 
+static uint16 MDFN_FASTCALL port_rhword_(v810_timestamp_t *timestamp, uint32 A);
+/* (the bus hold's KING-bus read return, see core.c) */
 static uint16 MDFN_FASTCALL port_rhword(v810_timestamp_t *timestamp, uint32 A)
+{ uint16 v = port_rhword_(timestamp, A); if(KBUSA(A)) KPOSTHOLD return v; }
+static uint16 MDFN_FASTCALL port_rhword_(v810_timestamp_t *timestamp, uint32 A)
 {
+ BUSHOLD_R
  if(A <= 0x0FF)
   return(FXINPUT_Read16(A, (*timestamp)));
  else if(A >= 0x100 && A <= 0x2FF) // SOUNDBOX dummy
@@ -82,18 +92,21 @@ static uint16 MDFN_FASTCALL port_rhword(v810_timestamp_t *timestamp, uint32 A)
  }
  else if(A >= 0x300 && A <= 0x3FF) // FXVCE
  {
+  KBUS_R
   (*timestamp) += KING_IOBusRead(*timestamp, A);
   KING_Update(*timestamp);        /* the raster counter and blanking flag as of this read */
   return(FXVCE_ReadStatus16(*timestamp, A));
  }
  else if(A >= 0x400 && A <= 0x5FF) // 0x400-0x4FF: VDC-A ; 0x500-0x5FF: VDC-B
  {
+  KBUS_R
   (*timestamp) += KING_IOBusRead(*timestamp, A);
   return(VDC_Read16(fx_vdc_chips[(A >> 8) & 0x1], (A & 4) >> 2, false));
  }
  else if(A >= 0x600 && A <= 0x6FF)
  {
   uint16 v;
+  KBUS_R
   (*timestamp) += KING_IOBusRead(*timestamp, A);
   (*timestamp) += KING_KRAMReadWaitCycles(*timestamp, A);
   v = KING_Read16((*timestamp), A);
@@ -127,6 +140,7 @@ static uint16 MDFN_FASTCALL port_rhword(v810_timestamp_t *timestamp, uint32 A)
  }
  else if(A >= 0xf00 && A <= 0xfff)
  {
+  OBUS (*timestamp) += TimerExtra;
   return(FXTIMER_Read16(A, (*timestamp)));
  }
  #ifdef HAVE_HUC6273
@@ -143,6 +157,7 @@ static uint16 MDFN_FASTCALL port_rhword(v810_timestamp_t *timestamp, uint32 A)
 
 static void MDFN_FASTCALL port_wbyte(v810_timestamp_t *timestamp, uint32 A, uint8 V)
 {
+ BUSHOLD_W
   if(A <= 0x0FF)
    FXINPUT_Write8(A, V, (*timestamp));
   else if(A >= 0x100 && A <= 0x1FF)
@@ -157,11 +172,13 @@ static void MDFN_FASTCALL port_wbyte(v810_timestamp_t *timestamp, uint32 A, uint
   }
   else if(A >= 0x300 && A <= 0x3FF) // FXVCE
   {
+   KBUS_W
    (*timestamp) += KING_IOBusWrite(*timestamp, A);
    FXVCE_Write16(A, V);
   }
   else if(A >= 0x400 && A <= 0x5FF) // 0x400-0x4FF: VDC-A ; 0x500-0x5FF: VDC-B
   {
+   KBUS_W
    (*timestamp) += KING_IOBusWrite(*timestamp, A);
 
    if(!(A & 4))
@@ -174,6 +191,7 @@ static void MDFN_FASTCALL port_wbyte(v810_timestamp_t *timestamp, uint32 A, uint
   else if(A >= 0x600 && A <= 0x6FF)
   {
    /* a KRAM data word goes through the latch; anything else is a plain write cycle (see KING_IOBusWrite) */
+   KBUS_W
    if(KING_IsKRAMDataWrite(A))
     (*timestamp) += KING_KRAMWriteWaitCycles(*timestamp, A);
    else
@@ -219,6 +237,7 @@ static void MDFN_FASTCALL port_wbyte(v810_timestamp_t *timestamp, uint32 A, uint
 
 static void MDFN_FASTCALL port_whword(v810_timestamp_t *timestamp, uint32 A, uint16 V)
 {
+ BUSHOLD_W
   if(A <= 0x0FF)
    FXINPUT_Write16(A, V, (*timestamp));
   else if(A >= 0x100 && A <= 0x1FF)
@@ -233,11 +252,13 @@ static void MDFN_FASTCALL port_whword(v810_timestamp_t *timestamp, uint32 A, uin
   }
   else if(A >= 0x300 && A <= 0x3FF)
   {
+   KBUS_W
    (*timestamp) += KING_IOBusWrite(*timestamp, A);
    FXVCE_Write16(A, V);
   }
   else if(A >= 0x400 && A <= 0x5FF) // 0x400-0x4FF: VDC-A ; 0x500-0x5FF: VDC-B
   {
+   KBUS_W
    (*timestamp) += KING_IOBusWrite(*timestamp, A);
 
    if(!(A & 4))
@@ -250,6 +271,7 @@ static void MDFN_FASTCALL port_whword(v810_timestamp_t *timestamp, uint32 A, uin
   else if(A >= 0x600 && A <= 0x6FF)
   {
    /* a KRAM data word goes through the latch; anything else is a plain write cycle (see KING_IOBusWrite) */
+   KBUS_W
    if(KING_IsKRAMDataWrite(A))
     (*timestamp) += KING_KRAMWriteWaitCycles(*timestamp, A);
    else

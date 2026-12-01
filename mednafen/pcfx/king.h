@@ -46,6 +46,7 @@ void KING_SetLogFunc(void (*logfunc)(const char *, const char *, ...));
 void KING_EndFrame(v810_timestamp_t timestamp);
 void KING_ResetTS(v810_timestamp_t ts_base);
 v810_timestamp_t MDFN_FASTCALL KING_Update(const v810_timestamp_t timestamp);
+uint32 KING_IOBusDrain(const v810_timestamp_t timestamp);
 
 #ifdef __cplusplus
 }
