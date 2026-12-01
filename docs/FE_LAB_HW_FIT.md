@@ -62,3 +62,26 @@ row, too; T4 (KRAM seek + read under the fetch) is 1 % slow.
   mode (16, 64K, 64K BAT) it turns the microprogram off for RR/RS/W32/VB.
 - tests/run_fe_hwt_page7_test.sh pins passes A-C (81 rows, 0 FAIL).  Known gap: loops with no fetch in the way (NOP,
   the blank, microprogram off) are 5-10 % fast, the same CPU loop-speed gap as page 1's T1/T2 and page 5's L1-L4.
+
+## Review of the page 7 fit against the 2026-12-01 capture
+The capture (`/mnt/file/2026-12-01 06-29-53.mkv`, pages 1-7 of the build of 2026-12-01 06:22) was read again from
+full-resolution frames: the page 7 tables (A: WA/WB/RR per mode and code, B: slots, VB/RS/W32) are as the fit used them.
+What was wrong:
+- `tests/run_fe_hwt_test.sh` checked the CURRENT disc against the 2026-11-30 photos, which are of an older build
+  (FE_game `build/older_hwtest`, 23:28).  Page 1's source did not change, but its code moved, and the console's loop
+  numbers moved with it (T1 torn 4298 -> 3797, T5 irqs 1200 -> 1552, T1/T2 1737/1750 -> 1782/1796 ns).  The test now boots
+  the older disc (`g_hwt` found by its 'HWT1' magic: that disc has no map): 19 rows, 0 FAIL (T1 torn 4354 vs 4298).
+- `tests/run_fe_hwt_page7_test.sh` checked only the rows that matched.  It now also checks the capture's page 1 and
+  page 5 and the page 7 rows it skipped: 126 rows, 78 ok, 43 known gaps, 5 FAIL.  The FAILs are left visible:
+  * P1 T1 torn (4693 vs 3797), P5 torn 262 / 263 (3510 / 3471 vs 0): page 5's pair loop is the same instructions at the same
+    alignment as T1, so TETSU cannot tell them apart; the count follows the loop's exact period against the 1365-clk line
+    (a period dividing the line keeps one phase and never tears).  `TETSU_FOLLOW_*` fits only the older build's page 1.
+  * P1 T5 irqs (1174 vs 1552): the T5 stream under the map's fetch with the timer IRQ, bound by the same loop timing.
+  * B RR n=5 256 (4131 vs 3610): RR steps at slot pairs on the console (the loop locks to the 32-clk slot cycle); the
+    emulator steps one slot early.
+- The CPU loop-speed gap (3-10 % fast) is the common cause and is NOT fixed.  Tried with temporary switches, scored on
+  pages 1, 5 and 7 of the current disc, the older disc's page 1 and DIAG12 (hw13): +1 clk for every 32-bit instruction at
+  4n+2 fits T1 on both discs and WA, but over-charges page 5 (L1 has five such ld.w and is only 1.5 clk slow); +2 clk per
+  taken Bcond fits L1-L4, WA, VB and RS within 3 %, but makes T1/T2 7-9 % slow and DIAG12's K16 control loops (exact at
+  today's cost) 2.7 % slow.  The missing ~2 clk per iteration shows in loops that touch the external bus (DRAM loads,
+  KING data port) and much less in TETSU-only loops: separating those needs a console page of one-variable loops.

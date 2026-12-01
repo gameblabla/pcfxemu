@@ -1309,7 +1309,11 @@ static uint32 KING_LinePos(void);
  * the counter change between them in 4297-4298 of 400000 pairs on the console, where reads that sample at the end of
  * their bus cycle tear in ~1230 (the line change falls between the samples ~11 % of the time instead of ~39 %), and
  * never a value other than the next line.  FITTED, mechanism unknown: a read that follows another TETSU read within
- * TETSU_FOLLOW_CLK already sees the next line TETSU_FOLLOW_LEAD clocks before the counter changes. */
+ * TETSU_FOLLOW_CLK already sees the next line TETSU_FOLLOW_LEAD clocks before the counter changes.
+ * DOUBTFUL (console capture 2026-12-01): the same pair loop ('in.h 0x300; shr; andi; in.h 0x300', same alignment) tore
+ * 3797 of 400000 on page 1 of a later build and 0 of 200000 on its page 5 (this rule: 4693 and 3510).  With interrupts
+ * off a loop samples the line at phases set by its exact period (a period that divides 1365 clk never tears), so torn
+ * counts follow the CPU loop timing, which is 3-8 % fast here; this rule only fits the 2026-11-30 build's page 1. */
 #define TETSU_FOLLOW_CLK         12
 #define TETSU_FOLLOW_LEAD        16
 static v810_timestamp_t TETSULastRead;

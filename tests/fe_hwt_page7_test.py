@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
-"""FE_game hardware test disc, page 7 (KING fuzz passes A, B, C), pinned to a real console's photos (2026-12-01).
-Boots the disc, turns to page 7, runs passes A-C, reads g_kf from RAM.  Every expectation is a HARDWARE number (ns).
+"""FE_game hardware test disc (the current build), pinned to a real console's capture (2026-12-01, the video
+"2026-12-01 06-29-53.mkv"): page 1, page 5 and page 7 (KING fuzz passes A, B, C).
+Boots the disc, turns to page 7 (pages 1 and 5 run on the way), runs passes A-C, reads g_hwt, g_hwl and g_kf from RAM.
+Every expectation is a HARDWARE number.
+OPEN (FAIL rows, not hidden as gaps): raster pairs.  The console tore 3797 of 400000 page 1 pairs and 0 of 200000 page 5
+pairs; both loops are the same 'in.h 0x300; shr; andi; in.h 0x300' at the same alignment, so the count is set by the
+loop's exact period against the 1365-clk line (with interrupts off a loop whose period divides the line keeps one phase
+and never tears), not by TETSU.  It cannot match until the CPU loop timing is exact (the loop-speed gap below).
 Usage: tests/run_fe_hwt_page7_test.sh [-v]   (FE_HWT_DIR = the folder with fe_hwtest.cue and hwtest.map)"""
 import os, re, struct, subprocess, sys, tempfile
 HWT = os.environ.get('FE_HWT_DIR', '/home/anonymous/Documents/DEV/FE_game/build/pcfx_hwtest')
@@ -15,7 +21,9 @@ open(cmd, 'w').write(''.join('%d START\n%d NONE\n' % (f, f + 10) for f in (1600,
 ram = os.path.join(tmp, 'r.ram')
 subprocess.run([EMU, '--pcfx', '--bios-dir', BIOS, '--frames', '9500', '--save-dir', tmp, '--commands', cmd, '--dump', 'ram', ram,
                 os.path.join(HWT, 'fe_hwtest.cue')], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-G = int(re.search(r'^\s+0x([0-9a-f]+)\s+g_kf\s*$', open(os.path.join(HWT, 'hwtest.map')).read(), re.M).group(1), 16)
+MAP = open(os.path.join(HWT, 'hwtest.map')).read()
+sym = lambda n: int(re.search(r'^\s+0x([0-9a-f]+)\s+' + n + r'\s*$', MAP, re.M).group(1), 16)
+G = sym('g_kf')
 r = open(ram, 'rb').read()
 magic, state = struct.unpack_from('<2I', r, G)
 if magic != 0x4B465A31 or state != 3: sys.exit('page 7 passes did not run (magic %08x state %d)' % (magic, state))
@@ -49,7 +57,34 @@ for m, nm in enumerate(['64K', '256', '16']):
     check('B RS n=8 ' + nm, B[m][8][3], 38430 // 10 if m == 1 else 944, .03, LOOP)
     check('B W32 n=8 ' + nm, B[m][8][4], 1123, .04)
     check('B VB ' + nm, B[m][8][5], 1217, .03, LOOP)
+check('RR nop 256', A[2][0][2], 3370, .03, LOOP)       # reads with no fetch: the emulator is ~5 % SLOW here (KRAM read seek)
+# RR against n fetch slots steps (0,1) (2,3) (4,5) (6,7) on the console, not the smooth n*n/4 clk of a random arrival: the
+# loop locks to the 32-clk slot cycle, so where it steps follows the loop's exact period.  OPEN: the emulator steps at n=5.
+for k, hw in ((0, 3370), (1, 3390), (2, 3460), (3, 3460), (4, 3620), (5, 3610), (6, 4100), (7, 4110)):
+    check('B RR n=%d 256' % k, B[1][k][2], hw, .03, LOOP)
+for k, hw in ((5, 1370), (6, 1380), (7, 1390)):
+    check('B WA n=%d 64K' % k, B[0][k][0], hw, .03, LOOP)
 for i in range(0x10, 0x16): check('C reg %02x lo' % i, rl[i], 0x2222, 0); check('C reg %02x hi' % i, rh[i], 0x2222, 0)
 check('C 0x0F hi', rh[0x0F], 0, 0); check('C 0x90', a10, 0x2222, 0); check('C 0x95', a15, 0x2222, 0)
+# page 1 of this disc (the console's run 1 and run 3 read the same)
+w = struct.unpack_from('<43I', r, sym('g_hwt'))
+if w[0] != 0x31545748: sys.exit('page 1 did not finish (magic %08x)' % w[0])
+for i in range(6): check('P1 T%d errs' % (i + 1), w[2 + i], 0, 0)
+for i, hw in enumerate((1782, 1796, 2466, 10969, 2466, 839)):
+    check('P1 T%d ns' % (i + 1), w[26 + i], hw, .03, LOOP if i < 2 else None)
+check('P1 T5 sel bad', w[14], 0, 0); check('P1 T6 rd bad', w[15], 0, 0)
+check('P1 T7 lines', w[8], 1000000, .0002); check('P1 T8 ticks', w[9], 1430422, .0001); check('P1 lpf', w[34], 262, 0)
+check('P1 T1 torn', w[10], 3797, .05)                   # OPEN: see the top
+check('P1 T5 irqs', w[16], 1552, .05)                   # OPEN: the stream under the map's fetch with the timer IRQ, loop-timing bound
+# page 5: L1..L4 ns per pair, then 262- and 263-line mode: highest raster, torn pairs, junk pairs, ticks of the 60-field wait
+l = struct.unpack_from('<15I', r, sym('g_hwl'))
+if l[0] != 0x314C5748: sys.exit('page 5 did not run (magic %08x)' % l[0])
+for i, hw in enumerate((265, 342, 294, 294)): check('P5 L%d ns' % (i + 1), l[1 + i], hw, .03, LOOP)
+for m, nm in enumerate(('262', '263')):
+    check('P5 top ' + nm, l[5 + m], (261, 262)[m], 0)
+    check('P5 torn ' + nm, l[7 + m], 0, 0)              # OPEN: see the top
+    check('P5 junk ' + nm, l[9 + m], 0, 0)
+    check('P5 w261 ' + nm, l[11 + m], (1430540, 1436000)[m], .0001)
+    check('P5 wtop ' + nm, l[13 + m], (1430542, 1436002)[m], .0001)
 print('%d rows: %d ok, %d known gaps, %d FAIL' % (n[0], n[0] - len(fail) - len(gaps), len(gaps), len(fail)))
 sys.exit(1 if fail else 0)
