@@ -37,6 +37,7 @@ uint16 KING_GetADPCMHalfWord(int ch);
 void KING_RequestADPCMHalfWord(int ch);
 uint8 KING_MemPeek(uint32 A);
 uint8 KING_RB_Fetch(void);
+int KING_RB_Peek(void);
 MDFN_Pixel FXVCE_GetPaletteNative(uint16 index);
 void KING_SetLayerEnableMask(uint64 mask);
 int KING_StateAction(StateMem *sm, int load, int data_only);

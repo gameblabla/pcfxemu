@@ -35,6 +35,7 @@
 #include <string.h>
 #include <stdio.h>
 uint8 KING_RB_Fetch(void);
+int KING_RB_Peek(void);
 
 
 
@@ -91,6 +92,10 @@ static uint16 Control;
 static uint16 NullRunY, NullRunU, NullRunV, HSync;
 static uint16 HScroll;
 
+/* How far the decoder looks for a block header. The console finds one across 2824 bytes of zero padding
+   (page 9 "gone": strip 0 of the next stream shows in the last slot); its real reach is not known. */
+#define RAINBOW_HEADER_SCAN 0x4000
+
 static uint32 bits_buffer;
 static uint32 bits_buffered_bits;
 // GetBits keeps its historical zero-fill on underflow. Only real entropy bits
@@ -99,6 +104,13 @@ static uint32 bits_buffered_bits;
 static uint32 bits_real_buffered_bits;
 static int32 bits_bytes_left;
 static int32 rb_starve_bytes;
+/* Console behaviour (FE_game hardware test disc page 9, RAINBOW_retest 2026-12-01; docs/rainbow-page9.md):
+ * bits_overrun: the block consumed more entropy bits than its declared size holds, i.e. its 16 columns
+ *               were not all decoded from real data. The chip shows the block as transparent (INVALID).
+ * bits_marker:  an FF not followed by 00 inside the entropy is a block header, not stuffing. The chip
+ *               abandons the block and decodes the block that header starts, for the same 16 lines. */
+static bool bits_overrun, bits_marker;
+static bool block_marker;
 
 static void InitBits(int32 bcount)
 {
@@ -107,6 +119,8 @@ static void InitBits(int32 bcount)
  bits_buffered_bits = 0;
  bits_real_buffered_bits = 0;
  rb_starve_bytes = 0;
+ bits_overrun = false;
+ bits_marker = false;
 }
 
 static inline uint8 FetchWidgywabbit(void)
@@ -120,6 +134,16 @@ static inline uint8 FetchWidgywabbit(void)
 
  uint8 ret = KING_RB_Fetch();
  bits_bytes_left--;
+
+ // An FF followed by anything but 00 is the next block's header: stop here, leave it unread.
+ if(ret == 0xFF && bits_bytes_left > 0 && KING_RB_Peek() > 0)
+ {
+  bits_marker = true;
+  bits_bytes_left = 0;
+  if(rb_starve_bytes < 0x7FFFFFFF)
+   rb_starve_bytes++;
+  return(0);
+ }
 
  // The declared block size counts stored bytes, including FF stuffing.
  // A terminal FF must not consume a byte outside the entropy budget.
@@ -167,6 +191,8 @@ static inline uint32 GetBits(const unsigned int count, const unsigned int how)
 
  if(!(how & MDFNBITS_PEEK))
  {
+  if(bits_real_buffered_bits < count)
+   bits_overrun = true;
   bits_buffered_bits -= count;
   bits_real_buffered_bits = bits_real_buffered_bits > count
                          ? bits_real_buffered_bits - count : 0;
@@ -185,6 +211,8 @@ static inline uint32 GetBits(const unsigned int count, const unsigned int how)
 // and the count pass to SkipBits must be less than or equal to the count passed to GetBits().
 static inline void SkipBits(const unsigned int count)
 {
+ if(bits_real_buffered_bits < count)
+  bits_overrun = true;
  bits_buffered_bits -= count;
  bits_real_buffered_bits = bits_real_buffered_bits > count
                         ? bits_real_buffered_bits - count : 0;
@@ -511,10 +539,11 @@ void RAINBOW_Accurate_DecodeBlock(bool arg_FirstDecode, bool Skip)
     GarbageData = false;
    }
 
+   block_marker = false;
    if(GarbageData)
     icount = 0;
    else
-    icount = 0x200;
+    icount = RAINBOW_HEADER_SCAN;
 
    do
    {
@@ -692,6 +721,22 @@ void RAINBOW_Accurate_DecodeBlock(bool arg_FirstDecode, bool Skip)
     // Retail streams can set up the next strip's quantizer after column 15.
     DrainTrailingRescales();
 
+    if(bits_marker)
+    {
+     // King.c restarts the decode at the header (the FF that was fetched is handed back).
+     block_marker = true;
+     DecodeFormat[which_buffer] = -1;
+     goto BufferNoDecode;
+    }
+    if(bits_overrun)
+     DecodeFormat[which_buffer] = -1;	// INVALID: transparent for these 16 lines
+    // The rest of the declared block is not entropy the decoder needs: step over it.
+    while(bits_bytes_left > 0)
+    {
+     KING_RB_Fetch();
+     bits_bytes_left--;
+    }
+
     // Do bilinear interpolation on the chroma channels:
     if(!Skip && ChromaIP)
     {
@@ -786,6 +831,11 @@ void RAINBOW_Accurate_DecodeBlock(bool arg_FirstDecode, bool Skip)
    // KING_RB_Fetch();
 
   BufferNoDecode: ;
+}
+
+bool RAINBOW_Accurate_TookMarker(void)
+{
+ return block_marker;
 }
 
 void KING_Moo(void);

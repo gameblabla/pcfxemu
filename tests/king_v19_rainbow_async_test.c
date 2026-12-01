@@ -7,6 +7,7 @@ void PCFXIRQ_Assert(int source, bool value) {(void)source;(void)value;}
 void SoundBox_ADPCMReceiveWord(int ch, uint16 value) {(void)ch;(void)value;}
 void SoundBox_SetKINGADPCMControl(uint32 value) {(void)value;}
 static unsigned decodes, bytecount;
+bool RAINBOW_TookMarker(void) { return false; }
 void RAINBOW_DecodeBlock(bool first, bool skip)
 {
  (void)first;(void)skip;

@@ -56,6 +56,11 @@ void RAINBOW_DecodeBlock(bool arg_FirstDecode, bool Skip)
  else RAINBOW_Accurate_DecodeBlock(arg_FirstDecode, Skip);
 }
 
+bool RAINBOW_TookMarker(void)
+{
+ return RAINBOW_UsingFastBackend ? false : RAINBOW_Accurate_TookMarker();
+}
+
 int RAINBOW_FetchRaster(uint32 *linebuffer, uint32 layer_or, uint32 *palette_ptr)
 {
  return RAINBOW_UsingFastBackend ?

@@ -991,6 +991,14 @@ static void KING_RainbowAsyncCancel(void);
 
 enum { KBUS_SCSI=1, KBUS_RAINBOW=2, KBUS_ADPCM=3, KBUS_REFRESH=4 };
 
+/* The next staged byte without taking it (-1: not captured yet). The decoder uses it to tell FF 00
+   stuffing from a block header inside the entropy. */
+int KING_RB_Peek(void)
+{
+ if(!king->RBAsyncDecoding || king->RBAsyncConsumeIndex >= king->RBAsyncLength) return -1;
+ return king->RBAsyncStage[king->RBAsyncConsumeIndex];
+}
+
 uint8 KING_RB_Fetch(void)
 {
  if(king->RBAsyncDecoding)
@@ -2034,7 +2042,7 @@ static void KING_RainbowAsyncScan(void)
     break;
    default: break;
   }
-  if(!king->RBAsyncTarget && king->RBAsyncScanIndex>=512u+256u)
+  if(!king->RBAsyncTarget && king->RBAsyncScanIndex>=0x4000u)
   {
    /* A corrupt block cannot monopolize the producer forever. */
    king->RBAsyncTarget=king->RBAsyncScanIndex;
@@ -2112,6 +2120,7 @@ static void KING_RainbowAsyncProgressRLE(void)
 
 static void KING_RainbowAsyncFinish(uint32 now)
 {
+ int restart=0;
  if(!king->RBAsyncActive || !king->RBAsyncTarget) return;
  KING_RainbowAsyncProgressRLE();
  if(king->RBAsyncLength<king->RBAsyncTarget) return;
@@ -2135,6 +2144,14 @@ static void KING_RainbowAsyncFinish(uint32 now)
   king->RBAsyncDecoding=1;
   king->RBAsyncConsumeIndex=0;
   RAINBOW_DecodeBlock(king->RBAsyncFirst!=0,king->RBAsyncSkip!=0);
+  if(RAINBOW_TookMarker() && king->RBAsyncConsumeIndex)
+  {
+   /* A header inside the entropy (FE_game hwtest page 9 "cut"): hand its FF back and decode the block it
+      starts for these same 16 lines; the console shows that block, not the broken one. */
+   king->RBAsyncConsumeIndex--;
+   king->RAINBOWKRAMReadPos=((king->RAINBOWKRAMReadPos-1u)&0x3ffffu) | (king->RAINBOWKRAMReadPos&0x40000u);
+   restart=1;
+  }
   if(KING_RainbowMCUCompareEnabled() && !king->RBAsyncSkip && king->RBHStarted && king->RBH.finished &&
      king->RBMCUQuantValid && king->RBAsyncMarker>=0xf8)
   {
@@ -2161,6 +2178,7 @@ static void KING_RainbowAsyncFinish(uint32 now)
  king->RBAsyncScanIndex=king->RBAsyncTarget=0;
  /* The producer already captured the two dummy bytes and three guard
   * words at K-BUS grant. Never double-reserve them. */
+ if(restart) KING_RainbowAsyncStart(king->RBAsyncFirst!=0,king->RBAsyncSkip!=0,now);
 }
 
 static void KING_RainbowAsyncStart(bool first, bool skip, uint32 now)

@@ -13,6 +13,7 @@ void RAINBOW_Write16(uint32 A, uint16 V);
 void RAINBOW_ForceTransferReset(void);
 void RAINBOW_SwapBuffers(void);
 void RAINBOW_DecodeBlock(bool arg_FirstDecode, bool Skip);
+bool RAINBOW_TookMarker(void);
 /* Token-by-token, grant-fed RLE; JPEG remains block-staged. */
 void RAINBOW_RLEBegin(bool first);
 void RAINBOW_RLEEmit(unsigned x, unsigned count, uint8 color);

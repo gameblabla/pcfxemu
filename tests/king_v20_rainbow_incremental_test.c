@@ -17,6 +17,7 @@ void RAINBOW_RLEEmit(unsigned x, unsigned count, uint8 color)
 }
 void RAINBOW_RLEEnd(void) { rle_ends++; }
 
+bool RAINBOW_TookMarker(void) { return false; }
 void RAINBOW_DecodeBlock(bool first, bool skip)
 {
  (void)first;(void)skip;

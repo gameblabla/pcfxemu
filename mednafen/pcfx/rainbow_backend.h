@@ -28,6 +28,7 @@ void RAINBOW_Accurate_Write16(uint32 A, uint16 V);
 void RAINBOW_Accurate_ForceTransferReset(void);
 void RAINBOW_Accurate_SwapBuffers(void);
 void RAINBOW_Accurate_DecodeBlock(bool arg_FirstDecode, bool Skip);
+bool RAINBOW_Accurate_TookMarker(void);
 void RAINBOW_Accurate_RLEBegin(bool first);
 void RAINBOW_Accurate_RLEEmit(unsigned x, unsigned count, uint8 color);
 void RAINBOW_Accurate_RLEEnd(void);
