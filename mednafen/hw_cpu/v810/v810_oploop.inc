@@ -307,7 +307,10 @@
 
 	BEGIN_OP(SETF);
 		ADDCLOCK(1);
-		V810_FLAG_STALL();	// SETF reads the condition flags
+		/* SETF reads the condition flags one stage later than a branch: 1 clk after a flag write, not 2.  FE_game
+		 * hardware test disc page 8 (console 2026-12-01): 'in.h; in.h; xor; andi; setf; add; add -1; bne' runs 54
+		 * passes a 1365-clk line (25.28 clk, phase-locked), impossible at 26. */
+		if(v810_flagset) { ADDCLOCK(1); V810_PROF_FLAGSTALL(1); } else { V810_PROF_FLAGSTALL(0); }
 
 		P_REG[arg2] = 0;
 

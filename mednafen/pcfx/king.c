@@ -481,6 +481,11 @@ typedef struct
 
 	uint16 BGAffinA, BGAffinB, BGAffinC, BGAffinD;
 	uint16 BGAffinCenterX, BGAffinCenterY;
+	/* C6272_1 (32)/(33): the scroll and affine registers 0x30..0x3D take effect at the next HSYNC.  A write lands here
+	 * and is copied to the registers above (the ones the line is drawn with) at HSYNC: KING_LatchScrollAffine(). */
+	uint16 PendSA[14];
+	uint16 PendSAMask;
+	v810_timestamp_t IOWriteLands;		/* when the last posted I/O write's bus cycle ends (it reaches the chip) */
 
 	uint16 ADPCMControl; // effective: READ EN only latches ON at -HSYNC
     uint16 ADPCMControlWritten; // last CPU write to R50
@@ -1329,7 +1334,9 @@ static v810_timestamp_t TETSULastRead;
 uint16 FXVCE_ReadStatus16(const v810_timestamp_t timestamp, uint32 A)
 {
  uint16 v = FXVCE_Read16(A);
- const bool follows = timestamp >= TETSULastRead && timestamp - TETSULastRead <= TETSU_FOLLOW_CLK;
+ static int follow_on = -1;
+ if(follow_on < 0) { const char *e = getenv("PCFX_TETSU_FOLLOW"); follow_on = (e && *e == '1'); }	/* off: see DOUBTFUL above; PCFX_TETSU_FOLLOW=1 puts it back */
+ const bool follows = follow_on && timestamp >= TETSULastRead && timestamp - TETSULastRead <= TETSU_FOLLOW_CLK;
  TETSULastRead = timestamp;
  if(!(A & 0x4) && follows)
  {
@@ -2504,13 +2511,56 @@ static void ktr_log(char rw, const v810_timestamp_t ts, uint32 A, uint16 V)
 
 /* Debug: PCFXEMU_AFFINE_TRACE=FILE logs every KING register write to 0x12 and 0x30..0x3D (BG scroll, affine) and the 0x0E microprogram
  * writes with the field number, raster counter, timestamp and the CPU's PC: how a game drives a per-line BG0 matrix. */
+/* The scroll / affine latch (C6272_1 (32), (33): "takes effect at the next HSYNC").  A write to 0x30..0x3D is pending until
+ * the latch, taken at the end of HSYNC (line position KING_LINE_CLK - (120 + the VDC HSYNC phase)); a write whose bus
+ * cycle reaches KING before that point is drawn on the next line, a later one on the line after.  PCFX_KING_SA_LATCH=N
+ * (N > 0) takes the latch at line position N instead; PCFX_KING_SA_LATCH=-1 restores the old behaviour (a write takes
+ * effect at once; the line is drawn when its active picture starts). */
+static int KING_SALatchClk = -2;
+static int KING_SALatch(void)
+{
+ if(KING_SALatchClk == -2) { const char *e = getenv("PCFX_KING_SA_LATCH"); KING_SALatchClk = (e && *e) ? atoi(e) : 0; }	/* 0: HSYNC's end */
+ return KING_SALatchClk;
+}
+static uint16 KING_ScrollAffineReg(unsigned i)
+{
+ switch(i)
+ {
+  case 0: return king->BGXScroll[0]; case 1: return king->BGYScroll[0]; case 2: return king->BGXScroll[1]; case 3: return king->BGYScroll[1];
+  case 4: return king->BGXScroll[2]; case 5: return king->BGYScroll[2]; case 6: return king->BGXScroll[3]; case 7: return king->BGYScroll[3];
+  case 8: return king->BGAffinA; case 9: return king->BGAffinB; case 10: return king->BGAffinC; case 11: return king->BGAffinD;
+  case 12: return king->BGAffinCenterX; default: return king->BGAffinCenterY;
+ }
+}
+static void KING_LatchScrollAffine(void)
+{
+ const uint16 m = king->PendSAMask;
+ if(!m) return;
+ for(unsigned i = 0; i < 14; i++)
+ {
+  if(!(m & (1u << i))) continue;
+  const uint16 v = king->PendSA[i];
+  switch(i)
+  {
+   case 0: king->BGXScroll[0] = v & 0x7FF; break; case 1: king->BGYScroll[0] = v & 0x7FF; break;
+   case 2: king->BGXScroll[1] = v & 0x3FF; break; case 3: king->BGYScroll[1] = v & 0x3FF; break;
+   case 4: king->BGXScroll[2] = v & 0x3FF; break; case 5: king->BGYScroll[2] = v & 0x3FF; break;
+   case 6: king->BGXScroll[3] = v & 0x3FF; break; case 7: king->BGYScroll[3] = v & 0x3FF; break;
+   case 8: king->BGAffinA = v; break; case 9: king->BGAffinB = v; break; case 10: king->BGAffinC = v; break; case 11: king->BGAffinD = v; break;
+   case 12: king->BGAffinCenterX = v; break; default: king->BGAffinCenterY = v; break;
+  }
+ }
+ king->PendSAMask = 0;
+}
+static bool KING_BeforeLatch(uint32 delta);
+
 static FILE *atr_f; static int atr_on = -1; static unsigned atr_field;
 static void atr_log(const v810_timestamp_t ts, unsigned ar, uint16 V)
 {
  if(atr_on < 0) { const char *e = getenv("PCFXEMU_AFFINE_TRACE"); atr_on = 0; if(e && *e) { atr_f = fopen(e, "w"); atr_on = atr_f != NULL; } }
  if(!atr_on) return;
  if(ar == 0x12 || (ar >= 0x30 && ar <= 0x3D) || (ar >= 0x20 && ar <= 0x2F) || ar == 0x0E || ar == 0x10 || ar == 0x11 || ar == 0x13)
-  fprintf(atr_f, "%u %3u %10d %02x %04x pc=%08x\n", atr_field, (unsigned)fx_vce.raster_counter, (int)ts, ar, V, (unsigned)V810_GetPC());
+  fprintf(atr_f, "%u %3u %10d %02x %04x pc=%08x pos=%u\n", atr_field, (unsigned)fx_vce.raster_counter, (int)ts, ar, V, (unsigned)V810_GetPC(), (unsigned)KING_LinePos());
 }
 
 static uint16 KING_Read16_impl(const v810_timestamp_t timestamp, uint32 A);
@@ -3033,6 +3083,18 @@ static void kbt_report(unsigned long long frames)
 #define VDC_VRAM_WRITE_CLK       18    /* a VDC VRAM data write (VWR) while the VDC fetches for the picture: FE_game hardware test T6 */
 
 /* Clocks since the active picture of the current line started (0..1364), and since the raster counter last changed. */
+/* Does a scroll / affine write whose bus cycle ends `delta` clocks from now reach KING before this line's latch?  The
+ * latch is at line position KING_SALatch() (0 = the end of the HSYNC pulse, the start of HBLANK_PART4); a write that
+ * lands after it, or after the next line's active picture has started, waits for the next HSYNC. */
+static bool KING_BeforeLatch(uint32 delta)
+{
+ const int l = KING_SALatch();
+ if(l < 0) return true;
+ const uint32 lpos = l ? (uint32)l : KING_LINE_CLK - (fx_vce.dot_clock ? 120u + (uint32)vdc_hsync_phase_ticks : 128u);
+ const uint32 p = KING_LinePos() + delta;
+ return p < lpos;
+}
+
 static uint32 KING_LinePos(void)
 {
  const uint32 hc = HPhaseCounter > 0 ? (uint32)HPhaseCounter : 0u;
@@ -3127,6 +3189,32 @@ static v810_timestamp_t KING_KRAMSlotDrainDeadline(v810_timestamp_t accepted,
  * access (data port, AR != 0x0E) is held while a CPU KRAM write is still in the latch (FE_game KRAM lab page 4: C6272_1
  * says so for the write address, 0x0D; the console holds 0x38 too: 'a KRAM word, then a KING register' 90.8 clk under the
  * map's fetch against 24.2 with none). */
+/* Once per line the I/O bus is held for IOHOLD_B clk from line position IOHOLD_A: an I/O cycle that would start inside
+ * the hold waits for its end.  Fitted to the FE_game hardware test disc's page 8 (console 2026-12-01, hwtests.mkv):
+ * one-variable CPU loops of 'in.h 0x300' pairs with 0..7 nops between them run at periods of exactly 1365/k clk (the
+ * loop phase-locks to the line), 1177..1513 ns per pair, which the model gives to the ns with a 28 clk hold.  The
+ * position is not well determined (330 fits page 8's torn counts best; page 1's T1 torn count follows T1's loop period,
+ * 1 % fast here, more than the hold).  PCFX_IOHOLD_A / PCFX_IOHOLD_B override; PCFX_IOHOLD_B=0 turns it off.
+ * IN CONFLICT with older console fits: with the hold, the KRAM lab's P4 'wr,seek' / 'wr,16,sk' rows (tests/fe_lab_test.py)
+ * run 7..13 % slow (all pass without it), and the hwtest disc's T1 torn count (tests/fe_hwt_test.py) is 10197 against
+ * the console's 4298 (7171 without the hold, from the SETF timing; 4300 with neither).  Something the hold stands for
+ * is not a fixed per-line window. */
+static int IOHoldA = -1, IOHoldB = 0;
+static v810_timestamp_t KING_IOHold(const v810_timestamp_t timestamp, v810_timestamp_t start)
+{
+ if(IOHoldA < 0)
+ {
+  const char *e = getenv("PCFX_IOHOLD_A"); IOHoldA = (e && *e) ? atoi(e) : 330;
+  e = getenv("PCFX_IOHOLD_B"); IOHoldB = (e && *e) ? atoi(e) : 28;
+ }
+ if(IOHoldB <= 0) return start;
+ KING_Update(timestamp);
+ const uint32 p = (KING_LinePos() + (uint32)(start - timestamp)) % KING_LINE_CLK;
+ const uint32 into = (p + KING_LINE_CLK - (uint32)IOHoldA) % KING_LINE_CLK;
+ if(into < (uint32)IOHoldB) start += IOHoldB - into;
+ return start;
+}
+
 uint32 KING_IOBusWrite(const v810_timestamp_t timestamp, uint32 A)
 {
  const uint32 wait = king->IOBusPrevUntil > timestamp ? (uint32)(king->IOBusPrevUntil - timestamp) : 0u;
@@ -3137,10 +3225,12 @@ uint32 KING_IOBusWrite(const v810_timestamp_t timestamp, uint32 A)
   KING_Update(timestamp);
   if(king->KRAMWriteBusyUntil > start) start = king->KRAMWriteBusyUntil;
  }
+ start = KING_IOHold(timestamp, start);
  king->IOBusPrevUntil = king->IOBusBusyUntil;
  king->IOBusBusyUntil = start + IOBUS_WRITE_CLK + king->SysWaitStates;
  if(A >= 0x400 && A <= 0x5FF && (A & 0x4) && VDC_VRAMWriteSlotted(fx_vdc_chips[(A >> 8) & 1u]))
   king->IOBusBusyUntil = start + VDC_VRAM_WRITE_CLK + king->SysWaitStates;
+ king->IOWriteLands = king->IOBusBusyUntil;
  king->IOSinceKRAMWrite = 1;
  return wait + IOBUS_ISSUE_CLK;
 }
@@ -3154,6 +3244,7 @@ uint32 KING_IOBusRead(const v810_timestamp_t timestamp, uint32 A)
   KING_Update(timestamp);
   if(king->KRAMWriteBusyUntil > start) start = king->KRAMWriteBusyUntil;
  }
+ start = KING_IOHold(timestamp, start);
  const uint32 cost = (uint32)(start - timestamp) + 4u + king->SysWaitStates;
  king->IOBusPrevUntil = king->IOBusBusyUntil = timestamp + cost;
  king->IOSinceKRAMWrite = 1;
@@ -3194,6 +3285,7 @@ uint32 KING_KRAMWriteWaitCycles(const v810_timestamp_t timestamp, uint32 A)
  ready = timestamp + wait;
  if(king->IOBusBusyUntil > ready) ready = king->IOBusBusyUntil;
  if(king->KRAMWriteBusyUntil > ready) ready = king->KRAMWriteBusyUntil;
+ ready = KING_IOHold(timestamp, ready);
 
  {
   static int st=-1; if(st<0){ const char*e=getenv("PCFXEMU_KRAMW_STATS"); st=(e&&*e=='1'); if(st) atexit(kst_dump);} 
@@ -3540,25 +3632,18 @@ void KING_Write16(const v810_timestamp_t timestamp, uint32 A, uint16 V)
 		case 0x2E: REGSETHW(king->BGSize[2], V, msh); king->BGSize[2] &= 0x00FF; break;
 		case 0x2F: REGSETHW(king->BGSize[3], V, msh); king->BGSize[3] &= 0x00FF; break;
 
-		case 0x30: REGSETHW(king->BGXScroll[0], V, msh); king->BGXScroll[0] &= 0x7FF; break;
-		case 0x31: REGSETHW(king->BGYScroll[0], V, msh); king->BGYScroll[0] &= 0x7FF; break;
-
-		case 0x32: REGSETHW(king->BGXScroll[1], V, msh); king->BGXScroll[1] &= 0x3FF; break;
-		case 0x33: REGSETHW(king->BGYScroll[1], V, msh); king->BGYScroll[1] &= 0x3FF; break;
-
-		case 0x34: REGSETHW(king->BGXScroll[2], V, msh); king->BGXScroll[2] &= 0x3FF; break;
-		case 0x35: REGSETHW(king->BGYScroll[2], V, msh); king->BGYScroll[2] &= 0x3FF; break;
-
-		case 0x36: REGSETHW(king->BGXScroll[3], V, msh); king->BGXScroll[3] &= 0x3FF; break;
-		case 0x37: REGSETHW(king->BGYScroll[3], V, msh); king->BGYScroll[3] &= 0x3FF; break;
-
-
-		case 0x38: REGSETHW(king->BGAffinA, V, msh); break;
-		case 0x39: REGSETHW(king->BGAffinB, V, msh); break;
-		case 0x3a: REGSETHW(king->BGAffinC, V, msh); break;
-		case 0x3b: REGSETHW(king->BGAffinD, V, msh); break;
-		case 0x3c: REGSETHW(king->BGAffinCenterX, V, msh); break;
-		case 0x3d: REGSETHW(king->BGAffinCenterY, V, msh); break;
+		case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: case 0x35: case 0x36:
+		case 0x37: case 0x38: case 0x39: case 0x3a: case 0x3b: case 0x3c: case 0x3d:
+		{
+		 const unsigned i = king->AR - 0x30;
+		 if(!(king->PendSAMask & (1u << i))) king->PendSA[i] = KING_ScrollAffineReg(i);
+		 REGSETHW(king->PendSA[i], V, msh);
+		 king->PendSAMask |= (uint16)(1u << i);
+		 if(KING_BeforeLatch(king->IOWriteLands > timestamp ? (uint32)(king->IOWriteLands - timestamp) : 0u))
+		  KING_LatchScrollAffine();					/* it reaches KING before this line's latch */
+		 else if(getenv("PCFX_SA_DEBUG")) fprintf(stderr, "[SA] late %02x line %u pos %u lands +%d\n", king->AR, (unsigned)fx_vce.raster_counter, (unsigned)KING_LinePos(), (int)(king->IOWriteLands - timestamp));
+		}
+		break;
 
 
 		case 0x40: // ------IE
@@ -5494,6 +5579,7 @@ static void MDFN_FASTCALL KING_RunGfx(int32 clocks)
                          }
                         }
 			fx_vce.in_hblank = true;
+                        if(KING_SALatch() >= 0) KING_LatchScrollAffine();	/* HSYNC: 0x30..0x3D written since the last one take effect */
                         /* §3.2.3: five refreshes per HBlank. Both banks are
                          * reserved together; placing them at HBlank entry is
                          * a modelling assumption, not a documented phase. */
@@ -5643,6 +5729,8 @@ int KING_StateAction(StateMem *sm, int load, int data_only)
   SFVARN(king->bgmode, "bgmode"),
   SFVARN(king->priority, "priority"),
   SFVARN(king->BGScrollMode, "BGScrollMode"),
+  SFARRAY16N(king->PendSA, 14, "PendSA"),
+  SFVARN(king->PendSAMask, "PendSAMask"),
   SFARRAY16N(king->BGSize, 4, "BGSize"),
 
   SFARRAYN(king->BGBATAddr, 4, "BGBATAddr"),
