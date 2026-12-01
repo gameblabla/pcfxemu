@@ -3198,7 +3198,10 @@ static v810_timestamp_t KING_KRAMSlotDrainDeadline(v810_timestamp_t accepted,
  * IN CONFLICT with older console fits: with the hold, the KRAM lab's P4 'wr,seek' / 'wr,16,sk' rows (tests/fe_lab_test.py)
  * run 7..13 % slow (all pass without it), and the hwtest disc's T1 torn count (tests/fe_hwt_test.py) is 10197 against
  * the console's 4298 (7171 without the hold, from the SETF timing; 4300 with neither).  Something the hold stands for
- * is not a fixed per-line window. */
+ * is not a fixed per-line window.
+ * Hwtest page 11 (console 2026-12-01 12-14-46.mkv) times single accesses: the console holds once a line ~25..32 clk at line
+ * position ~1260..1320 (A ~1100 here), on RAM stores, I/O reads and cache-off fetches alike.  A = 1100 puts the hold there but
+ * makes the KRAM lab's active-display write rows 6..21 % slow and T4 15 % slow, so A stays 330 until that is understood. */
 static int IOHoldA = -1, IOHoldB = 0;
 static v810_timestamp_t KING_IOHold(const v810_timestamp_t timestamp, v810_timestamp_t start)
 {

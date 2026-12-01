@@ -232,8 +232,13 @@ static inline uint32 V810_CacheOpMemLoad(v810_timestamp_t *timestamp, uint32 A)
  }
 }
 
+/* Dump and restore take a fixed time on the console (FE_game hwtest page 12, 2026-12-01: K3 dump 1847.3, K4 restore 831.0 clk
+ * per LDSR, the LDSR 7): 1840 and 824 clk, whatever the memory does.  The memory accesses still run for their side effects. */
+#define V810_DUMP_CLK    1840
+#define V810_RESTORE_CLK 824
 void V810_CacheDump(v810_timestamp_t *timestamp, const uint32 SA)
 {
+ const v810_timestamp_t t0 = *timestamp;
  for(uint_fast8_t i = 0; i < 128; i++)
  {
   V810_CacheOpMemStore(timestamp, SA + i * 8 + 0, Cache[i].data[0]);
@@ -246,11 +251,13 @@ void V810_CacheDump(v810_timestamp_t *timestamp, const uint32 SA)
 
   V810_CacheOpMemStore(timestamp, SA + 1024 + i * 4, icht);
  }
+ *timestamp = t0 + V810_DUMP_CLK;
 
 }
 
 void V810_CacheRestore(v810_timestamp_t *timestamp, const uint32 SA)
 {
+ const v810_timestamp_t t0 = *timestamp;
  for(uint_fast8_t i = 0; i < 128; i++)
  {
   Cache[i].data[0] = V810_CacheOpMemLoad(timestamp, SA + i * 8 + 0);
@@ -267,6 +274,7 @@ void V810_CacheRestore(v810_timestamp_t *timestamp, const uint32 SA)
   Cache[i].data_valid[0] = (icht >> 22) & 1;
   Cache[i].data_valid[1] = (icht >> 23) & 1;
  }
+ *timestamp = t0 + V810_RESTORE_CLK;
 }
 
 
@@ -590,6 +598,10 @@ static inline void V810_SetSREG(v810_timestamp_t *timestamp, unsigned int which,
               	 case 0x00: break;
 
               	 case 0x01: V810_CacheClear((value >> 20) & 0xFFF, (value >> 8) & 0xFFF);
+                            /* FE_game hwtest page 12 (console 2026-12-01): clearing 1 entry costs 36 clk over the LDSR, all
+                             * 128 cost 295 (K2 43.1, K1 309.2 clk per LDSR; the LDSR itself 7, 13 for a clear-all) */
+                            { uint32 n = (value >> 8) & 0xFFF, st = (value >> 20) & 0xFFF; n = st >= 128 ? 0 : (n > 128 - st ? 128 - st : n);
+                              (*timestamp) += 34 + (n * 204 + 50) / 100; }
                             break;
 
               	 case 0x10: V810_CacheDump(timestamp, value & ~0xFF);
@@ -1114,6 +1126,7 @@ static inline void V810_FPU_Math_Template(uint32 (*func)(uint32, uint32), uint32
 
 void V810_fpu_subop(v810_timestamp_t *timestamp, int sub_op, int arg1, int arg2)
 {
+ const v810_timestamp_t t_op = *timestamp;
  switch(sub_op) 
  {
         // Virtual-Boy specific(probably!)
@@ -1159,7 +1172,7 @@ void V810_fpu_subop(v810_timestamp_t *timestamp, int sub_op, int arg1, int arg2)
 		}
 		break;	// End CVT.SW
 
-	case ADDF_S: (*timestamp) += 8;
+	case ADDF_S: (*timestamp) += 21;	/* hwtest page 13 (console 2026-12-01): 1.5 + 1.5 = 21.1 clk */
 		     V810_FPU_Math_Template(V810_FP_add, arg1, arg2);
 		     break;
 
@@ -1184,8 +1197,10 @@ void V810_fpu_subop(v810_timestamp_t *timestamp, int sub_op, int arg1, int arg2)
 		       }
                      break;
 
-	case MULF_S: (*timestamp) += 7;
-		     V810_FPU_Math_Template(V810_FP_mul, arg1, arg2);
+	case MULF_S: /* hwtest page 13 (console 2026-12-01): 25 clk, 9 with a zero operand, 26 when the result underflows */
+		     { const int z = !(P_REG[arg1] & 0x7FFFFFFF) || !(P_REG[arg2] & 0x7FFFFFFF);
+		       V810_FPU_Math_Template(V810_FP_mul, arg1, arg2);
+		       (*timestamp) += z ? 9 : 25 + !!(V810_FP_get_flags() & V810_FP_FLAG_UNDERFLOW); }
 		     break;
 
 	case DIVF_S: (*timestamp) += 43;
@@ -1210,6 +1225,16 @@ void V810_fpu_subop(v810_timestamp_t *timestamp, int sub_op, int arg1, int arg2)
                 }
                 break;	// end TRNC.SW
 	}
+ /* A trap (reserved operand, overflow) costs 31 clk more than V810_Exception gives (hwtest page 13: MULF overflow 105.5 clk =
+  * 25 + 80.5); a reserved operand traps before the operation runs (integer operands 3 x 5: 84.3 = 4 + 80.3). */
+ if(sub_op == ADDF_S || sub_op == SUBF_S || sub_op == MULF_S || sub_op == DIVF_S || sub_op == CMPF_S || sub_op == CVT_SW || sub_op == TRNC_SW)
+ {
+  const uint32 f = V810_FP_get_flags();
+  if(f & V810_FP_FLAG_RESERVED)
+   (*timestamp) += 31 + 4 - (*timestamp - t_op);
+  else if(f & V810_FP_FLAG_OVERFLOW)
+   (*timestamp) += 31;
+ }
 }
 
 // Generate exception
