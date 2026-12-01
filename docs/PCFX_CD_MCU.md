@@ -140,6 +140,18 @@ then checking each answer against the code that reads it.
   ILLEGAL REQUEST with INVALID REQUEST IN CDB (27h). That matches the firmware,
   where both opcodes jump to `61E4` at `6F85`. The EJECT routine after `6F85` is
   dead code. The findings document has been corrected.
-- **Still unimplemented in the HLE:** RESERVE (16h), RELEASE (17h), SEND
-  DIAGNOSTIC (1Dh) and VERIFY (2Fh, AFh). The firmware dispatches all four. The HLE
-  answers INVALID COMMAND for them. The correct answers need the LLE path.
+- **RESERVE (16h) and RELEASE (17h)** are GOOD in the HLE. Probed on the firmware
+  (`tests/upd7810_handler_probe.c`, handlers `6DF8` and `6E0C`): the only error is
+  INITIATOR'S ID UNDEFINED (2Fh), and it comes when the initiator ID taken from the
+  selection (`C4CB`) equals the drive's own ID (`C4CC`). The PC-FX console is the only
+  initiator, so that does not arise here. The reservation byte (`C4CF`) only matters
+  to a second initiator and is not kept.
+- **VERIFY (2Fh and AFh)** is GOOD when the transfer length is 0 (probed, 10- and
+  12-byte forms; the handler is `5199`). With a length above 0 the firmware runs a
+  capacity check and answers END OF VOLUME (25h) when there is no capacity (probed
+  with no disc). The HLE uses READ's limit for that check. The firmware's exact
+  comparison was not traced. No disc data is read.
+- **SEND DIAGNOSTIC (1Dh) is still INVALID COMMAND.** The firmware's handler (`6FC2`)
+  runs a mechanism self-test through the `9003` window and the PA handshake (`6FE2`,
+  `672D`). With the `9xxx` answers held constant the probe does not finish, so its
+  result needs the mechanism model in the LLE notes above.

@@ -1671,6 +1671,50 @@ static void DoNEC_BUFFERCMD(const uint8 *cdb)
 	 CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_COMMAND);
 }
 
+/********************************************************
+*							*
+*	SCSI-2 CD Command 0x16 - RESERVE, 0x17 - RELEASE	*
+*							*
+********************************************************/
+/* The firmware (RESERVE 6DF8, RELEASE 6E0C) answers INITIATOR'S ID UNDEFINED (2Fh) only
+ * when the initiator ID it took from the selection (C4CBh) equals the drive's own ID
+ * (C4CCh). The PC-FX console is the only initiator, so its ID is always defined. The
+ * reservation byte (C4CFh) only matters to a second initiator, so it is not kept here.
+ * Probed on the firmware (tests/upd7810_handler_probe.c): with C4CBh = 00h, 01h or 07h
+ * both commands end GOOD; with C4CBh = 02h (the drive's own ID) both give 2Fh. */
+static void DoNEC_RESERVE(const uint8 *cdb)
+{
+	SendStatusAndMessage(STATUS_GOOD, 0x00);
+}
+
+static void DoNEC_RELEASE(const uint8 *cdb)
+{
+	SendStatusAndMessage(STATUS_GOOD, 0x00);
+}
+
+/********************************************************
+*							*
+*	SCSI-2 CD Command 0x2F VERIFY(10), 0xAF VERIFY(12)	*
+*							*
+********************************************************/
+/* The firmware (VERIFY 5199) returns GOOD when the transfer length is 0 (probed, both
+ * CDB sizes). With a length above 0 it runs a capacity check instead, which answers
+ * END OF VOLUME (25h) (probed with no disc). The limit used here is the one READ uses;
+ * the firmware's exact comparison was not traced. Nothing is read from the disc. */
+static void DoVERIFY(const uint8 *cdb)
+{
+	uint32 sa = MDFN_de32msb(cdb + 0x2);
+	uint32 sc = (cdb[0] == 0x2F) ? MDFN_de16msb(cdb + 0x7) : MDFN_de32msb(cdb + 0x6);
+
+	if(sc && sa > toc.tracks[100].lba)
+	{
+		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
+		return;
+	}
+
+	SendStatusAndMessage(STATUS_GOOD, 0x00);
+}
+
 static void DoREQUESTSENSE(const uint8 *cdb)
 {
 	uint8 data_in[8192];
@@ -2938,8 +2982,8 @@ static SCSICH PCFXCommandDefs[] =
  { 0x0D, 0, DoNEC_NOP, "No Operation" },
  { 0x12, 0, DoINQUIRY, "Inquiry" },
  { 0x15, 0, DoMODESELECT6, "Mode Select(6)" },
- // TODO: { 0x16, 0 /* ? */, DoRESERVE, "Reserve" },			// 9.2.12
- // TODO: { 0x17, 0 /* ? */, DoRELEASE, "Release" },			// 9.2.11
+ { 0x16, 0, DoNEC_RESERVE, "Reserve" },			// 9.2.12, firmware 6DF8
+ { 0x17, 0, DoNEC_RELEASE, "Release" },			// 9.2.11, firmware 6E0C
  { 0x1A, 0, DoMODESENSE6, "Mode Sense(6)" },
  { 0x1B, SCF_REQUIRES_MEDIUM, DoSTARTSTOPUNIT6, "Start/Stop Unit" },		// 9.2.17
  // TODO: { 0x1D, , DoSENDDIAG, "Send Diagnostic" },		// 8.2.15
@@ -2949,7 +2993,7 @@ static SCSICH PCFXCommandDefs[] =
  { 0x28, SCF_REQUIRES_MEDIUM, DoREAD10, "Read(10)" },
  { 0x2B, SCF_REQUIRES_MEDIUM, DoSEEK10, "Seek(10)" },
 
- // TODO: { 0x2F, SCF_REQUIRES_MEDIUM, DoVERIFY10, "Verify(10)" },		// 16.2.11
+ { 0x2F, SCF_REQUIRES_MEDIUM, DoVERIFY, "Verify(10)" },		// 16.2.11, firmware 5199
 
  { 0x34, SCF_REQUIRES_MEDIUM, DoPREFETCH, "Prefetch" },
  { 0x3B, 0, DoNEC_BUFFERCMD, "Write Buffer" },		// 8.2.17, firmware 4DF4
@@ -2969,7 +3013,7 @@ static SCSICH PCFXCommandDefs[] =
  { 0xA8, SCF_REQUIRES_MEDIUM, DoREAD12, "Read(12)" },
  { 0xA9, SCF_REQUIRES_MEDIUM, DoPATR12, "Play Audio Track Relative(12)" },
 
- // TODO: { 0xAF, SCF_REQUIRES_MEDIUM, DoVERIFY12, "Verify(12)" },		// 16.2.12
+ { 0xAF, SCF_REQUIRES_MEDIUM, DoVERIFY, "Verify(12)" },		// 16.2.12, firmware 5199
 
  { 0xD2, SCF_REQUIRES_MEDIUM, DoNEC_SCAN, "Scan" },
  { 0xD8, SCF_REQUIRES_MEDIUM, DoNEC_SAPSP, "Set Audio Playback Start Position" }, // "Audio track search"
