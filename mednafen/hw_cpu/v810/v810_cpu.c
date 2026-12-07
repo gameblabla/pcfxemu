@@ -630,14 +630,15 @@ static inline uint32 V810_GetSREG(unsigned int which)
 }
 
 /* PCFXEMU_MISALIGN=1: report every load/store whose address is not a multiple of its size (once per instruction address, the
-   first 256, then a count at exit). The V810 manual says the low address bits are masked, and this core masks them; a PC-FX
-   console instead takes an NMI on such an access (FE_game's zstd decoder, 2026-12-07: FECC FFD0 at its stray-bit halfword
-   table load). PCFXEMU_MISALIGN=2 also stops the run at the first one (exit code 3).
-   PCFXEMU_MISALIGN=3 raises the NMI instead of reporting: the access completes masked, then FEPC = the next instruction,
-   FEPSW = PSW, FECC = FFD0, PSW NP and ID set, PC = 0xFFFFFFD0 (none while NP is already set). That is one reading of the
-   console (dev disc 2026-12-07: FECC FFD0, FEPC at or a few instructions after the access); FE_game's hwtest2 page 1
-   measures what the console really does (where FEPC lands, whether the access completes), so treat this mode as a model
-   for exercising NMI handlers, not as the console's exact behaviour. */
+   first 256, then a count at exit). PCFXEMU_MISALIGN=2 also stops the run at the first one (exit code 3).
+   A console does what the V810 manual says and this core does: the low address bits are masked and no exception is taken (FE_game
+   hwtest2 page 1, console 2026-12-07 18-56-39.mkv: 0 NMIs in 8 tries for every misaligned ld.h / ld.w / st.h / st.w in RAM, ld.h /
+   ld.w in the BIOS ROM and in.h / in.w / out.h; loads delivered the masked word, stores wrote the masked halfword or word). The one
+   difference is I/O: a misaligned in.h / in.w reads all ones (v810_oploop.inc).  The NMI the dev disc's catcher saw at the zstd
+   decoder's misaligned table load had another cause.  The modes stay as a lint: misaligned accesses are still a bug in a program.
+   PCFXEMU_MISALIGN=3 raises an NMI instead of reporting (the access completes masked, then FEPC = the next instruction, FEPSW =
+   PSW, FECC = FFD0, PSW NP and ID set, PC = 0xFFFFFFD0; none while NP is already set): NOT what a console does, kept only for
+   exercising NMI handlers. */
 static int v810_misalign_mode = -1;
 static unsigned long v810_misalign_count;
 static uint32 v810_misalign_pcs[256];

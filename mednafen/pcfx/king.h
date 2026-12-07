@@ -14,6 +14,7 @@ void KING_SetVDCHSyncPhase(int ticks);
 int KING_GetVDCHSyncPhase(void);
 uint16 FXVCE_Read16(uint32 A);
 void FXVCE_Write16(uint32 A, uint16 V);
+void KING_VCEPaletteWriteAt(const v810_timestamp_t timestamp, v810_timestamp_t lands, uint16 V);
 
 uint8 KING_Read8(const v810_timestamp_t timestamp, uint32 A);
 uint16 KING_Read16(const v810_timestamp_t timestamp, uint32 A);
@@ -24,6 +25,7 @@ bool KING_IsKRAMDataWrite(uint32 A);
 uint32 KING_KRAMWriteWaitCycles(const v810_timestamp_t timestamp, uint32 A);
 uint16 FXVCE_ReadStatus16(const v810_timestamp_t timestamp, uint32 A);
 uint32 KING_IOBusWrite(const v810_timestamp_t timestamp, uint32 A);
+v810_timestamp_t KING_IOWriteLandsAt(void);
 uint32 KING_IOBusRead(const v810_timestamp_t timestamp, uint32 A);
 uint16 KING_SysWaitStatesRead(void);
 void KING_SysWaitStatesWrite(uint16 V);

@@ -359,6 +359,17 @@ static bool PCFXEccStalled;
 #define PCFX_SPINUP_SLOW         7.0f
 #define PCFX_SPINUP_SLOW_FIELDS  370.0f
 #define PCFX_REQ_DELAY_NS        2500
+/* READ SUB Q (0xDD) hands its 10 bytes over far more slowly than read data: FE_game hwtest2 page 2, M1 (console 2026-12-07 18-56-39.mkv) reads
+ * the answer with interrupts off from a window that ends 4 lines before the floor's first line interrupt, and that interrupt came up to 70
+ * lines late (the 90-field black band); the same answer read a byte at a time with interrupts on between (M2) was clean.  ~8.8 ms for 10 bytes
+ * (window start + ~139 lines): the drive raises REQ for each byte PCFX_SUBQ_BYTE_NS after ACK falls (PCFXEMU_SUBQ_BYTE_US overrides, in us). */
+#define PCFX_SUBQ_BYTE_NS        880000
+static int32 PCFXReqDelayClocks(uint8 op)
+{
+	static int64 subq_ns = -1;
+	if(subq_ns < 0) { const char *e = getenv("PCFXEMU_SUBQ_BYTE_US"); subq_ns = (e && e[0]) ? (int64)atoi(e) * 1000 : PCFX_SUBQ_BYTE_NS; }
+	return (int32)((int64)System_Clock * (op == 0xDD ? subq_ns : PCFX_REQ_DELAY_NS) / 1000000000);
+}
 #define PCFX_READAHEAD           32
 #define PCFX_BUFFER_SECTOR_DIV   4
 static float PCFXLatencyFields(void)
@@ -3696,7 +3707,7 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 			 else
 			 {
 			  if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && PCFXReqWait < 0)
-			   PCFXReqWait = (int32)((int64)System_Clock * PCFX_REQ_DELAY_NS / 1000000000);
+			   PCFXReqWait = PCFXReqDelayClocks(cd.command_buffer[0]);
 			 }
 			 if(din->in_count && !REQ_signal && !ACK_signal && PCFXReqWait <= 0)
 			 {

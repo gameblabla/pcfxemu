@@ -174,6 +174,7 @@ static void MDFN_FASTCALL port_wbyte(v810_timestamp_t *timestamp, uint32 A, uint
   {
    KBUS_W
    (*timestamp) += KING_IOBusWrite(*timestamp, A);
+   if(A & 0x4) KING_VCEPaletteWriteAt(*timestamp, KING_IOWriteLandsAt(), V);
    FXVCE_Write16(A, V);
   }
   else if(A >= 0x400 && A <= 0x5FF) // 0x400-0x4FF: VDC-A ; 0x500-0x5FF: VDC-B
@@ -254,6 +255,7 @@ static void MDFN_FASTCALL port_whword(v810_timestamp_t *timestamp, uint32 A, uin
   {
    KBUS_W
    (*timestamp) += KING_IOBusWrite(*timestamp, A);
+   if(A & 0x4) KING_VCEPaletteWriteAt(*timestamp, KING_IOWriteLandsAt(), V);
    FXVCE_Write16(A, V);
   }
   else if(A >= 0x400 && A <= 0x5FF) // 0x400-0x4FF: VDC-A ; 0x500-0x5FF: VDC-B

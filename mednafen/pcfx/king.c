@@ -1432,6 +1432,31 @@ uint16 FXVCE_Read16(uint32 A)
  return(0);
 }
 
+/* A palette data write (TETSU register 2) that lands while a line's active picture is output puts one dot of the WRITTEN colour on that line where the
+ * beam is, whatever the pixel there showed (FE_game hwtest2 page 3, console 2026-12-07 18-56-39.mkv: 16 writes ~52 clk apart through a line left a dot
+ * every 13 pixels, one per write, dark for the two dark values written and none for the two light ones against light stones; the same writes in the
+ * vertical blank or in the horizontal blank none; 4 writes made right after the raster counter's change (the blank) none). The palette entry itself
+ * changes as before. As the Mega Drive's CRAM dots: the colour bus carries the CPU's data instead of the looked-up entry for that dot. The dot's width
+ * is one dot of the current dot clock (the console's looked one wide at 5 MHz). PCFX_PALETTE_DOTS=0 turns it off. */
+#define VCE_MAX_DOTS 64
+static struct { uint16 x; uint32 yuv; } vce_dots[VCE_MAX_DOTS];
+static unsigned vce_ndots;
+static int vce_dots_on = -1;
+void KING_VCEPaletteWriteAt(const v810_timestamp_t timestamp, v810_timestamp_t lands, uint16 V)
+{
+ if(vce_dots_on < 0) { const char *e = getenv("PCFX_PALETTE_DOTS"); vce_dots_on = !(e && *e == '0'); }
+ if(!vce_dots_on || (fx_vce.AR != 0x02)) return;
+ KING_Update(timestamp);
+ if(HPhase != HPHASE_ACTIVE || fx_vce.in_hblank || fx_vce.raster_counter < 22 || fx_vce.raster_counter >= 262) return;
+ const uint32 p = KING_LinePos() + (uint32)(lands > timestamp ? lands - timestamp : 0);
+ if(p >= 1024u || vce_ndots >= VCE_MAX_DOTS) return;
+ { static int lg = -1; if(lg < 0) { const char *e = getenv("PCFX_PALETTE_DOTS_LOG"); lg = e && *e == '1'; }
+   if(lg) fprintf(stderr, "[PALDOT] line %u x %u entry %03x value %04x\n", (unsigned)fx_vce.raster_counter - 22u, (unsigned)(p / (fx_vce.dot_clock ? 3u : 4u)), (unsigned)fx_vce.palette_rw_offset, (unsigned)V); }
+ vce_dots[vce_ndots].x = (uint16)(p / (fx_vce.dot_clock ? 3u : 4u));
+ vce_dots[vce_ndots].yuv = ((uint32)((V >> 8) & 0xFF) << 16) | ((uint32)(V & 0xF0) << 8) | ((uint32)(V & 0x0F) << 4);
+ vce_ndots++;
+}
+
 void FXVCE_Write16(uint32 A, uint16 V)
 {
  if(!(A & 0x4))
@@ -3124,7 +3149,9 @@ static bool KING_FetchHoldsBank(uint16 mp, unsigned mbank)
 {
  if(mp & 0x100u) return false;
  const unsigned bg = (mp >> 6) & 3u;
- if(!((king->priority >> (bg * 3u)) & 7u)) return false;
+ static int hrot = -1;
+ if(hrot < 0) { const char *e = getenv("PCFX_HIDDEN_ROT_FETCH"); hrot = !(e && *e == '0'); }
+ if(!((king->priority >> (bg * 3u)) & 7u) && !(hrot && (mp & 0x20u))) return false;
  const unsigned type = (mp >> 3) & 3u;
  const uint32 addr = (type == 2u ? king->BGBATAddr[bg] : king->BGCGAddr[bg]) * 1024u;
  return ((addr >> 17) & 1u) == mbank;
@@ -3222,6 +3249,8 @@ static v810_timestamp_t KING_IOHold(const v810_timestamp_t timestamp, v810_times
  if(into < (uint32)IOHoldB) start += IOHoldB - into;
  return start;
 }
+
+v810_timestamp_t KING_IOWriteLandsAt(void) { return king->IOWriteLands; }
 
 uint32 KING_IOBusWrite(const v810_timestamp_t timestamp, uint32 A)
 {
@@ -5487,10 +5516,14 @@ static void MixLayers(void)
 	#define YUV888_TO_xxx YUV888_TO_RGB888
 	#endif
 	#include "king_mix_body.inc"
-	#undef YUV888_TO_xxx
 
     DisplayRect->w = fx_vce.dot_clock ? GetHighDotClockOutputWidth() : 256;
     DisplayRect->x = 0;
+    for(unsigned d = 0; d < vce_ndots; d++)	/* palette writes during this line's picture (KING_VCEPaletteWriteAt) */
+     if(vce_dots[d].x < DisplayRect->w)
+      target[vce_dots[d].x] = YUV888_TO_xxx(vce_dots[d].yuv);
+    vce_ndots = 0;
+	#undef YUV888_TO_xxx
 
 #ifdef HAVE_HUC6273
     if(PCFX_HuC6273Active())
@@ -5573,6 +5606,7 @@ static void MDFN_FASTCALL KING_RunGfx(int32 clocks)
    switch(HPhase)
    {
     case HPHASE_ACTIVE: KING_LineZeroTS = (v810_timestamp_t)(king_gfx_ts + HPhaseCounter);
+			vce_ndots = 0;
 			vdc_lb_pos = 0;
 			fx_vce.in_hblank = false;
 			DoHBlankVCECaching();

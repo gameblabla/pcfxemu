@@ -746,7 +746,11 @@
 	    {
              ADDCLOCK(3);
              V810_MISALIGN_CHK(sign_16(arg1)+P_REG[arg2], 2, "in.h");
-             SetPREG(arg3, IORead16(&timestamp, (sign_16(arg1)+P_REG[arg2]) & 0xFFFFFFFE));
+             /* a misaligned in.h reads all ones on a console, not the port below it (FE_game hwtest2 page 1, 2026-12-07: in.h 0xFC1 -> 0000FFFF,
+                in.w 0xFC2 -> FFFFFFFF, where this core used to return the timer counter at 0xFC0; misaligned RAM and ROM loads are masked as the
+                V810 manual says, and none raises an exception).  The port is not accessed. */
+             if((sign_16(arg1)+P_REG[arg2]) & 1) { SetPREG(arg3, 0xFFFF); }
+             else { SetPREG(arg3, IORead16(&timestamp, (sign_16(arg1)+P_REG[arg2]) & 0xFFFFFFFE)); }
 	    }
 	    lastop = LASTOP_IN;
 	END_OP_SKIPLO();
@@ -755,7 +759,12 @@
 	// IN.W
 	BEGIN_OP(IN_W);
 	     V810_MISALIGN_CHK(sign_16(arg1)+P_REG[arg2], 4, "in.w");
-	     if(IORead32)
+	     if((sign_16(arg1)+P_REG[arg2]) & 3)	/* all ones, as in.h above (hwtest2 page 1) */
+	     {
+	      ADDCLOCK(3);
+	      { SetPREG(arg3, 0xFFFFFFFF); }
+	     }
+	     else if(IORead32)
 	     {
               ADDCLOCK(3);
               SetPREG(arg3, IORead32(&timestamp, (sign_16(arg1)+P_REG[arg2]) & 0xFFFFFFFC));
