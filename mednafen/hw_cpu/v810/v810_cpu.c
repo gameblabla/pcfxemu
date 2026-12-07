@@ -632,7 +632,12 @@ static inline uint32 V810_GetSREG(unsigned int which)
 /* PCFXEMU_MISALIGN=1: report every load/store whose address is not a multiple of its size (once per instruction address, the
    first 256, then a count at exit). The V810 manual says the low address bits are masked, and this core masks them; a PC-FX
    console instead takes an NMI on such an access (FE_game's zstd decoder, 2026-12-07: FECC FFD0 at its stray-bit halfword
-   table load). PCFXEMU_MISALIGN=2 also stops the run at the first one (exit code 3). */
+   table load). PCFXEMU_MISALIGN=2 also stops the run at the first one (exit code 3).
+   PCFXEMU_MISALIGN=3 raises the NMI instead of reporting: the access completes masked, then FEPC = the next instruction,
+   FEPSW = PSW, FECC = FFD0, PSW NP and ID set, PC = 0xFFFFFFD0 (none while NP is already set). That is one reading of the
+   console (dev disc 2026-12-07: FECC FFD0, FEPC at or a few instructions after the access); FE_game's hwtest2 page 1
+   measures what the console really does (where FEPC lands, whether the access completes), so treat this mode as a model
+   for exercising NMI handlers, not as the console's exact behaviour. */
 static int v810_misalign_mode = -1;
 static unsigned long v810_misalign_count;
 static uint32 v810_misalign_pcs[256];
@@ -648,9 +653,23 @@ static void v810_misalign(uint32 pc, uint32 addr, int size, const char *op)
  {
   const char *e = getenv("PCFXEMU_MISALIGN");
   v810_misalign_mode = e ? atoi(e) : 0;
-  if(v810_misalign_mode) atexit(v810_misalign_report);
+  if(v810_misalign_mode && v810_misalign_mode != 3) atexit(v810_misalign_report);
  }
  if(!v810_misalign_mode) return;
+ if(v810_misalign_mode == 3)
+ {
+  (void)addr; (void)size; (void)op;
+  if(S_REG[PSW] & PSW_NP) return;
+  S_REG[FEPC] = V810_GetPC();		/* the op has already moved PC on: the next instruction */
+  S_REG[FEPSW] = S_REG[PSW];
+  S_REG[ECR] = (S_REG[ECR] & 0xFFFF) | (0xFFD0u << 16);
+  S_REG[PSW] |= PSW_NP | PSW_ID;
+  S_REG[PSW] &= ~PSW_AE;
+  V810_SetPC(0xFFFFFFD0);
+  IPendingCache = 0;
+  (void)pc;
+  return;
+ }
  v810_misalign_count++;
  for(i = 0; i < v810_misalign_npcs; i++) if(v810_misalign_pcs[i] == pc) return;
  if(v810_misalign_npcs < 256)
