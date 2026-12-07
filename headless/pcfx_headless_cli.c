@@ -52,7 +52,7 @@ static void usage(const char* argv0)
         "  --horizontal auto|dots|clock  Output 256/341 dots, or 1024-clock mixed mode (default: auto)\n"
         ""
         "  --analog off|component|svideo  Approximate output bandwidth (default: off, raw exact)\n"
-        "  --vdc-phase N           Adjustable VDC HSYNC phase in mixer ticks (-64..64, default: 18)\n"
+        "  --vdc-phase N           Adjustable VDC HSYNC phase in mixer ticks (-64..64, default: 0; Mednafen used 18)\n"
         "  --screenshot FILE.png   Save final screenshot as 8-bit RGBA PNG\n"
         "  --y4m FILE.y4m          Capture every executed frame as YUV4MPEG2 C444\n"
         "  --wav FILE.wav          Capture stereo signed 16-bit PCM audio\n"
@@ -540,7 +540,7 @@ int main(int argc, char** argv)
     uint64_t frames = 1;
     int horizontal_width_mode = PCFX_OUTPUT_AUTO;
     int analog_mode = 0;
-    int vdc_phase = 18;
+    int vdc_phase = 0;
     uint16_t initial_pad = 0;
     bool have_initial_pad = false;
     bool auto_run = false;

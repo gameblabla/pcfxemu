@@ -221,9 +221,11 @@ static int32 HPhaseCounter;
 static int32 vdc_lb_pos;
 static uint8 vce_state_latch_version = 1;
 /* C6261 §2.10 does not establish an absolute mixer-to-VDC phase.
-   Keep Mednafen's historical 18-tick offset as default, but expose it for
-   physical-console calibration. Never alter the 3:4 clock relation. */
-static int vdc_hsync_phase_ticks = 18;
+   Mednafen ended the VDC HSYNC pulse 18 ticks early in the 7 MHz mode (173 - 18 / 120 + 18), so everything latched at the pulse's end (the
+   VDCs' HSYNC, KING's scroll / affine latch: KING_BeforeLatch) came 18 ticks early. No document justifies that delay: C6261 §2.9's six-dot
+   shift at 7 MHz comes from the HuC6270's own horizontal registers, which the VDC model already runs. Default 0; the offset stays settable
+   (KING_SetVDCHSyncPhase) for physical-console calibration. Never alter the 3:4 clock relation. */
+static int vdc_hsync_phase_ticks = 0;
 void KING_SetVDCHSyncPhase(int ticks)
 {
  if(ticks < -64) ticks = -64;
