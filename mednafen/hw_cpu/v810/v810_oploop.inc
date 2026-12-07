@@ -608,7 +608,9 @@
 	// LD.H
 	BEGIN_OP(LD_H);
                         ADDCLOCK(1);
-			tmp2 = (sign_16(arg1)+P_REG[arg2]) & 0xFFFFFFFE;
+			tmp2 = (sign_16(arg1)+P_REG[arg2]);
+			V810_MISALIGN_CHK(tmp2, 2, "ld.h");
+			tmp2 &= 0xFFFFFFFE;
 		        SetPREG(arg3, sign_16(MemRead16(&timestamp, tmp2)));
 
 		        if(lastop >= 0)
@@ -630,7 +632,9 @@
 	BEGIN_OP(LD_W);
                         ADDCLOCK(1);
 
-                        tmp2 = (sign_16(arg1)+P_REG[arg2]) & 0xFFFFFFFC;
+                        tmp2 = (sign_16(arg1)+P_REG[arg2]);
+			V810_MISALIGN_CHK(tmp2, 4, "ld.w");
+			tmp2 &= 0xFFFFFFFC;
 
 	                if(MemReadBus32[tmp2 >> 24])
 			{
@@ -688,6 +692,7 @@
 	BEGIN_OP(ST_H);
              ADDCLOCK(1);
 
+             V810_MISALIGN_CHK(sign_16(arg2)+P_REG[arg3], 2, "st.h");
              MemWrite16(&timestamp, (sign_16(arg2)+P_REG[arg3])&0xFFFFFFFE, P_REG[arg1] & 0xFFFF);
 
              if(lastop == LASTOP_ST_H)
@@ -700,7 +705,9 @@
 	// ST.W
 	BEGIN_OP(ST_W);
              ADDCLOCK(1);
-  	     tmp2 = (sign_16(arg2)+P_REG[arg3]) & 0xFFFFFFFC;
+  	     tmp2 = (sign_16(arg2)+P_REG[arg3]);
+	     V810_MISALIGN_CHK(tmp2, 4, "st.w");
+	     tmp2 &= 0xFFFFFFFC;
 
 	     if(MemWriteBus32[tmp2 >> 24])
 	     {
@@ -738,6 +745,7 @@
 	BEGIN_OP(IN_H);
 	    {
              ADDCLOCK(3);
+             V810_MISALIGN_CHK(sign_16(arg1)+P_REG[arg2], 2, "in.h");
              SetPREG(arg3, IORead16(&timestamp, (sign_16(arg1)+P_REG[arg2]) & 0xFFFFFFFE));
 	    }
 	    lastop = LASTOP_IN;
@@ -746,6 +754,7 @@
 
 	// IN.W
 	BEGIN_OP(IN_W);
+	     V810_MISALIGN_CHK(sign_16(arg1)+P_REG[arg2], 4, "in.w");
 	     if(IORead32)
 	     {
               ADDCLOCK(3);
@@ -783,6 +792,7 @@
 	// OUT.H
 	BEGIN_OP(OUT_H);
              ADDCLOCK(1);
+             V810_MISALIGN_CHK(sign_16(arg2)+P_REG[arg3], 2, "out.h");
              IOWrite16(&timestamp, (sign_16(arg2)+P_REG[arg3])&0xFFFFFFFE,P_REG[arg1]&0xFFFF);
 
              if(lastop == LASTOP_OUT_H)
@@ -797,6 +807,7 @@
 	BEGIN_OP(OUT_W);
              ADDCLOCK(1);
 
+	     V810_MISALIGN_CHK(sign_16(arg2)+P_REG[arg3], 4, "out.w");
 	     if(IOWrite32)
               IOWrite32(&timestamp, (sign_16(arg2)+P_REG[arg3])&0xFFFFFFFC,P_REG[arg1]);
 	     else

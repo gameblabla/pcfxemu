@@ -49,6 +49,7 @@ found freely through public domain sources.
 //#include "pcfx.h"
 //#include "debug.h"
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <errno.h>
@@ -628,6 +629,39 @@ static inline uint32 V810_GetSREG(unsigned int which)
 	return(ret);
 }
 
+/* PCFXEMU_MISALIGN=1: report every load/store whose address is not a multiple of its size (once per instruction address, the
+   first 256, then a count at exit). The V810 manual says the low address bits are masked, and this core masks them; a PC-FX
+   console instead takes an NMI on such an access (FE_game's zstd decoder, 2026-12-07: FECC FFD0 at its stray-bit halfword
+   table load). PCFXEMU_MISALIGN=2 also stops the run at the first one (exit code 3). */
+static int v810_misalign_mode = -1;
+static unsigned long v810_misalign_count;
+static uint32 v810_misalign_pcs[256];
+static unsigned v810_misalign_npcs;
+static void v810_misalign_report(void)
+{
+ if(v810_misalign_count) fprintf(stderr, "[MISALIGN] %lu misaligned accesses at %u instruction addresses\n", v810_misalign_count, v810_misalign_npcs);
+}
+static void v810_misalign(uint32 pc, uint32 addr, int size, const char *op)
+{
+ unsigned i;
+ if(v810_misalign_mode < 0)
+ {
+  const char *e = getenv("PCFXEMU_MISALIGN");
+  v810_misalign_mode = e ? atoi(e) : 0;
+  if(v810_misalign_mode) atexit(v810_misalign_report);
+ }
+ if(!v810_misalign_mode) return;
+ v810_misalign_count++;
+ for(i = 0; i < v810_misalign_npcs; i++) if(v810_misalign_pcs[i] == pc) return;
+ if(v810_misalign_npcs < 256)
+ {
+  v810_misalign_pcs[v810_misalign_npcs++] = pc;
+  fprintf(stderr, "[MISALIGN] pc %08x %s address %08x (size %d)\n", pc, op, addr, size);
+ }
+ if(v810_misalign_mode == 2) { fflush(stderr); exit(3); }
+}
+#define V810_MISALIGN_CHK(addr, size, op) do { if((addr) & ((size) - 1)) v810_misalign(RB_GETPC() - 4, (addr), (size), (op)); } while(0)
+
 #define RB_SETPC(new_pc_raw) 										\
 			  {										\
 			   const uint32 new_pc = new_pc_raw;	/* So RB_SETPC(RB_GETPC()) won't mess up */	\
@@ -679,6 +713,8 @@ void V810_Run_Accurate(int32 MDFN_FASTCALL (*event_handler)(const v810_timestamp
 #endif
 
 	
+
+
 #define SetPREG V810_SetPREG
 #define SetFlag V810_SetFlag
 #define SetSZ V810_SetSZ
