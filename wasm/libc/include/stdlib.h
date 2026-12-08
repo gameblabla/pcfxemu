@@ -18,6 +18,11 @@ void abort(void) __attribute__((noreturn));
 void exit(int status) __attribute__((noreturn));
 int atoi(const char *s);
 long atol(const char *s);
+double atof(const char *s);
+/* Freestanding WASM has no process environment or exit handlers. Diagnostic
+ * knobs read through getenv() always take their default (NULL) path. */
+char *getenv(const char *name);
+int atexit(void (*func)(void));
 long strtol(const char *nptr, char **endptr, int base);
 unsigned long strtoul(const char *nptr, char **endptr, int base);
 long long strtoll(const char *nptr, char **endptr, int base);

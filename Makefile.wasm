@@ -57,7 +57,7 @@ $(OUT_WASM): $(OBJS) | $(OUT_DIR)
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(WASM_CC) $(WASM_CFLAGS) -c $< -o $@
+	$(WASM_CC) $(WASM_CFLAGS) -MMD -MP -c $< -o $@
 
 $(OUT_DIR):
 	mkdir -p $(OUT_DIR)
@@ -71,3 +71,5 @@ serve: build
 
 clean:
 	rm -rf $(BUILD_DIR) $(OUT_WASM)
+
+-include $(OBJS:.o=.d)
