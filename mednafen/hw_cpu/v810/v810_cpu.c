@@ -309,14 +309,32 @@ static const uint8 op_writes_flags[256] = {
  *  - A cache miss fills the whole 8-byte line (both words) for one refill cost: K16 runs 9-line blocks that evict each other
  *    and executes either only the first word of every line (E) or both (B): 6.2 / 5.7 clk per line miss, i.e. B is NOT twice
  *    E (a per-word fill would make it 2x).  V810_REFILL = 6 clk per line + the DRAM page change of the line's address.
- *  - With the cache off every new 32-bit word of code costs V810_UNC_WORD clk (the bus fetches words, so the second half of
- *    a word is free): K19 'add; bne' loop 8.13 clk/iteration (6 base), K17 (ld.w; nop) from the code's page 6.3 clk (4.7).
+ *  - With the cache off a new 32-bit word of code costs V810_UNC_WORD clk (the bus fetches words, so the second half of a
+ *    word is free): nothing in straight-line code (FE_game hwtest3 page 3 C7, 2026-12-08: 1 KB of adds uncached 485 clk a
+ *    pass, cached 474), 1 after a RAM load or store (K17 '(ld.w; nop)' from the code's page 6.3 clk, 4.7 base), 6 after an
+ *    I/O access (hwtest3 C7 / G5 / M3: a floor handler run uncached); a taken branch refetches (V810_UNC_BRANCH 2: K19
+ *    'add; bne' 8.13 clk an iteration = 6 + 2).
  *  - A taken branch to a 32-bit instruction at 4n+2 costs +1 clk (the instruction straddles two fetch words); a 16-bit
  *    instruction there costs nothing: K16 'nop+jr' with the nop at 8n+2 = 4.3 clk like 'jr->jr' at 4n (3.4) + 1 nop.
  *    Only with the cache on (the uncached path pays per word instead). */
 int v810_ifetch_flag = 0;                 /* 1 while the access in flight is an instruction fetch (read by core.c) */
-#define V810_REFILL 6
-#define V810_UNC_WORD 1
+/* Fit knobs: PCFXEMU_FIT_<NAME>=n overrides one constant at reset (for fitting the model to a console's numbers; FE_game
+ * docs/PCFX-HWTEST3.md has the harness).  The defaults are the fitted values. */
+int v810_fit_refill = 6, v810_fit_unc_seq = 0, v810_fit_unc_data = 1, v810_fit_unc_io = 6, v810_fit_unc_branch = 2, v810_fit_irq_pre = 16,
+    v810_fit_irq_post = 36, v810_fit_rom_wait = 2;
+int v810_bus_data = 0;                    /* the last bus cycle: 0 a fetch, 1 a RAM load or store, 2 an I/O access (core.c sets it) */
+static uint32 v810_irq_bits = 0;          /* a bit per open EIPC entry, newest lowest: 1 an interrupt (its RETI pays irq_post), 0 an exception */
+static void v810_fit_init(void)
+{
+ static const struct { const char *n; int *v; } K[] = {
+  { "PCFXEMU_FIT_REFILL", &v810_fit_refill }, { "PCFXEMU_FIT_UNC_SEQ", &v810_fit_unc_seq }, { "PCFXEMU_FIT_UNC_DATA", &v810_fit_unc_data },
+  { "PCFXEMU_FIT_UNC_IO", &v810_fit_unc_io }, { "PCFXEMU_FIT_UNC_BRANCH", &v810_fit_unc_branch }, { "PCFXEMU_FIT_IRQ_PRE", &v810_fit_irq_pre },
+  { "PCFXEMU_FIT_IRQ_POST", &v810_fit_irq_post }, { "PCFXEMU_FIT_ROM_WAIT", &v810_fit_rom_wait } };
+ unsigned i;
+ for(i = 0; i < sizeof(K) / sizeof(K[0]); i++) { const char *e = getenv(K[i].n); if(e && *e) *K[i].v = atoi(e); }
+}
+#define V810_REFILL v810_fit_refill
+#define V810_UNC_WORD (v810_bus_data == 2 ? v810_fit_unc_io : v810_bus_data ? v810_fit_unc_data : v810_fit_unc_seq)
 static uint32 v810_unc_word = ~0u;        /* address of the code word in the (uncached) fetch buffer */
 static int v810_bt2;                      /* the last taken branch went to a 4n+2 target (cache on); charged at the fetch */
 
@@ -374,6 +392,7 @@ static inline uint16 V810_RDOP(v810_timestamp_t *timestamp, uint32 addr, uint32 
   {
    (*timestamp) += V810_UNC_WORD;
    v810_unc_word = addr & ~3u;
+   v810_bus_data = 0;
   }
   v810_ifetch_flag = 1;
   ret = MemRead16(timestamp, addr);
@@ -383,14 +402,16 @@ static inline uint16 V810_RDOP(v810_timestamp_t *timestamp, uint32 addr, uint32 
 }
 
 /* every taken branch comes through here: cache on, note a 4n+2 target; cache off, the fetch buffer is lost and the
-   refetch costs V810_UNC_BRANCH on top of the word (K19 cache-off 'add; bne' loop 8.13 clk/iteration = 6 + 1 + 1) */
-#define V810_UNC_BRANCH 1
-#define V810_IRQ_ENTRY_CACHED 52  /* see op_INT_HANDLER */
+   refetch costs V810_UNC_BRANCH (K19 cache-off 'add; bne' loop 8.13 clk/iteration = 6 + 2) */
+#define V810_UNC_BRANCH v810_fit_unc_branch
+#define V810_IRQ_ENTRY_CACHED v810_fit_irq_pre  /* see op_INT_HANDLER */
 #define BRANCH_ALIGN_CHECK(x)	{ if(S_REG[CHCW] & 0x2) v810_bt2 = ((x) & 0x2) != 0; else { v810_unc_word = ~0u; ADDCLOCK(V810_UNC_BRANCH); } }
 
 // Reinitialize the defaults in the CPU
 void V810_Reset() 
 {
+	v810_fit_init();
+	v810_irq_bits = 0;
 	memset(&Cache, 0, sizeof(Cache));
 	memset(P_REG, 0, sizeof(P_REG));
 	memset(S_REG, 0, sizeof(S_REG));
@@ -1330,6 +1351,7 @@ void V810_Exception(uint32 handler, uint16 eCode)
     {
      S_REG[EIPC] = V810_GetPC();
      S_REG[EIPSW] = S_REG[PSW];
+     v810_irq_bits <<= 1;
      S_REG[ECR] = (S_REG[ECR] & 0xFFFF0000) | eCode;
      S_REG[PSW] |= PSW_EP;
      S_REG[PSW] |= PSW_ID;

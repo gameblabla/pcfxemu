@@ -3108,8 +3108,16 @@ static void kbt_report(unsigned long long frames)
 #define KING_CPU_GRANT_DOTS      160
 #define KING_SPACED_WRITE_CLK    18
 #define KING_KRAM_LATCH_RECOVERY 8     /* after the grant dot (4 clk): 12 clk per write */
-#define IOBUS_WRITE_CLK          6     /* see KING_IOBusWrite */
-#define IOBUS_ISSUE_CLK          0
+/* PCFXEMU_FIT_IOW / _IOI / _IOR override the I/O bus write cycle, a write's issue cost and a read's (FE_game docs/PCFX-HWTEST3.md) */
+static int iobus_fit_w = -1, iobus_fit_i = 0, iobus_fit_r = 4;
+static void iobus_fit_init(void)
+{
+ const char *e = getenv("PCFXEMU_FIT_IOW"); iobus_fit_w = (e && *e) ? atoi(e) : 6;
+ e = getenv("PCFXEMU_FIT_IOI"); iobus_fit_i = (e && *e) ? atoi(e) : 0;
+ e = getenv("PCFXEMU_FIT_IOR"); iobus_fit_r = (e && *e) ? atoi(e) : 4;
+}
+#define IOBUS_WRITE_CLK          (iobus_fit_w < 0 ? (iobus_fit_init(), iobus_fit_w) : iobus_fit_w)     /* see KING_IOBusWrite */
+#define IOBUS_ISSUE_CLK          (iobus_fit_w < 0 ? (iobus_fit_init(), iobus_fit_i) : iobus_fit_i)
 #define VDC_VRAM_WRITE_CLK       18    /* a VDC VRAM data write (VWR) while the VDC fetches for the picture: FE_game hardware test T6 */
 
 /* Clocks since the active picture of the current line started (0..1364), and since the raster counter last changed. */
@@ -3283,7 +3291,7 @@ uint32 KING_IOBusRead(const v810_timestamp_t timestamp, uint32 A)
   if(king->KRAMWriteBusyUntil > start) start = king->KRAMWriteBusyUntil;
  }
  start = KING_IOHold(timestamp, start);
- const uint32 cost = (uint32)(start - timestamp) + 4u + king->SysWaitStates;
+ const uint32 cost = (uint32)(start - timestamp) + (uint32)(iobus_fit_w < 0 ? (iobus_fit_init(), iobus_fit_r) : iobus_fit_r) + king->SysWaitStates;
  king->IOBusPrevUntil = king->IOBusBusyUntil = timestamp + cost;
  king->IOSinceKRAMWrite = 1;
  return cost;

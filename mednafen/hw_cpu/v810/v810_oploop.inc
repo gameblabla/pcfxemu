@@ -853,6 +853,7 @@
             ADDCLOCK(10);
 
             //Return from Trap/Interupt
+            if(!(S_REG[PSW] & PSW_NP)) { if((v810_irq_bits & 1) && (S_REG[CHCW] & 0x2)) ADDCLOCK(v810_fit_irq_post); v810_irq_bits >>= 1; }
             if(S_REG[PSW] & PSW_NP) { // Read the FE Reg
                 RB_SETPC(S_REG[FEPC] & 0xFFFFFFFE);
                 S_REG[PSW] = S_REG[FEPSW];
@@ -1063,10 +1064,12 @@
 
 	 /* DIAG12 K19 (console, 2026-11-13): a KING raster IRQ through the BIOS vector with a game-shaped handler costs
 	  * 153 clk warm and 433 cold with the cache on, 195 with it off.  The fetch/DRAM model alone gives 101 / 373 / 205:
-	  * the cache-off case already fits, the cache-on cases are 52-60 clk short.  K19 cannot separate acceptance
-	  * latency, the ROM vector fetch and KING register I/O, so this is a FITTED constant, charged at acceptance. */
+	  * the cache-on cases are 52-60 clk short, a FITTED constant.  FE_game hwtest3 page 4 (console 2026-12-08) shows where it
+	  * goes: the handler's first instruction reads the timer 1 tick (15 clk) after it fired (2 under loads, 5 cold), so only
+	  * V810_IRQ_ENTRY_CACHED (16) comes before the vector and the rest (v810_fit_irq_post, 36) at the interrupt's RETI. */
 	 if(S_REG[CHCW] & 0x2)
 	  timestamp_rl += V810_IRQ_ENTRY_CACHED;
+	 v810_irq_bits = (v810_irq_bits << 1) | 1;
 
 	 V810_SetPC(0xFFFFFE00 | (iNum << 4));
 

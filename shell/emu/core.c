@@ -116,7 +116,7 @@ static bool PCFX_PIOTrap(uint32 trap_id);
 
 static uint32 RAM_LPA;		// Last page access (instruction fetch, loads and stores share the one open page)
 static v810_timestamp_t RAM_WrDone;	// when the posted DRAM write in flight completes
-extern int v810_ifetch_flag;
+extern int v810_ifetch_flag, v810_bus_data, v810_fit_rom_wait;
 /* DRAM timing, measured on a real console (DIAG12 K16/K17, 2026-11-13, StarSoldier3D hwtests/16..19.png):
  *  - page = 2 KB (loads 256 B..1 KB apart: no cost, 2 KB and more: +6.1 clk per pair = two page changes),
  *  - a page change costs 3 clk (K17 load pairs 3.05, K16 refill after a load from another page 3.05, cache-off fetch 2.85),
@@ -151,7 +151,7 @@ static void BusHoldInit(void)
  e = getenv("PCFX_BUSHOLD_W"); BusHoldW = (e && *e) ? atoi(e) : 0;
  e = getenv("PCFX_BUSHOLD_MASK"); BusHoldMask = (e && *e) ? (int)strtol(e, NULL, 0) : 0x14C;
  e = getenv("PCFX_BUSHOLD_CLOSE"); BusHoldClose = (e && *e) ? atoi(e) : 1;
- e = getenv("PCFX_IODRAIN"); IODrain = (e && *e) ? atoi(e) : 0;
+ e = getenv("PCFX_IODRAIN"); IODrain = (e && *e) ? atoi(e) : 3;	/* an I/O read waits for the queued writes, then 2 clk: FE_game hwtest3 (2026-12-08) */
  e = getenv("PCFX_TIMER_EXTRA"); TimerExtra = (e && *e) ? atoi(e) : 0;
  e = getenv("PCFX_KSWITCH_R"); KingSwitchR = (e && *e) ? atoi(e) : 0;
 }
@@ -170,8 +170,8 @@ static inline v810_timestamp_t PCFX_BusHoldAt(v810_timestamp_t ts, v810_timestam
 #define KBUS_R		{ if(!BusLastKING) (*timestamp) += KingSwitchR; BusLastKING = 1; }
 #define KBUS_W		{ BusLastKING = 1; }
 #define OBUS		{ BusLastKING = 0; }
-#define BUSHOLD_R	{ BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 16 : 64) if(IODrain) (*timestamp) += KING_IOBusDrain((*timestamp) - (IODrain - 1)); }
-#define BUSHOLD_W	BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 32 : 128)
+#define BUSHOLD_R	{ v810_bus_data = 2; BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 16 : 64) if(IODrain) (*timestamp) += KING_IOBusDrain((*timestamp) - (IODrain - 1)); }
+#define BUSHOLD_W	{ v810_bus_data = 2; BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 32 : 128) }
 /* a DRAM cycle: held like any bus cycle, and a hold since the last DRAM cycle closed the open page */
 #define RAMHOLD	\
 {					\
@@ -463,6 +463,14 @@ extern void v810_prof_report(unsigned long long frames);
 #define RAMLP_PROFILE_TAIL
 #endif
 
+/* PCFXEMU_FIT_LDDRAIN = 1 + n: a RAM load waits until every posted KING-bus write has finished, then n clk. Off: FE_game hwtest3
+ * (2026-12-08) fits best with 5 (its floor handler with the cache warm costs the console 230 clk, the model 156 without it, 204
+ * with it), but DIAG12 K19's handler, loads after its KING writes too, then costs 171 against the console's 153. Open. */
+static int FitLdDrain = -1;
+static void FitDrainInit(void)
+{
+ const char *e = getenv("PCFXEMU_FIT_LDDRAIN"); FitLdDrain = (e && *e) ? atoi(e) : 0;
+}
 // Checks to see if this main-RAM-area access
 // is in the same DRAM page as the last access.
 #define RAMLPCHECK	\
@@ -471,7 +479,8 @@ extern void v810_prof_report(unsigned long long frames);
   if(!v810_ifetch_flag && (*timestamp) < RAM_WrDone)	\
    (*timestamp) = RAM_WrDone + RAM_TURN_CLK; \
   RAMHOLD				\
-  if(!v810_ifetch_flag) BusLastKING = 0; \
+  if(!v810_ifetch_flag) { BusLastKING = 0; v810_bus_data = 1; if(FitLdDrain < 0) FitDrainInit(); \
+   if(FitLdDrain) { const uint32 dr_ = KING_IOBusDrain(*timestamp); if(dr_) (*timestamp) += dr_ + FitLdDrain - 1; } } \
   if((A & RAM_PageNOTMask) != RAM_LPA)	\
   {					\
    (*timestamp) += RAM_PAGE_PEN;	\
@@ -510,6 +519,7 @@ static inline void RAM_Store(v810_timestamp_t *timestamp, uint32 A)
   RAM_LastTS = ws;
  }
  BusLastKING = 0;
+ v810_bus_data = 1;
  RAM_WrPrev = RAM_WrDone;
  RAM_WrDone = ws + RAM_WRITE_CLK;
  if((A & RAM_PageNOTMask) != RAM_LPA)

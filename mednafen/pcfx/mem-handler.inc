@@ -57,7 +57,7 @@ static uint8 MDFN_FASTCALL mem_rbyte(v810_timestamp_t *timestamp, uint32 A)
  else if(A >= 0xF0000000)	// BIOS ROM mirrored throughout 0xF0000000-0xFFFFFFFF, the "official" location
 				// is at 0xFFF00000(what about on a PC-FXGA??)
  {
-  (*timestamp) += 2;
+  (*timestamp) += v810_fit_rom_wait;
   return(BIOSROM[A & 0xFFFFF]);
  }
  else if(A >= 0xAC000000 && A <= 0xAFFFFFFF)
@@ -110,7 +110,7 @@ static uint16 MDFN_FASTCALL mem_rhword(v810_timestamp_t *timestamp, uint32 A)
  else if(A >= 0xF0000000)       // BIOS ROM mirrored throughout 0xF0000000-0xFFFFFFFF, the "official" location
                                 // is at 0xFFF00000
  {
-  (*timestamp) += 2;
+  (*timestamp) += v810_fit_rom_wait;
   return(le16toh(*(uint16 *)&BIOSROM[A & 0xFFFFF]));
  }
  else if(A >= 0xA0000000 && A <= 0xA3FFFFFF)
