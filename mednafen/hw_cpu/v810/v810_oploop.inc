@@ -1059,6 +1059,7 @@
 
 	 S_REG[EIPC]  = V810_GetPC();
 	 S_REG[EIPSW] = S_REG[PSW];
+	 { extern void PCFXIRQ_Accepted(int, uint32, int32); PCFXIRQ_Accepted(iNum, S_REG[EIPC], timestamp_rl); }
 
 	 /* DIAG12 K19 (console, 2026-11-13): a KING raster IRQ through the BIOS vector with a game-shaped handler costs
 	  * 153 clk warm and 433 cold with the cache on, 195 with it off.  The fetch/DRAM model alone gives 101 / 373 / 205:

@@ -29,6 +29,7 @@ static uint16 period;
 static int32 counter;
 
 static int32 lastts;
+static int32 fire_ts;                    /* when the counter last reached zero (PCFXEMU_LATE_IRQ: FXTIMER_LastFire) */
 
 static inline v810_timestamp_t CalcNextEventTS(const v810_timestamp_t timestamp)
 {
@@ -45,6 +46,7 @@ v810_timestamp_t FXTIMER_Update(const v810_timestamp_t timestamp)
       counter -= cycles;
       while(counter <= 0)
       {
+         fire_ts = timestamp + counter;
          counter += EFF_PERIOD;
          /* Hardware (DIAG9 K14, 2026-11-01): the timer ran with control = 0x02 (enabled, interrupt NOT enabled) and read
             back 0x06 -- the zero flag (D2) sets on every underflow whether or not D0 is set.  Only the IRQ line needs D0
@@ -60,8 +62,11 @@ v810_timestamp_t FXTIMER_Update(const v810_timestamp_t timestamp)
    return(CalcNextEventTS(timestamp));
 }
 
+int32 FXTIMER_LastFire(void) { return fire_ts; }
+
 void FXTIMER_ResetTS(int32 ts_base)
 {
+   fire_ts -= lastts - ts_base;
    lastts = ts_base;
 }
 

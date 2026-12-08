@@ -46,6 +46,7 @@
 #include "cd_xfer_debug.h"
 #include "pcfx.h"
 #include "king.h"
+extern unsigned long KING_SALateWrites;
 #include "interrupt.h"
 #include "rainbow_huffman_stream.h"
 #include "rainbow_mcu_luma.h"
@@ -3295,6 +3296,11 @@ uint32 KING_IOBusDrain(const v810_timestamp_t timestamp)
 }
 
 uint16 KING_SysWaitStatesRead(void) { return king->SysWaitStates; }
+/* PCFXEMU_LATE_IRQ (interrupt.c): the raster counter and the line position (clk since the active picture began) at `timestamp` */
+/* scroll / affine writes from an interrupt handler during the picture that reached KING after their line's latch (each a row drawn with the old values:
+ * PCFXEMU_LATE_IRQ's report) */
+unsigned long KING_SALateWrites;
+uint32 KING_RasterAt(const v810_timestamp_t timestamp, uint32 *pos) { KING_Update(timestamp); if(pos) *pos = KING_LinePos(); return fx_vce.raster_counter; }
 void KING_SysWaitStatesWrite(uint16 V) { king->SysWaitStates = (uint8)(V & 3u); }
 
 
@@ -3684,7 +3690,11 @@ void KING_Write16(const v810_timestamp_t timestamp, uint32 A, uint16 V)
 		 king->PendSAMask |= (uint16)(1u << i);
 		 if(KING_BeforeLatch(king->IOWriteLands > timestamp ? (uint32)(king->IOWriteLands - timestamp) : 0u))
 		  KING_LatchScrollAffine();					/* it reaches KING before this line's latch */
-		 else if(getenv("PCFX_SA_DEBUG")) fprintf(stderr, "[SA] late %02x line %u pos %u lands +%d\n", king->AR, (unsigned)fx_vce.raster_counter, (unsigned)KING_LinePos(), (int)(king->IOWriteLands - timestamp));
+		 else
+		 {
+		  if((V810_GetSR(5) & 0x4000u) && fx_vce.raster_counter >= 22 && fx_vce.raster_counter < 262) KING_SALateWrites++;   /* (PSW.EP: from an interrupt handler, in the picture: a per-line handler's row) */
+		  if(getenv("PCFX_SA_DEBUG")) fprintf(stderr, "[SA] late %02x line %u pos %u lands +%d\n", king->AR, (unsigned)fx_vce.raster_counter, (unsigned)KING_LinePos(), (int)(king->IOWriteLands - timestamp));
+		 }
 		}
 		break;
 

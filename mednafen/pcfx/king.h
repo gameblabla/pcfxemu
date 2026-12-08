@@ -28,6 +28,7 @@ uint32 KING_IOBusWrite(const v810_timestamp_t timestamp, uint32 A);
 v810_timestamp_t KING_IOWriteLandsAt(void);
 uint32 KING_IOBusRead(const v810_timestamp_t timestamp, uint32 A);
 uint16 KING_SysWaitStatesRead(void);
+uint32 KING_RasterAt(const v810_timestamp_t timestamp, uint32 *pos);
 void KING_SysWaitStatesWrite(uint16 V);
 uint32 KING_KRAMReadWaitCycles(v810_timestamp_t timestamp, uint32 A);
 uint32 KING_DMAWedgeStallCycles(void);

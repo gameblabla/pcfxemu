@@ -703,6 +703,7 @@ static void Emulate(EmulateSpecStruct *espec)
   HuC6273_EndFrame(v810_timestamp);
 #endif
  KING_ResetTS(new_base_ts);
+ next_timer_ts = FXTIMER_Update(v810_timestamp);    /* (its counter and last firing up to the frame's end before the rebase) */
  FXTIMER_ResetTS(new_base_ts);
  FXINPUT_ResetTS(new_base_ts);
  SoundBox_ResetTS(new_base_ts);

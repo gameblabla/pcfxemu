@@ -11,6 +11,7 @@ uint16 FXTIMER_Read16(uint32 A, const v810_timestamp_t timestamp);
 uint8 FXTIMER_Read8(uint32 A, const v810_timestamp_t timestamp);
 v810_timestamp_t FXTIMER_Update(const v810_timestamp_t timestamp);
 void FXTIMER_ResetTS(int32 ts_base);
+int32 FXTIMER_LastFire(void);  /* the timestamp the counter last reached zero at */
 void FXTIMER_Reset(void);
 
 void FXTIMER_Init(void);

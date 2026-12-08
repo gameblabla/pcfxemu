@@ -15,6 +15,7 @@ extern "C" {
 #define PCFXIRQ_SOURCE_HUC6273  7
 
 void PCFXIRQ_Assert(int source, bool assert);
+void PCFXIRQ_Accepted(int level, uint32 pc, int32 timestamp);  /* the CPU takes an interrupt (PCFXEMU_LATE_IRQ) */
 void PCFXIRQ_Write16(uint32 A, uint16 V);
 uint16 PCFXIRQ_Read16(uint32 A);
 uint8 PCFXIRQ_Read8(uint32 A);

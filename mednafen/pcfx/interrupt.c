@@ -18,6 +18,8 @@
 #include <stdlib.h>
 #include "pcfx.h"
 #include "interrupt.h"
+#include "timer.h"
+#include "king.h"
 #include "../state_helpers.h"
 
 static uint16 InterruptAsserted;
@@ -69,6 +71,64 @@ void PCFXIRQ_Assert(int source, bool assert)
    BuildInterruptCache();
 }
 
+
+/* PCFXEMU_LATE_IRQ=n: the interval timer's interrupts taken n ticks (15 clk) or more after the counter reached zero: what
+ * held them off (the interrupted PC, EIPC), counted per PC, with a histogram of every timer interrupt's delay, printed at
+ * exit. PCFXEMU_LATE_IRQ_LOG=k also prints the first k late ones as they come (raster line, the line position the timer
+ * fired at and the one it was taken at: clk since the active picture began, 0..1364). For programs that run a per-line
+ * timer (FE_game's floors): a late one writes its row's registers after KING latched them, a stray line on the screen. */
+static int late_thr = -2, late_log;
+static unsigned long late_hist[97], late_n, late_total, late_max;
+static struct { uint32 pc; unsigned long n, maxt; } late_pc[64];
+static void late_report(void)
+{
+   unsigned i, j;
+   fprintf(stderr, "[LATE_IRQ] timer interrupts %lu, %lu taken >= %d ticks late, most %lu ticks\n", late_total, late_n, late_thr, late_max);
+   { extern unsigned long KING_SALateWrites; fprintf(stderr, "[LATE_IRQ] scroll/affine writes from interrupt handlers after their line's latch (stray rows): %lu\n", KING_SALateWrites); }
+   fprintf(stderr, "[LATE_IRQ] ticks: count");
+   for(i = 0; i < 97; i++) if(late_hist[i]) fprintf(stderr, " %u%s:%lu", i, i == 96 ? "+" : "", late_hist[i]);
+   fprintf(stderr, "\n");
+   for(i = 0; i < 64; i++)
+   {
+      unsigned best = 64;
+      for(j = 0; j < 64; j++) if(late_pc[j].n && (best == 64 || late_pc[j].n > late_pc[best].n)) best = j;
+      if(best == 64) break;
+      fprintf(stderr, "[LATE_IRQ] pc %08x  %lu late, most %lu ticks\n", late_pc[best].pc, late_pc[best].n, late_pc[best].maxt);
+      late_pc[best].n = 0;
+   }
+}
+void PCFXIRQ_Accepted(int level, uint32 pc, int32 timestamp)
+{
+   if(late_thr == -2)
+   {
+      const char *e = getenv("PCFXEMU_LATE_IRQ");
+      late_thr = (e && *e) ? atoi(e) : -1;
+      e = getenv("PCFXEMU_LATE_IRQ_LOG"); late_log = (e && *e) ? atoi(e) : 0;
+      if(late_thr >= 0) atexit(late_report);
+   }
+   if(late_thr < 0) return;
+   if(!(InterruptAsserted & ~InterruptMask & (1 << (7 - PCFXIRQ_SOURCE_TIMER)))) return;
+   if(8 + (int)((InterruptPriority[1] >> ((11 - 9) * 3)) & 7) != level) return;
+   {
+      const int32 clk = timestamp - FXTIMER_LastFire();
+      const unsigned long t = clk > 0 ? (unsigned long)clk / 15u : 0;
+      unsigned i;
+      late_total++;
+      late_hist[t > 96 ? 96 : t]++;
+      if(t > late_max) late_max = t;
+      if((long)t < late_thr) return;
+      late_n++;
+      for(i = 0; i < 64 && late_pc[i].n && late_pc[i].pc != pc; i++) { }
+      if(i < 64) { late_pc[i].pc = pc; late_pc[i].n++; if(t > late_pc[i].maxt) late_pc[i].maxt = t; }
+      if(late_log > 0)
+      {
+         uint32 pos, line = KING_RasterAt(timestamp, &pos);
+         late_log--;
+         fprintf(stderr, "[LATE_IRQ] %lu ticks at pc %08x, raster %u, fired at line pos %ld, taken at %u\n", t, pc, line,
+                 ((long)pos - clk % 1365 + 1365 * 2) % 1365, pos);
+      }
+   }
+}
 
 uint16 PCFXIRQ_Read16(uint32 A)
 {
