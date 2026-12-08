@@ -364,6 +364,29 @@ static bool PCFXEccStalled;
  * lines late (the 90-field black band); the same answer read a byte at a time with interrupts on between (M2) was clean.  ~8.8 ms for 10 bytes
  * (window start + ~139 lines): the drive raises REQ for each byte PCFX_SUBQ_BYTE_NS after ACK falls (PCFXEMU_SUBQ_BYTE_US overrides, in us). */
 #define PCFX_SUBQ_BYTE_NS        880000
+/* After a read's last data byte the drive puts the STATUS phase on the bus at once but raises REQ for the status byte only later: FE_game hwtest2
+ * page 2, M7 (console 2026-12-08 05-52-13.mkv): the game's live read disarms the DMA engine and drains the bus (libgamefx eris_scsi_finish_dma,
+ * whose eris_scsi_eat_data_in waits for REQ) with interrupts off, right after the phase leaves DATA IN; every late line interrupt of the mode (5 in
+ * ~18 reads, up to 90 ticks of 15 clk, and 11 missed: a whole line) was taken right behind that block.  The emulator raised REQ with the phase and saw
+ * none.  The delay varies on the console (a fixed one meets the line timer at the same point every read): here it is drawn from
+ * PCFX_STATUS_REQ_MIN_NS .. _MAX_NS by a fixed-seed generator, so runs stay repeatable.  PCFXEMU_STATUS_REQ_US=lo,hi overrides (0,0: at once, as
+ * before). */
+#define PCFX_STATUS_REQ_MIN_NS   20000
+#define PCFX_STATUS_REQ_MAX_NS   100000
+static uint32 PCFXStatusReqSeed = 0x2545F491u;
+static int32 PCFXStatusReqClocks(void)
+{
+	static int64 lo = -1, hi = -1;
+	if(lo < 0)
+	{
+		const char *e = getenv("PCFXEMU_STATUS_REQ_US");
+		int a = PCFX_STATUS_REQ_MIN_NS / 1000, b = PCFX_STATUS_REQ_MAX_NS / 1000;
+		if(e && e[0] && sscanf(e, "%d,%d", &a, &b) < 2) b = a;
+		lo = (int64)(a < 0 ? 0 : a) * 1000; hi = (int64)(b < a ? a : b) * 1000;
+	}
+	PCFXStatusReqSeed = PCFXStatusReqSeed * 1664525u + 1013904223u;
+	return (int32)((int64)System_Clock * (lo + (int64)((PCFXStatusReqSeed >> 8) % (uint32)(hi - lo + 1))) / 1000000000);
+}
 static int32 PCFXReqDelayClocks(uint8 op)
 {
 	static int64 subq_ns = -1;
@@ -3673,6 +3696,11 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 
 
 		  case PHASE_STATUS:
+			if(PCFXReqWait == 0 && !REQ_signal && !ACK_signal && !cd.status_sent)
+			{
+			 PCFXReqWait = -1;			/* the status byte's delay has passed */
+			 SetREQ(true);
+			}
 			if(REQ_signal && ACK_signal)
 			{
 			 SetREQ(false);
@@ -3700,6 +3728,11 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 			  if(cd.data_transfer_done)
 			  {
 			   SendStatusAndMessage(STATUS_GOOD, 0x00);
+			   if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+			   {
+			    const int32 w = PCFXStatusReqClocks();
+			    if(w > 0) { SetREQ(false); PCFXReqWait = w; }	/* the status byte's REQ comes later (PCFX_STATUS_REQ_*) */
+			   }
 			   cd.data_transfer_done = false;
 			   CDIRQCallback(SCSICD_IRQ_DATA_TRANSFER_DONE);
 			  }
