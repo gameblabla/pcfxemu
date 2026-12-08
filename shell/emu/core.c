@@ -463,13 +463,20 @@ extern void v810_prof_report(unsigned long long frames);
 #define RAMLP_PROFILE_TAIL
 #endif
 
-/* PCFXEMU_FIT_LDDRAIN = 1 + n: a RAM load waits until every posted KING-bus write has finished, then n clk. Off: FE_game hwtest3
- * (2026-12-08) fits best with 5 (its floor handler with the cache warm costs the console 230 clk, the model 156 without it, 204
- * with it), but DIAG12 K19's handler, loads after its KING writes too, then costs 171 against the console's 153. Open. */
-static int FitLdDrain = -1;
+/* A RAM load right behind an I/O-bus write (within LdWin clk of the CPU letting go of the write) waits for the queued writes,
+ * less LdAdj clk.  FE_game hwtest3 page 7 (console 2026-12-08, 4 KING register writes then one thing, clk a pass over the writes
+ * alone): a load right after +8.3, the same load before the writes (after add; bne) 0, 12 nops +6.1 then a load +4.1 more, two
+ * loads +10.2, a store 0; the BG address registers the same as the affine ones (+8.2).  A load 4 clk later does not wait at
+ * all, so it is not a queue state the load waits for; DIAG12 K19's loads come later in its handler and keep the console's 153.
+ * Fit: LdWin 3, LdAdj -3 (Q1 7.9, Q7 10.0, Q9 7.9, Q4 0.8; hwtest3 page 3 error 28.8 -> 21.5).  PCFXEMU_FIT_LDWIN=-1 turns it
+ * off; PCFXEMU_FIT_LDADJ sets the offset.
+ * PCFXEMU_FIT_LDDRAIN = 1 + n (off): every RAM load waits until the queue is empty, then n clk (breaks K19). */
+static int FitLdDrain = -1, FitLdAdj = -3, FitLdWin = 3;
 static void FitDrainInit(void)
 {
  const char *e = getenv("PCFXEMU_FIT_LDDRAIN"); FitLdDrain = (e && *e) ? atoi(e) : 0;
+ e = getenv("PCFXEMU_FIT_LDADJ"); if(e && *e) FitLdAdj = atoi(e);
+ e = getenv("PCFXEMU_FIT_LDWIN"); if(e && *e) FitLdWin = atoi(e);
 }
 // Checks to see if this main-RAM-area access
 // is in the same DRAM page as the last access.
@@ -480,7 +487,9 @@ static void FitDrainInit(void)
    (*timestamp) = RAM_WrDone + RAM_TURN_CLK; \
   RAMHOLD				\
   if(!v810_ifetch_flag) { BusLastKING = 0; v810_bus_data = 1; if(FitLdDrain < 0) FitDrainInit(); \
-   if(FitLdDrain) { const uint32 dr_ = KING_IOBusDrain(*timestamp); if(dr_) (*timestamp) += dr_ + FitLdDrain - 1; } } \
+   if(FitLdDrain) { const uint32 dr_ = KING_IOBusDrain(*timestamp); if(dr_) (*timestamp) += dr_ + FitLdDrain - 1; } \
+   else if(FitLdWin >= 0 && (int32)((*timestamp) - KING_IOWriteIssued) <= FitLdWin) { const int32 dr_ = (int32)KING_IOBusDrain(*timestamp) + FitLdAdj; \
+    if(dr_ > 0) (*timestamp) += (uint32)dr_; } } \
   if((A & RAM_PageNOTMask) != RAM_LPA)	\
   {					\
    (*timestamp) += RAM_PAGE_PEN;	\

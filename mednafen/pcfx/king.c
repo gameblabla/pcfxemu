@@ -1592,6 +1592,7 @@ void KING_EndFrame(v810_timestamp_t timestamp)
  if(king->KRAMReadBusyUntil > timestamp) king->KRAMReadBusyUntil -= timestamp; else king->KRAMReadBusyUntil = 0;
  if(king->IOBusBusyUntil > timestamp) king->IOBusBusyUntil -= timestamp; else king->IOBusBusyUntil = 0;
  if(king->IOBusPrevUntil > timestamp) king->IOBusPrevUntil -= timestamp; else king->IOBusPrevUntil = 0;
+ KING_IOWriteIssued = KING_IOWriteIssued - timestamp < -1000 ? -1000 : KING_IOWriteIssued - timestamp;
  king->KRAMWriteIssued = king->KRAMWriteIssued > timestamp ? king->KRAMWriteIssued - timestamp : 0;
  if(king->KRAMWriteBusyUntil > timestamp)
   king->KRAMWriteBusyUntil -= timestamp;
@@ -3261,6 +3262,7 @@ static v810_timestamp_t KING_IOHold(const v810_timestamp_t timestamp, v810_times
 
 v810_timestamp_t KING_IOWriteLandsAt(void) { return king->IOWriteLands; }
 
+v810_timestamp_t KING_IOWriteIssued = -1000;    /* when the CPU let go of its last I/O-bus write (core.c: a RAM load right behind it waits) */
 uint32 KING_IOBusWrite(const v810_timestamp_t timestamp, uint32 A)
 {
  const uint32 wait = king->IOBusPrevUntil > timestamp ? (uint32)(king->IOBusPrevUntil - timestamp) : 0u;
@@ -3278,6 +3280,7 @@ uint32 KING_IOBusWrite(const v810_timestamp_t timestamp, uint32 A)
   king->IOBusBusyUntil = start + VDC_VRAM_WRITE_CLK + king->SysWaitStates;
  king->IOWriteLands = king->IOBusBusyUntil;
  king->IOSinceKRAMWrite = 1;
+ KING_IOWriteIssued = timestamp + wait + IOBUS_ISSUE_CLK;
  return wait + IOBUS_ISSUE_CLK;
 }
 

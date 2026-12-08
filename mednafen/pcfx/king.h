@@ -50,6 +50,7 @@ void KING_EndFrame(v810_timestamp_t timestamp);
 void KING_ResetTS(v810_timestamp_t ts_base);
 v810_timestamp_t MDFN_FASTCALL KING_Update(const v810_timestamp_t timestamp);
 uint32 KING_IOBusDrain(const v810_timestamp_t timestamp);
+extern v810_timestamp_t KING_IOWriteIssued;
 
 #ifdef __cplusplus
 }
