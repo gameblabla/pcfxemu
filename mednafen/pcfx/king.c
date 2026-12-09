@@ -3300,6 +3300,21 @@ uint32 KING_IOBusRead(const v810_timestamp_t timestamp, uint32 A)
  return cost;
 }
 
+/* An interrupt accepted while KRAM data writes are still queued (the interrupted code's last I/O access was one): the CPU's
+ * vector fetch goes out on the same bus, behind them, and the console's entry is slower still.  FE_game hwtest3 page 4
+ * (console 2026-12-08, costs/ photos): the handler's first instruction reads the timer 5.4 ticks after it fired under KRAM
+ * writes (p50 5, p99 6), against 1.0 under ALU code; without this the model gave 2.0.  The game's floor line interrupt, held
+ * by a write until KING's window, entered that much later and wrote its A..D after the affine latch: the stray floor rows
+ * of the console's 2026-12-09 video.  PCFXEMU_FIT_IRQ_KRAMW=n sets the extra clk after the queue drains (-1: off). */
+uint32 KING_IRQEntryWait(const v810_timestamp_t timestamp)
+{
+ static int fit = -1000;
+ if(fit == -1000) { const char *e = getenv("PCFXEMU_FIT_IRQ_KRAMW"); fit = (e && *e) ? atoi(e) : 36; }
+ if(fit < 0 || king->IOSinceKRAMWrite) return 0;
+ const uint32 d = KING_IOBusDrain(timestamp);
+ return d ? d + (uint32)fit : 0u;
+}
+
 /* clk until the I/O bus has finished every queued write (core.c PCFX_IODRAIN) */
 uint32 KING_IOBusDrain(const v810_timestamp_t timestamp)
 {

@@ -1069,6 +1069,7 @@
 	  * V810_IRQ_ENTRY_CACHED (16) comes before the vector and the rest (v810_fit_irq_post, 36) at the interrupt's RETI. */
 	 if(S_REG[CHCW] & 0x2)
 	  timestamp_rl += V810_IRQ_ENTRY_CACHED;
+	 { extern uint32 KING_IRQEntryWait(int32); timestamp_rl += KING_IRQEntryWait(timestamp_rl); }	/* behind queued KRAM writes (king.c) */
 	 v810_irq_bits = (v810_irq_bits << 1) | 1;
 
 	 V810_SetPC(0xFFFFFE00 | (iNum << 4));
