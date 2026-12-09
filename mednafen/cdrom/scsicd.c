@@ -2341,10 +2341,19 @@ static void DoNEC_SAPEP(const uint8 *cdb)
    default:   cdda.PlayMode = PLAYMODE_NORMAL;
 	      break;
  }
+ const bool from_pause = cdda.CDDAStatus == CDDASTATUS_PAUSED;
  cdda.CDDAStatus = CDDASTATUS_PLAYING;
 
  read_sec_end = lba;
 
+ /* A console's drive answers a D9 that starts play from a pause about 100 ms after the command, and its audio comes out 64-93 ms after that answer
+  * (FE_game, two console recordings of 2026-12-09: the ADPCM opening loop cut at the answer, CD-DA heard 64 and 93 ms later). */
+ if(from_pause && PCFX_ShouldDelayCommandSeek())
+ {
+  PCFX_DelayStatusAndMessage(STATUS_GOOD, 0x00, PCFX_MSToClocks(100.0f), pcfx_head_pos);
+  PCFXAudioDelay = PCFX_MSToClocks(100.0f + 78.0f);
+  return;
+ }
  SendStatusAndMessage(STATUS_GOOD, 0x00);
 }
 
