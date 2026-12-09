@@ -37,12 +37,16 @@ const MEDIA_TEXT = {
   5: 'audio CD', 6: 'M3U', 7: 'TOC'
 };
 
+// 480i presentation modes; values are PCFXInterlaceMode (sdl3/pcfx_interlace.h).
+const INTERLACE_MODES = { weave: 0, bob: 1, raw: 2, adaptive: 3, pair: 4, edi: 5 };
+
 const DEFAULT_CONFIG = {
   systemMode: 'auto',
   keys: { ...DEFAULT_KEYS },
   keysP2: { ...DEFAULT_KEYS_P2 },
   touchGamepad: { opacity: 0.72 },
-  video: { aspect: 'native', smoothUpscale: false, scanlines: false, showFps: true },
+  video: { aspect: '4:3', interlace: 'edi', smoothUpscale: false, scanlines: false, showFps: true },
+  videoDefaultsRev: 2,
   audio: { adpcmBuggyMode: 'auto', adpcmSuppressClicks: true, cdSpeed: 2, seekAudioDelay: true },
   biosPatches: { shortIntro: false, english: false, autoLaunch: false },
   enable3D: true,
@@ -99,6 +103,7 @@ const els = {
   cdSpeed: document.getElementById('cdSpeed'),
   seekAudioDelay: document.getElementById('seekAudioDelay'),
   aspectMode: document.getElementById('aspectMode'),
+  interlaceMode: document.getElementById('interlaceMode'),
   smoothUpscale: document.getElementById('smoothUpscale'),
   scanlines: document.getElementById('scanlines'),
   showFps: document.getElementById('showFps'),
@@ -168,11 +173,15 @@ function loadConfig() {
         ...DEFAULT_CONFIG,
         ...saved,
         systemMode: normalizeSystemMode(saved.systemMode),
+        videoDefaultsRev: DEFAULT_CONFIG.videoDefaultsRev,
         keys: { ...DEFAULT_KEYS, ...(saved.keys || {}) },
         keysP2: { ...DEFAULT_KEYS_P2, ...(saved.keysP2 || {}) },
         touchGamepad: { opacity: Math.max(0.2, Math.min(1.0, Number(saved.touchGamepad?.opacity ?? DEFAULT_CONFIG.touchGamepad.opacity))) },
         video: {
-          aspect: ['native', '4:3', 'stretch'].includes(saved.video?.aspect) ? saved.video.aspect : DEFAULT_CONFIG.video.aspect,
+          // videoDefaultsRev 2 moved the default from native pixels to 4:3; configs
+          // saved before that carry the old default, not a user choice.
+          aspect: (saved.videoDefaultsRev ?? 0) >= 2 && ['native', '4:3', 'stretch'].includes(saved.video?.aspect) ? saved.video.aspect : DEFAULT_CONFIG.video.aspect,
+          interlace: Object.hasOwn(INTERLACE_MODES, saved.video?.interlace) ? saved.video.interlace : DEFAULT_CONFIG.video.interlace,
           smoothUpscale: !!saved.video?.smoothUpscale,
           scanlines: !!saved.video?.scanlines,
           showFps: saved.video?.showFps !== false,
@@ -274,6 +283,7 @@ function applyWasmCoreOptions() {
   wasm.pcfx_wasm_set_cd_speed?.(cdSpeedValue());
   wasm.pcfx_wasm_set_seek_audio_delay?.(config.audio?.seekAudioDelay === false ? 0 : 1);
   wasm.pcfx_wasm_set_adpcm_compat?.(adpcmBuggyModeValue(), config.audio?.adpcmSuppressClicks === false ? 0 : 1);
+  wasm.pcfx_wasm_set_interlace_mode?.(INTERLACE_MODES[config.video?.interlace] ?? INTERLACE_MODES.edi);
 }
 function biosKindForSystem(system) { return system === 'pcfxga' ? 2 : 1; }
 function displaySystemName(system) { return system === 'pcfxga' ? 'PC-FXGA' : system === 'auto' ? 'Auto' : 'PC-FX'; }
@@ -296,6 +306,7 @@ function applyConfigToControls() {
   if (els.cdSpeed) els.cdSpeed.value = String(cdSpeedValue());
   if (els.seekAudioDelay) els.seekAudioDelay.checked = config.audio?.seekAudioDelay !== false;
   els.aspectMode.value = config.video.aspect;
+  if (els.interlaceMode) els.interlaceMode.value = config.video.interlace;
   els.smoothUpscale.checked = config.video.smoothUpscale;
   els.scanlines.checked = config.video.scanlines;
   els.showFps.checked = config.video.showFps;
@@ -1160,10 +1171,14 @@ function applyVideoLayout(w, h) {
   let cssH = frameH;
 
   if (config.video.aspect === 'native') {
-    const maxScale = Math.min(frameW / Math.max(1, w), frameH / Math.max(1, h));
+    // Native pixels are console dots: a 480i picture's lines are half height,
+    // and the 1024-clock mixed surface carries four samples per 256-mode dot.
+    const dotW = w >= 768 ? w / 4 : w;
+    const lineH = h > 300 ? h / 2 : h;
+    const maxScale = Math.min(frameW / Math.max(1, dotW), frameH / Math.max(1, lineH));
     const scale = maxScale >= 1 ? Math.max(1, Math.floor(maxScale)) : maxScale;
-    cssW = Math.max(1, Math.floor(w * scale));
-    cssH = Math.max(1, Math.floor(h * scale));
+    cssW = Math.max(1, Math.floor(dotW * scale));
+    cssH = Math.max(1, Math.floor(lineH * scale));
   } else if (config.video.aspect === '4:3') {
     [cssW, cssH] = fitInside(frameW, frameH, 4 / 3);
   } else {
@@ -1545,6 +1560,7 @@ function applyRuntimeOptions() {
     seekAudioDelay: els.seekAudioDelay?.checked !== false,
   };
   config.video.aspect = els.aspectMode.value;
+  config.video.interlace = Object.hasOwn(INTERLACE_MODES, els.interlaceMode?.value) ? els.interlaceMode.value : 'edi';
   config.video.smoothUpscale = els.smoothUpscale.checked;
   config.video.scanlines = els.scanlines.checked;
   config.video.showFps = els.showFps.checked;
@@ -1681,7 +1697,7 @@ function wireEvents() {
     loadingMedia = false;
   }));
 
-  for (const el of [els.enable3D, els.biosPatchShortIntro, els.biosPatchEnglish, els.biosPatchAutoLaunch, els.adpcmBuggyMode, els.adpcmSuppressClicks, els.cdSpeed, els.seekAudioDelay, els.aspectMode, els.smoothUpscale, els.scanlines, els.showFps, els.controllerType, els.stateSlot, els.touchOpacity].filter(Boolean)) {
+  for (const el of [els.enable3D, els.biosPatchShortIntro, els.biosPatchEnglish, els.biosPatchAutoLaunch, els.adpcmBuggyMode, els.adpcmSuppressClicks, els.cdSpeed, els.seekAudioDelay, els.aspectMode, els.interlaceMode, els.smoothUpscale, els.scanlines, els.showFps, els.controllerType, els.stateSlot, els.touchOpacity].filter(Boolean)) {
     el.addEventListener('change', applyRuntimeOptions);
   }
 

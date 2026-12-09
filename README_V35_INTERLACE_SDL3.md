@@ -15,12 +15,23 @@ only while the core reports an interlaced 480-line mode.
 - **Pair-locked weave** holds the last completed odd/even image. It publishes a
   new image only after both fields arrive, and bobs the latest field until the
   first complete pair is available.
+- **Motion-adaptive edge-directed** (EDI, default in the browser build) is a
+  YADIF-style per-pixel deinterlacer arranged to add no field of latency.
+  Exactly static pixels weave to the full 480-line picture (emulator output is
+  noise-free, so "static" is exact). Moving pixels are interpolated between
+  the newest field's rows along the best edge direction, clamped against the
+  opposite field by the measured motion, so field-rendered games neither comb
+  nor bounce by a line. The edge search scales with the 1024-clock surface.
 
 The filters update once per newly emulated field, even if SDL redraws without
-advancing emulation. The video menu cycles through all five modes. The saved
-setting is interlace_mode=0..4; the old interlace_bob setting is still read
+advancing emulation. The video menu cycles through all six modes. The saved
+setting is interlace_mode=0..5; the old interlace_bob setting is still read
 for existing configurations. Command-line options are --weave, --bob,
---raw-interlace, --motion-adaptive, and --pair-locked.
+--raw-interlace, --motion-adaptive, --pair-locked, and --edi.
+
+The WASM core runs the same filters once per emulated field inside
+pcfx_wasm_frame2() (never per browser redraw); the web UI exposes them as
+"480i deinterlacer".
 
 F9 captures the original emulated framebuffer. The SDL3 window does not blend
 the video texture with the window background, which keeps raw-mode black lines

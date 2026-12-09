@@ -93,9 +93,19 @@
         <h2>Video</h2>
         <label>Aspect
           <select id="aspectMode">
-            <option value="native">Native pixels</option>
             <option value="4:3">4:3 display</option>
+            <option value="native">Native pixels</option>
             <option value="stretch">Stretch to frame</option>
+          </select>
+        </label>
+        <label>480i deinterlacer
+          <select id="interlaceMode">
+            <option value="edi">Motion-adaptive edge-directed</option>
+            <option value="pair">Pair-locked weave</option>
+            <option value="adaptive">Block motion-adaptive</option>
+            <option value="bob">Bob (latest field)</option>
+            <option value="weave">Weave (both fields)</option>
+            <option value="raw">Raw fields (alternate black lines)</option>
           </select>
         </label>
         <label class="check-row"><input id="smoothUpscale" type="checkbox"> Browser bilinear final upscale</label>

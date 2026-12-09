@@ -7,6 +7,8 @@
 
 #include "pcfx_headless.h"
 #include "mednafen/pcfx/pcfx.h"
+#include "video_blit.h"
+#include "pcfx_interlace.h"
 
 bool PCFX_StateSerialize(void* data, size_t size);
 bool PCFX_StateUnserialize(const void* data, size_t size);
@@ -60,6 +62,16 @@ static uint8_t *save_buf;
 static uint32_t save_size;
 static uint32_t save_capacity;
 static uint32_t fallback_fb[344 * 240];
+/* 480i presentation: run once per emulated field inside pcfx_wasm_frame2(),
+   never per browser redraw, so the motion history stays field-accurate even
+   when requestAnimationFrame runs 0 or 2 fields between draws. */
+#define DEINT_W 1024u
+#define DEINT_H 480u
+static uint32_t interlace_mode = PCFX_INTERLACE_EDI;
+static PCFXInterlaceState interlace_state;
+static int interlace_ready;      /* state buffers live on the bump heap */
+static int interlace_active;     /* deint_fb holds the newest presented field */
+static uint32_t deint_fb[DEINT_W * DEINT_H];
 #define AUDIO_RING_FRAMES 16384u
 static int16_t audio_ring[AUDIO_RING_FRAMES * 2u];
 static uint32_t audio_ring_frames;
@@ -74,7 +86,7 @@ static uint32_t fnv1a(const uint8_t *p, uint32_t n)
 }
 
 __attribute__((export_name("pcfx_wasm_version")))
-uint32_t pcfx_wasm_version(void) { return 0x00030012u; }
+uint32_t pcfx_wasm_version(void) { return 0x00030013u; }
 
 static void wasm_audio_callback(void *userdata, const int16_t *samples, uint32_t frames)
 {
@@ -113,6 +125,8 @@ void pcfx_wasm_reset_heap(void)
     if(emu) { pcfx_headless_destroy(emu); emu = NULL; }
     pcfx_wasm_vfs_clear();
     __pcfx_wasm_heap_reset();
+    interlace_ready = 0;
+    interlace_active = 0;
     save_buf = NULL;
     save_size = 0;
     save_capacity = 0;
@@ -143,6 +157,8 @@ void pcfx_wasm_init(uint32_t mode)
     if(emu) { pcfx_headless_destroy(emu); emu = NULL; }
     pcfx_wasm_vfs_clear();
     __pcfx_wasm_heap_reset();
+    interlace_ready = 0;
+    interlace_active = 0;
     system_mode = normalize_system_mode(mode);
     status_code = STATUS_NO_BIOS;
     error_code = 0;
@@ -177,6 +193,54 @@ uint32_t pcfx_wasm_get_3d_enabled(void) { return huc6273_enabled; }
 
 __attribute__((export_name("pcfx_wasm_set_browser_smooth")))
 void pcfx_wasm_set_browser_smooth(uint32_t enabled) { browser_smooth = enabled ? 1u : 0u; }
+
+__attribute__((export_name("pcfx_wasm_set_interlace_mode")))
+void pcfx_wasm_set_interlace_mode(uint32_t mode)
+{
+    mode = mode < PCFX_INTERLACE_MODE_COUNT ? mode : PCFX_INTERLACE_EDI;
+    if(mode != interlace_mode && interlace_ready)
+        pcfx_interlace_reset(&interlace_state);
+    interlace_mode = mode;
+    interlace_active = 0;
+}
+
+__attribute__((export_name("pcfx_wasm_get_interlace_mode")))
+uint32_t pcfx_wasm_get_interlace_mode(void) { return interlace_mode; }
+
+static void interlace_reset_history(void)
+{
+    if(interlace_ready) pcfx_interlace_reset(&interlace_state);
+    interlace_active = 0;
+}
+
+/* Runs right after each emulated field. */
+static void interlace_process_field(void)
+{
+    int w = 0, h = 0, p = 0, fmt = 0, bpp = 0;
+    const uint8_t *fb = emu ? (const uint8_t*)pcfx_headless_get_pixels(emu, &w, &h, &p, &fmt, &bpp) : NULL;
+    if(!fb || !pcfx_headless_video_is_interlaced() || h != (int)DEINT_H || p != (int)DEINT_W ||
+       (bpp != 4 && bpp != 2))
+    {
+        interlace_reset_history();
+        return;
+    }
+    if(!interlace_ready)
+    {
+        if(!pcfx_interlace_init(&interlace_state, (size_t)p * (size_t)bpp, DEINT_H))
+            return;
+        interlace_ready = 1;
+    }
+    if(interlace_state.pitch_bytes != (size_t)p * (size_t)bpp)
+    {
+        /* The pixel format never changes inside one build. */
+        interlace_active = 0;
+        return;
+    }
+    pcfx_interlace_present(&interlace_state, deint_fb, fb, (size_t)p * (size_t)bpp, DEINT_H,
+        (unsigned)bpp, pcfx_headless_video_last_field_row(),
+        pcfx_headless_video_last_field_is_odd(), (PCFXInterlaceMode)interlace_mode);
+    interlace_active = 1;
+}
 
 __attribute__((export_name("pcfx_wasm_set_controller_type")))
 void pcfx_wasm_set_controller_type(uint32_t type)
@@ -311,6 +375,7 @@ uint32_t pcfx_wasm_start(void)
     emu = pcfx_headless_create(&cfg);
     if(!emu) { set_error(0xE0000001u); return 0; }
     pcfx_headless_set_audio_callback(emu, wasm_audio_callback, NULL);
+    interlace_reset_history();
     pcfx_headless_set_controller_type(emu, (uint8_t)controller_type);
     audio_ring_frames = 0;
     if(media_path[0])
@@ -337,6 +402,7 @@ uint32_t pcfx_wasm_swap_disc(uint32_t path_ptr, uint32_t path_len, uint32_t kind
     new_path[path_len] = 0;
     if(!pcfx_headless_swap_disc(emu, new_path)) { set_error(0xE0000004u); return 0; }
     memcpy(media_path, new_path, path_len + 1);
+    interlace_reset_history();
     media_kind = kind;
     audio_ring_frames = 0;
     status_code = STATUS_RUNNING;
@@ -352,6 +418,7 @@ uint32_t pcfx_wasm_soft_reset(void)
     audio_ring_frames = 0;
     frame_counter = 0;
     error_code = 0;
+    interlace_reset_history();
     return 1;
 }
 
@@ -374,6 +441,7 @@ uint32_t pcfx_wasm_frame2(uint32_t buttons1, uint32_t buttons2, int32_t mouse_x,
         pcfx_headless_set_mouse(emu, 0, 0, 0);
     }
     if(!pcfx_headless_run_frame(emu)) { set_error(0xE0000003u); return 0; }
+    interlace_process_field();
     frame_counter++;
     return 1;
 }
@@ -425,6 +493,8 @@ uint32_t pcfx_wasm_get_framebuffer(void)
         int x = 0, y = 0, rw = 0, rh = 0;
         wasm_get_display_rect(&x, &y, &rw, &rh);
         (void)rw; (void)rh;
+        if(interlace_active && h == (int)DEINT_H && p == (int)DEINT_W && pcfx_headless_video_is_interlaced())
+            fb = (const uint8_t*)deint_fb;
         return (uint32_t)(uintptr_t)(fb + ((size_t)y * (size_t)p + (size_t)x) * (size_t)bpp);
     }
     memset(fallback_fb, 0, sizeof(fallback_fb));
@@ -464,4 +534,4 @@ uint32_t pcfx_wasm_save_state(void)
 }
 __attribute__((export_name("pcfx_wasm_get_save_ptr"))) uint32_t pcfx_wasm_get_save_ptr(void){ return (uint32_t)(uintptr_t)save_buf; }
 __attribute__((export_name("pcfx_wasm_get_save_size"))) uint32_t pcfx_wasm_get_save_size(void){ return save_size; }
-__attribute__((export_name("pcfx_wasm_load_state"))) uint32_t pcfx_wasm_load_state(uint32_t ptr, uint32_t size){ return (ptr && size && PCFX_StateUnserialize((const void*)(uintptr_t)ptr, size)) ? 1u : 0u; }
+__attribute__((export_name("pcfx_wasm_load_state"))) uint32_t pcfx_wasm_load_state(uint32_t ptr, uint32_t size){ interlace_reset_history(); return (ptr && size && PCFX_StateUnserialize((const void*)(uintptr_t)ptr, size)) ? 1u : 0u; }

@@ -10,8 +10,10 @@ typedef enum PCFXInterlaceMode {
     PCFX_INTERLACE_BOB = 1,        /* current field, each line at its own height and repeated on the line below */
     PCFX_INTERLACE_RAW = 2,        /* current physical field, opposite rows black */
     PCFX_INTERLACE_ADAPTIVE = 3,   /* weave static blocks; bob moving blocks */
-    PCFX_INTERLACE_PAIR_LOCK = 4   /* present only completed odd/even pairs */
+    PCFX_INTERLACE_PAIR_LOCK = 4,  /* present only completed odd/even pairs */
+    PCFX_INTERLACE_EDI = 5         /* per-pixel motion-adaptive, edge-directed (YADIF-style, no added latency) */
 } PCFXInterlaceMode;
+#define PCFX_INTERLACE_MODE_COUNT 6
 
 typedef struct PCFXInterlaceState {
     uint8_t *previous[2];         /* previous frame of EACH field parity */
@@ -22,6 +24,9 @@ typedef struct PCFXInterlaceState {
     uint8_t *pair_complete;        /* last completed two-parity picture */
     unsigned pair_mask;
     unsigned pair_valid;
+    uint8_t *older[2];            /* the field of each parity before previous[] */
+    unsigned older_mask;
+    int16_t *edi_rows;            /* EDI scratch: unpacked RGB rows */
 } PCFXInterlaceState;
 
 const char *pcfx_interlace_mode_name(PCFXInterlaceMode mode);

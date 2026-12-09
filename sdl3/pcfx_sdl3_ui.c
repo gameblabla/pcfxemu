@@ -555,7 +555,7 @@ static void load_sdl3_config(struct App* app, const char* home_dir)
         else if(!strcmp(key, "scanlines"))
             app->scanlines = parse_bool_value(val, app->scanlines);
         else if(!strcmp(key, "interlace_mode"))
-            app->interlace_mode = (PCFXInterlaceMode)parse_int_clamped(val, 0, 0, 4);
+            app->interlace_mode = (PCFXInterlaceMode)parse_int_clamped(val, 0, 0, PCFX_INTERLACE_MODE_COUNT - 1);
         else if(!strcmp(key, "interlace_bob"))
             app->interlace_mode = parse_bool_value(val, false) ? PCFX_INTERLACE_BOB : PCFX_INTERLACE_WEAVE;
         else if(!strcmp(key, "enable_3d_hardware"))
@@ -1981,7 +1981,7 @@ static void activate_menu_item(struct App* app)
                     set_message(app, "Scanlines: %s", app->scanlines ? "on" : "off");
                     break;
                 case 3:
-                    app->interlace_mode = (PCFXInterlaceMode)(((int)app->interlace_mode + 1) % 5);
+                    app->interlace_mode = (PCFXInterlaceMode)(((int)app->interlace_mode + 1) % PCFX_INTERLACE_MODE_COUNT);
                     pcfx_interlace_reset(&app->interlace_state);
                     app->processed_field_serial = UINT64_MAX;
                     set_message(app, "Interlace: %s", pcfx_interlace_mode_name(app->interlace_mode));
@@ -2512,7 +2512,7 @@ static void handle_event(struct App* app, const SDL_Event* e)
 static void print_usage(const char* argv0)
 {
     fprintf(stderr,
-            "Usage: %s [--bios-dir DIR|BIOS] [--save-dir DIR] [--disable-3d-hardware|--enable-3d-hardware] [--auto] [--pcfx] [--pcfxga] [--fullscreen|--windowed] [--integer-scale|--native-aspect] [--horizontal auto|dots|clock] [--analog off|component|svideo] [--vdc-phase -64..64] [--stretch] [--nearest|--linear] [--scanlines|--no-scanlines] [--weave|--bob|--raw-interlace|--motion-adaptive|--pair-locked] [--mouse|--gamepad] [--mouse-p2|--gamepad-p2] [--cd-speed N] [--seek-audio-delay|--no-seek-audio-delay] [--adpcm-buggy=auto|off|on] [--bios-patches LIST]"
+            "Usage: %s [--bios-dir DIR|BIOS] [--save-dir DIR] [--disable-3d-hardware|--enable-3d-hardware] [--auto] [--pcfx] [--pcfxga] [--fullscreen|--windowed] [--integer-scale|--native-aspect] [--horizontal auto|dots|clock] [--analog off|component|svideo] [--vdc-phase -64..64] [--stretch] [--nearest|--linear] [--scanlines|--no-scanlines] [--weave|--bob|--raw-interlace|--motion-adaptive|--pair-locked|--edi] [--mouse|--gamepad] [--mouse-p2|--gamepad-p2] [--cd-speed N] [--seek-audio-delay|--no-seek-audio-delay] [--adpcm-buggy=auto|off|on] [--bios-patches LIST]"
 #ifdef PCFX_ENABLE_PHYSICAL_CD
             " [--physical-cd[=DEVICE]|--cdrom [INDEX]]"
 #endif
@@ -2656,6 +2656,8 @@ int main(int argc, char** argv)
             app.interlace_mode = PCFX_INTERLACE_ADAPTIVE;
         else if(!strcmp(argv[i], "--pair-locked"))
             app.interlace_mode = PCFX_INTERLACE_PAIR_LOCK;
+        else if(!strcmp(argv[i], "--edi") || !strcmp(argv[i], "--deinterlace"))
+            app.interlace_mode = PCFX_INTERLACE_EDI;
         else if(!strcmp(argv[i], "--scanlines"))
             app.scanlines = true;
         else if(!strcmp(argv[i], "--no-scanlines"))
