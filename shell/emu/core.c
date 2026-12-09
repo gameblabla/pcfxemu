@@ -537,7 +537,30 @@ static inline void RAM_Store(v810_timestamp_t *timestamp, uint32 A)
   RAM_LPA = A & RAM_PageNOTMask;
  }
 }
-#define RAMLPCHECK_W	{ RAMLP_LOG_W RAM_Store(timestamp, A); }
+/* PCFXEMU_WATCH=lo-hi (hex, hi exclusive; PCFXEMU_WATCH_MAX=n hits, default 64): every CPU store into that RAM range printed
+ * with the storing PC, LP and SP, to find what writes over a program's code or a variable (FE_game 2026-12-09: a halfword of
+ * the game program's text zeroed, a jr inside it then jumped 64 KB off). Only the CPU writes main RAM; DMA goes to KRAM. */
+static uint32 WatchLo, WatchHi;
+static long WatchLeft = -1;
+static void RAM_WatchInit(void)
+{
+ const char *e = getenv("PCFXEMU_WATCH"), *m = getenv("PCFXEMU_WATCH_MAX");
+ WatchLeft = 0;
+ if(e && *e)
+ {
+  char *end;
+  WatchLo = (uint32)strtoul(e, &end, 16);
+  WatchHi = (*end == '-') ? (uint32)strtoul(end + 1, NULL, 16) : WatchLo + 1;
+  WatchLeft = (m && *m) ? atol(m) : 64;
+ }
+}
+static void RAM_WatchHit(uint32 A)
+{
+ WatchLeft--;
+ fprintf(stderr, "PCFXEMU_WATCH: store %08x pc=%08x lp=%08x sp=%08x\n", A, V810_GetPC(), V810_GetPR(31), V810_GetPR(3));
+}
+#define RAM_WATCH(A)	{ if(WatchLeft != 0) { if(WatchLeft < 0) RAM_WatchInit(); if(WatchLeft > 0 && (A) >= WatchLo && (A) < WatchHi) RAM_WatchHit(A); } }
+#define RAMLPCHECK_W	{ RAMLP_LOG_W RAM_WATCH(A) RAM_Store(timestamp, A); }
 
 static v810_timestamp_t next_pad_ts, next_timer_ts, next_adpcm_ts, next_king_ts;
 
