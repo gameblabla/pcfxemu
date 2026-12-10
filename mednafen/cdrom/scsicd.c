@@ -406,6 +406,20 @@ static bool PCFXEnvFlag(const char *name)
 	const char *e = getenv(name);
 	return e && e[0] && e[0] != '0';
 }
+/* How long the drive may sit without a READ before its motor stops (the next READ then pays PCFX_SPINUP_LOCK_FIELDS and
+ * PCFX_SPINUP_SLOW).  Console bounds: still spinning after 5.1 s (Xenosaga port's VDC phase disc, console video 2026-12-10
+ * 20-43-51: 213-sector page loads after 2.8, 3.5, 4.0, 4.5 and 5.1 s idle, every one black for 1.55 .. 1.68 s, the warm
+ * time), stopped in the FE_game KRAM lab's cold page-6 run (tests/fe_lab_test.py idles the drive 20 .. 30 s first; any
+ * threshold up to 20 s keeps that fit).  The old 1.5 s made a read after 1.5 s idle 7x slow for 6 s, which the console
+ * does not do.  The point in between is not measured: PCFXEMU_CD_SPINDOWN_MS overrides. */
+#define PCFX_SPINDOWN_MS 8000.0f
+static int32 PCFX_MSToClocks(float ms);
+static int64 PCFXSpinDownClocks(void)
+{
+	static int64 v = -1;
+	if(v < 0) { const char *e = getenv("PCFXEMU_CD_SPINDOWN_MS"); v = PCFX_MSToClocks((e && e[0]) ? (float)atof(e) : PCFX_SPINDOWN_MS); }
+	return v;
+}
 
 static int64 pce_lastsapsp_timestamp;
 
@@ -2612,7 +2626,7 @@ static void DoREADBase(uint32 sa, uint32 sc)
 				PCFXRAValid = false;
 			}
 			PCFXEccStalled = false;
-			if(!PCFXEnvFlag("PCFXEMU_CD_NO_SPINUP") && PCFXIdleClocks > PCFX_MSToClocks(1500.0f))	/* the motor idled and stopped */
+			if(!PCFXEnvFlag("PCFXEMU_CD_NO_SPINUP") && PCFXIdleClocks > PCFXSpinDownClocks())	/* the motor idled and stopped */
 			{
 				PCFXSpinStart = monotonic_timestamp;
 				land += PCFX_MSToClocks(PCFX_SPINUP_LOCK_FIELDS * PCFX_FIELD_MS);
