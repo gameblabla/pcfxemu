@@ -24,11 +24,12 @@ not assert hardware-verified analog performance or an independently programmable
    the assumed shift is 1.5 of the 1024 mixer-clock samples; no precise 7MHz
    shift phase is published by the supplied Japanese documentation. Calibration
    remains necessary. **See C6261 section 2.6.3.**
-3. **Calibratable VDC/KING HSYNC phase:** the historical, unverified 18-clock
-   offset remains the default. `--vdc-phase -64..64` changes the VDC's HSYNC
-   timing while keeping total scanline time constant (the earlier `173-18` and
-   `120+18` hblank intervals). This is *not* a claim that 18 is measured on
-   real hardware; use your own captures to select the phase. **See sections
+3. **VDC/KING HSYNC phase:** 18 mixer clocks, Mednafen's historical offset,
+   confirmed on a real PC-FX on 2026-12-10 (the Xenosaga port's VDC phase test
+   disc: vernier clean at +18, only the title encoded for 18 clean). The
+   default is 18; `--vdc-phase -64..64` is kept as a test override and changes
+   the VDC's HSYNC timing while keeping total scanline time constant (the
+   `173-18` and `120+18` hblank intervals). **See sections
    2.7 and 2.10** for spatial relationships.
 4. **Analog display approximations:** `--analog off|component|svideo` in SDL3
    and headless. `off` is the default, preserving the exact digital mixer.

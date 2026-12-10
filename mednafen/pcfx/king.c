@@ -221,12 +221,13 @@ static int32 HPhase;
 static int32 HPhaseCounter;
 static int32 vdc_lb_pos;
 static uint8 vce_state_latch_version = 1;
-/* C6261 §2.10 does not establish an absolute mixer-to-VDC phase.
-   Mednafen ended the VDC HSYNC pulse 18 ticks early in the 7 MHz mode (173 - 18 / 120 + 18), so everything latched at the pulse's end (the
-   VDCs' HSYNC, KING's scroll / affine latch: KING_BeforeLatch) came 18 ticks early. No document justifies that delay: C6261 §2.9's six-dot
-   shift at 7 MHz comes from the HuC6270's own horizontal registers, which the VDC model already runs. Default 0; the offset stays settable
-   (KING_SetVDCHSyncPhase) for physical-console calibration. Never alter the 3:4 clock relation. */
-static int vdc_hsync_phase_ticks = 0;
+/* The VDC HSYNC pulse ends 18 mixer ticks early in the 7 MHz mode (173 - 18 / 120 + 18), as Mednafen always had it, so
+   everything latched at the pulse's end (the VDCs' HSYNC, KING's scroll / affine latch: KING_BeforeLatch) comes 18 ticks early,
+   and the VDC picture starts 18 ticks (6 VDC dots) left of KING's.  Console-confirmed 2026-12-10: the Xenosaga port's VDC phase
+   disc (pcfx_xeno make vdcphase-disc) on a real PC-FX shows its vernier clean at row +18 and the title encoded for phase 18
+   clean, the 0/6/12/24 ones doubled.  C6261 does not state the offset.  KING_SetVDCHSyncPhase stays as a test override
+   (pcfx-headless --vdc-phase); never alter the 3:4 clock relation. */
+static int vdc_hsync_phase_ticks = 18;
 void KING_SetVDCHSyncPhase(int ticks)
 {
  if(ticks < -64) ticks = -64;
@@ -5747,7 +5748,7 @@ static void MDFN_FASTCALL KING_RunGfx(int32 clocks)
 			}
 
             // Preserve total line timing: 173+120 is constant in high clock.
-            // The adjustable VDC HSYNC edge is an uncalibrated alignment parameter.
+            // The VDC HSYNC edge: 18 ticks early by default (console-confirmed 2026-12-10, see vdc_hsync_phase_ticks).
 
 			if(fx_vce.dot_clock)
 			 HPhaseCounter += 173 - KING_COUNTER_DELAY - vdc_hsync_phase_ticks;

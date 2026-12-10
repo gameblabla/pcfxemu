@@ -1762,7 +1762,7 @@ static void menu_item_label(const struct App* app, int tab, int index, char* out
                 case 4: snprintf(out, out_size, "Fullscreen: %s", app->fullscreen ? "on" : "off"); return;
                 case 5: snprintf(out, out_size, "Horizontal output: %s", app->width_mode == PCFX_OUTPUT_AUTO ? "Auto native / mixed clocks" : (app->width_mode == PCFX_OUTPUT_DOTS ? "Physical dots" : "1024 mixer clocks")); return;
                 case 6: snprintf(out, out_size, "Analog filter: %s", app->analog_mode == 0 ? "off" : (app->analog_mode == 1 ? "component estimate" : "S-Video estimate")); return;
-                case 7: snprintf(out, out_size, "VDC HSYNC phase: %d ticks (uncalibrated)", app->vdc_phase); return;
+                case 7: snprintf(out, out_size, "VDC HSYNC phase: %d ticks (console: 18)", app->vdc_phase); return;
             }
             break;
         case MENU_TAB_AUDIO:
