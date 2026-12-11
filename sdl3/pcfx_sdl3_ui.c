@@ -2582,7 +2582,7 @@ int main(int argc, char** argv)
     app.aspect = 0;
     app.width_mode = PCFX_OUTPUT_AUTO;
     app.analog_mode = 0;
-    app.chroma_filter = 1;
+    app.chroma_filter = 0;
     app.vdc_phase = 18;
     app.adpcm_buggy_codec_mode = PCFX_ADPCM_BUGGY_AUTO;
     app.adpcm_suppress_reset_clicks = true;

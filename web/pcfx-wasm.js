@@ -45,7 +45,7 @@ const DEFAULT_CONFIG = {
   keys: { ...DEFAULT_KEYS },
   keysP2: { ...DEFAULT_KEYS_P2 },
   touchGamepad: { opacity: 0.72 },
-  video: { aspect: '4:3', interlace: 'edi', chromaFilter: true, smoothUpscale: false, scanlines: false, showFps: true },
+  video: { aspect: '4:3', interlace: 'edi', chromaFilter: false, smoothUpscale: false, scanlines: false, showFps: true },
   videoDefaultsRev: 2,
   audio: { adpcmBuggyMode: 'auto', adpcmSuppressClicks: true, cdSpeed: 2, seekAudioDelay: true },
   biosPatches: { shortIntro: false, english: false, autoLaunch: false },
@@ -183,7 +183,7 @@ function loadConfig() {
           // saved before that carry the old default, not a user choice.
           aspect: (saved.videoDefaultsRev ?? 0) >= 2 && ['native', '4:3', 'stretch'].includes(saved.video?.aspect) ? saved.video.aspect : DEFAULT_CONFIG.video.aspect,
           interlace: Object.hasOwn(INTERLACE_MODES, saved.video?.interlace) ? saved.video.interlace : DEFAULT_CONFIG.video.interlace,
-          chromaFilter: saved.video?.chromaFilter !== false,
+          chromaFilter: saved.video?.chromaFilter === true,
           smoothUpscale: !!saved.video?.smoothUpscale,
           scanlines: !!saved.video?.scanlines,
           showFps: saved.video?.showFps !== false,
@@ -286,7 +286,7 @@ function applyWasmCoreOptions() {
   wasm.pcfx_wasm_set_seek_audio_delay?.(config.audio?.seekAudioDelay === false ? 0 : 1);
   wasm.pcfx_wasm_set_adpcm_compat?.(adpcmBuggyModeValue(), config.audio?.adpcmSuppressClicks === false ? 0 : 1);
   wasm.pcfx_wasm_set_interlace_mode?.(INTERLACE_MODES[config.video?.interlace] ?? INTERLACE_MODES.edi);
-  wasm.pcfx_wasm_set_chroma_filter?.(config.video?.chromaFilter === false ? 0 : 1);
+  wasm.pcfx_wasm_set_chroma_filter?.(config.video?.chromaFilter === true ? 1 : 0);
 }
 function biosKindForSystem(system) { return system === 'pcfxga' ? 2 : 1; }
 function displaySystemName(system) { return system === 'pcfxga' ? 'PC-FXGA' : system === 'auto' ? 'Auto' : 'PC-FX'; }
@@ -311,7 +311,7 @@ function applyConfigToControls() {
   els.aspectMode.value = config.video.aspect;
   if (els.interlaceMode) els.interlaceMode.value = config.video.interlace;
   els.smoothUpscale.checked = config.video.smoothUpscale;
-  if (els.chromaFilter) els.chromaFilter.checked = config.video.chromaFilter !== false;
+  if (els.chromaFilter) els.chromaFilter.checked = config.video.chromaFilter === true;
   els.scanlines.checked = config.video.scanlines;
   els.showFps.checked = config.video.showFps;
   if (els.controllerType) els.controllerType.value = config.controllerType === 'mouse' ? 'mouse' : 'gamepad';
@@ -1596,7 +1596,7 @@ function applyRuntimeOptions() {
   config.video.aspect = els.aspectMode.value;
   config.video.interlace = Object.hasOwn(INTERLACE_MODES, els.interlaceMode?.value) ? els.interlaceMode.value : 'edi';
   config.video.smoothUpscale = els.smoothUpscale.checked;
-  config.video.chromaFilter = els.chromaFilter ? els.chromaFilter.checked : true;
+  config.video.chromaFilter = els.chromaFilter ? els.chromaFilter.checked : false;
   config.video.scanlines = els.scanlines.checked;
   config.video.showFps = els.showFps.checked;
   config.controllerType = els.controllerType?.value === 'mouse' ? 'mouse' : 'gamepad';

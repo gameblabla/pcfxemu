@@ -698,7 +698,7 @@ static void load_config(void)
 #endif
     PCFX_Win32_SetInterlaceMode(read_ini_int_range("Video", "InterlaceMode", PCFX_INTERLACE_EDI,
                                                   0, PCFX_INTERLACE_MODE_COUNT - 1));
-    KING_SetChromaFilter(read_ini_int_range("Video", "ChromaFilter", 1, 0, 1) != 0);
+    KING_SetChromaFilter(read_ini_int_range("Video", "ChromaFilter", 0, 0, 1) != 0);
 
     for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
     {

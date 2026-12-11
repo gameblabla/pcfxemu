@@ -5258,7 +5258,7 @@ static void MixVDC(void)
    Rightmost half-dot is masked, as described in the manual.
    This is deliberately downstream of compositing and upstream of frontend
    downsampling, so the 1024-clock mixed waveform is preserved up to here. */
-/* Chroma bandwidth of the console's video output (optional, on by default).
+/* Chroma bandwidth of the console's video output (optional, off by default).
  * The PC-FX has only composite and S-Video outputs: its NTSC encoder modulates U and V onto the colour subcarrier, which
  * carries about 1 MHz, against a 5.37 MHz dot clock.  Luma passes at full bandwidth.  So a single dot of colour never
  * reaches the screen as such: Team Innocent's asteroid (a 256-colour BG whose grey ramp carries U/V nibbles 7..9) shows
@@ -5266,7 +5266,7 @@ static void MixVDC(void)
  * low-passes U and V of the finished line (after RAINBOW, KING, VDC and HuC6273 are mixed: all go through the same DAC
  * and encoder) with a Gaussian of sigma 1.22 dots at 5.37 MHz (-3 dB at about 0.83 MHz), scaled to the line's output
  * width, and leaves luma alone.  The bandwidth is the S-Video estimate the presentation filter already used, not a
- * measured transfer function.  KING_SetChromaFilter(false) or PCFX_CHROMA_FILTER=0 gives the raw digital picture. */
+ * measured transfer function.  Off by default: the raw digital picture.  KING_SetChromaFilter(true) or PCFX_CHROMA_FILTER=1 enables it. */
 static int ChromaFilterOn = -1;
 
 void KING_SetChromaFilter(bool on)
@@ -5279,7 +5279,7 @@ bool KING_GetChromaFilter(void)
  if(ChromaFilterOn < 0)
  {
   const char *e = getenv("PCFX_CHROMA_FILTER");
-  ChromaFilterOn = (e && e[0] == '0') ? 0 : 1;
+  ChromaFilterOn = (e && e[0] == '1') ? 1 : 0;
  }
  return ChromaFilterOn != 0;
 }

@@ -79,7 +79,7 @@ int pcfx_headless_get_horizontal_width_mode(PCFX_Headless* emu);
 /* Diagnostic analog display filter: 0=off, 1=component, 2=S-Video. Not DAC calibrated. */
 void pcfx_headless_set_analog_mode(PCFX_Headless* emu, int mode);
 int pcfx_headless_get_analog_mode(PCFX_Headless* emu);
-/* Console chroma bandwidth (composite/S-Video encoder, U/V only): 1=on (default), 0=raw digital colour. */
+/* Console chroma bandwidth (composite/S-Video encoder, U/V only): 1=on, 0=raw digital colour (default). */
 void pcfx_headless_set_chroma_filter(PCFX_Headless* emu, int on);
 int pcfx_headless_get_chroma_filter(PCFX_Headless* emu);
 /* VDC HSYNC alignment in TETSU master clocks; default historical 18. */
