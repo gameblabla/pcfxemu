@@ -130,3 +130,18 @@ are available from **Video > 480i deinterlacer** (or `--weave`, `--bob`,
 line), and the choice is saved as `Video=InterlaceMode` in the INI. The default
 is edge-directed deinterlacing (EDI). Filtering runs once per emulated field;
 window repaints only redraw the last field. Build with `make -f Makefile.win32`.
+
+## Windows controllers and drag & drop
+
+Both Windows builds can now set up PC-FX port 2. **Input > Port 2: Pad / Mouse**
+picks the device (saved as `Input=Port2Device`), and a port change applies to the
+running game right away, for port 1 as well. **Input > Configure Controllers...**
+has Keyboard and Gamepad columns for each player, plus each port's device and
+which pad a player reads: *Auto* (player N takes the Nth connected pad), *None*,
+or a specific pad. A gamepad field records the next button, stick direction,
+trigger or (WinMM) POV direction you press. Bindings are saved per backend in
+`[PadSDL3]` (win64) or `[PadWinMM]` (win32/XP). "Left stick also moves the
+D-pad" is on by default.
+
+You can drop a disc image (`.cue .ccd .toc .chd .m3u .bin .iso .img`) or an
+executable (`.ex .exe .pcfxboot`) on the window to load it.

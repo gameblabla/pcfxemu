@@ -40,6 +40,11 @@
 #define MAP_CLASS_NAME "PCFXEmuWin32MapDialog"
 #define PCFX_WIN32_CONFIG_VERSION 9
 
+/* Extensions accepted by File > Load and by dropping a file on the window. */
+static const char* const g_media_exts[] = {
+    ".cue", ".ccd", ".toc", ".chd", ".m3u", ".bin", ".iso", ".img", ".ex", ".exe", ".pcfxboot"
+};
+
 #if defined(PCFX_WIN32_HAVE_D3D11)
 #define PCFX_WIN32_DEFAULT_VIDEO_BACKEND PCFX_WIN32_VIDEO_D3D11
 #else
@@ -123,12 +128,20 @@
 #define ID_INPUT_PORT1_MOUSE     402
 #define ID_INPUT_GAMEPAD_ENABLED 403
 #define ID_INPUT_HOTKEYS         404
+#define ID_INPUT_PORT2_PAD       405
+#define ID_INPUT_PORT2_MOUSE     406
 #define ID_HELP_ABOUT            500
 
 #define ID_MAP_BASE              1000
 #define ID_MAP_OK                2000
 #define ID_MAP_DEFAULTS          2001
 #define ID_MAP_CANCEL            2002
+#define ID_MAP_STICK             2003
+#define ID_MAP_GAMEPAD_EN        2004
+#define ID_MAP_PAD_BASE          1100   /* + player * PCFX_WIN32_BUTTONS + button */
+#define ID_MAP_PORT_DEV          1200   /* + player */
+#define ID_MAP_PAD_DEV           1210   /* + player */
+#define ID_MAP_TIMER             1
 
 #define ID_HOTKEY_KEY_OPEN       2100
 #define ID_HOTKEY_OK             2110
@@ -172,6 +185,7 @@ static int g_adpcm_suppress_reset_clicks = 1;
 static int g_cd_speed = 2;
 static int g_seek_audio_delay = 1;
 static int g_save_slot = 0;
+static int g_port2_device = 0; /* 0 = pad, 1 = mouse */
 static int g_fullscreen;
 static int g_start_fullscreen;
 static int g_launchbox_mode;
@@ -498,6 +512,10 @@ static void save_config(void)
     WritePrivateProfileStringA("State", "Slot", tmp, g_ini_path);
     snprintf(tmp, sizeof(tmp), "%d", option.type_controller);
     WritePrivateProfileStringA("Input", "Port1Device", tmp, g_ini_path);
+    snprintf(tmp, sizeof(tmp), "%d", g_port2_device);
+    WritePrivateProfileStringA("Input", "Port2Device", tmp, g_ini_path);
+    snprintf(tmp, sizeof(tmp), "%d", PCFX_Win32_InputGetStickAsDpad());
+    WritePrivateProfileStringA("Input", "StickAsDpad", tmp, g_ini_path);
     snprintf(tmp, sizeof(tmp), "%d", PCFX_Win32_InputGetGamepadEnabled());
     WritePrivateProfileStringA("Input", "GamepadEnabled", tmp, g_ini_path);
     snprintf(tmp, sizeof(tmp), "%d", PCFX_Win32_AudioGetBackend());
@@ -543,6 +561,23 @@ static void save_config(void)
             WritePrivateProfileStringA("Keys", key, tmp, g_ini_path);
         }
     }
+
+    /* Gamepad bindings are per backend: SDL3 and WinMM codes differ. */
+    char pad_section[32];
+    snprintf(pad_section, sizeof(pad_section), "Pad%s", PCFX_Win32_InputGamepadBackendId());
+    for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+    {
+        char key[32];
+        snprintf(key, sizeof(key), "P%d_Device", p + 1);
+        snprintf(tmp, sizeof(tmp), "%d", PCFX_Win32_InputGetPadDevice(p));
+        WritePrivateProfileStringA(pad_section, key, tmp, g_ini_path);
+        for(int b = 0; b < PCFX_WIN32_BUTTONS; b++)
+        {
+            snprintf(key, sizeof(key), "P%d_%02d", p + 1, b);
+            snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)PCFX_Win32_InputGetPadMapping(p, b));
+            WritePrivateProfileStringA(pad_section, key, tmp, g_ini_path);
+        }
+    }
 }
 
 static void load_config(void)
@@ -558,6 +593,7 @@ static void load_config(void)
     g_bios_patch_flags = 0;
     g_save_slot = 0;
     option.type_controller = 0;
+    g_port2_device = 0;
     option.fullscreen = 0;
     g_start_fullscreen = 0;
     PCFX_Win32_InputSetGamepadEnabled(1);
@@ -587,6 +623,8 @@ static void load_config(void)
     g_bios_patch_flags &= (PCFX_BIOS_PATCH_SHORTINTRO | PCFX_BIOS_PATCH_ENGLISH | PCFX_BIOS_PATCH_AUTOLAUNCH);
     g_save_slot = read_ini_int_range("State", "Slot", 0, 0, 9);
     option.type_controller = (uint8_t)(read_ini_int_range("Input", "Port1Device", 0, 0, 1) ? 1 : 0);
+    g_port2_device = read_ini_int_range("Input", "Port2Device", 0, 0, 1) ? 1 : 0;
+    PCFX_Win32_InputSetStickAsDpad(read_ini_int_range("Input", "StickAsDpad", 1, 0, 1));
     /* Accept the legacy "XInputEnabled" key as a fallback for older configs. */
     PCFX_Win32_InputSetGamepadEnabled(read_ini_int_range("Input", "GamepadEnabled",
         read_ini_int_range("Input", "XInputEnabled", 1, 0, 1), 0, 1));
@@ -664,6 +702,27 @@ static void load_config(void)
         }
     }
 
+    char pad_section[32];
+    snprintf(pad_section, sizeof(pad_section), "Pad%s", PCFX_Win32_InputGamepadBackendId());
+    for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+    {
+        char key[32];
+        snprintf(key, sizeof(key), "P%d_Device", p + 1);
+        PCFX_Win32_InputSetPadDevice(p, read_ini_int_range(pad_section, key, PCFX_Win32_InputGetPadDevice(p),
+                                                           PCFX_WIN32_PAD_NONE, PCFX_WIN32_MAX_PADS - 1));
+        for(int b = 0; b < PCFX_WIN32_BUTTONS; b++)
+        {
+            snprintf(key, sizeof(key), "P%d_%02d", p + 1, b);
+            int code = read_ini_int_range(pad_section, key, (int)PCFX_Win32_InputGetPadMapping(p, b), 0, 0x3FF);
+            if(code && !PCFX_Win32_InputPadCodeValid((uint32_t)code))
+            {
+                g_config_repair_needed = 1;
+                continue;
+            }
+            PCFX_Win32_InputSetPadMapping(p, b, (uint32_t)code);
+        }
+    }
+
     if(g_config_repair_needed)
         save_config();
 }
@@ -702,6 +761,7 @@ static void apply_core_options(void)
 {
     PCFX_SetSystemMode(g_system_mode);
     PCFX_SetBIOSPatches(g_bios_patch_flags);
+    PCFX_SetControllerTypePort(1, (uint8_t)g_port2_device);
 #ifdef PCFX_ADPCM_COMPAT_OPTIONS
     PCFX_SetADPCMCompatOptions(g_adpcm_buggy_codec_mode,
                                g_adpcm_suppress_reset_clicks ? true : false);
@@ -793,6 +853,9 @@ static void update_menu_checks(void)
     }
     CheckMenuRadioItem(g_menu, ID_INPUT_PORT1_PAD, ID_INPUT_PORT1_MOUSE,
                        option.type_controller ? ID_INPUT_PORT1_MOUSE : ID_INPUT_PORT1_PAD,
+                       MF_BYCOMMAND);
+    CheckMenuRadioItem(g_menu, ID_INPUT_PORT2_PAD, ID_INPUT_PORT2_MOUSE,
+                       g_port2_device ? ID_INPUT_PORT2_MOUSE : ID_INPUT_PORT2_PAD,
                        MF_BYCOMMAND);
     CheckMenuItem(g_menu, ID_INPUT_GAMEPAD_ENABLED, MF_BYCOMMAND | (PCFX_Win32_InputGetGamepadEnabled() ? MF_CHECKED : MF_UNCHECKED));
 }
@@ -1015,6 +1078,9 @@ static HMENU build_menu(void)
     AppendMenuA(input, MF_SEPARATOR, 0, NULL);
     AppendMenuA(input, MF_STRING, ID_INPUT_PORT1_PAD, "Port 1: &Pad");
     AppendMenuA(input, MF_STRING, ID_INPUT_PORT1_MOUSE, "Port 1: &Mouse");
+    AppendMenuA(input, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(input, MF_STRING, ID_INPUT_PORT2_PAD, "Port 2: P&ad");
+    AppendMenuA(input, MF_STRING, ID_INPUT_PORT2_MOUSE, "Port 2: M&ouse");
 
     AppendMenuA(help, MF_STRING, ID_HELP_ABOUT, "&About");
 
@@ -1475,6 +1541,63 @@ static int boot_bios(HWND hwnd)
     return 1;
 }
 
+static int is_media_path(const char* path)
+{
+    size_t len = strlen(path);
+    for(size_t i = 0; i < ARRAY_SIZE(g_media_exts); i++)
+    {
+        size_t n = strlen(g_media_exts[i]);
+        if(len > n && !_stricmp(path + len - n, g_media_exts[i]))
+            return 1;
+    }
+    return 0;
+}
+
+/* A disc image or executable dropped on the window: load the first one. */
+static void handle_drop_files(HWND hwnd, HDROP drop)
+{
+    char path[MAX_PATH * 4];
+    char chosen[MAX_PATH * 4];
+    chosen[0] = 0;
+    UINT count = DragQueryFileA(drop, 0xFFFFFFFFu, NULL, 0);
+    for(UINT i = 0; i < count && !chosen[0]; i++)
+    {
+        if(DragQueryFileA(drop, i, path, sizeof(path)) && is_media_path(path))
+            safe_copy(chosen, sizeof(chosen), path);
+    }
+    if(!chosen[0] && count && DragQueryFileA(drop, 0, path, sizeof(path)))
+        safe_copy(chosen, sizeof(chosen), path);
+    DragFinish(drop);
+    if(!chosen[0])
+        return;
+    if(!is_media_path(chosen))
+    {
+        pcfx_message_box(hwnd, "Drop a PC-FX disc image (.cue, .ccd, .toc, .chd, .m3u, .bin, .iso, .img) "
+                               "or a PC-FX executable (.ex, .exe, .pcfxboot).",
+                         "PCFXEmu - Unsupported file", MB_ICONWARNING | MB_OK);
+        return;
+    }
+    SetForegroundWindow(hwnd);
+    load_game_path(hwnd, chosen);
+}
+
+/* Let Explorer drop files on the window even when PCFXEmu runs elevated
+ * (UIPI blocks WM_DROPFILES from a lower integrity level otherwise). The API
+ * is Vista+, so look it up at run time for the XP build. */
+static void enable_drag_and_drop(HWND hwnd)
+{
+    typedef BOOL (WINAPI *ChangeFilterFn)(UINT, DWORD);
+    HMODULE user32 = GetModuleHandleA("user32.dll");
+    ChangeFilterFn change = user32 ? (ChangeFilterFn)(void*)GetProcAddress(user32, "ChangeWindowMessageFilter") : NULL;
+    if(change)
+    {
+        change(WM_DROPFILES, 1 /* MSGFLT_ADD */);
+        change(WM_COPYDATA, 1);
+        change(0x0049 /* WM_COPYGLOBALDATA */, 1);
+    }
+    DragAcceptFiles(hwnd, TRUE);
+}
+
 static void browse_load(HWND hwnd)
 {
     char path[2048] = {0};
@@ -1567,38 +1690,117 @@ static void show_about(HWND hwnd)
     pcfx_message_box(hwnd, msg, "About PCFXEmu", MB_ICONINFORMATION | MB_OK);
 }
 
+/* Device on a PC-FX controller port, applied to the running core at once. */
+static void set_port_device(int port, int mouse)
+{
+    mouse = mouse ? 1 : 0;
+    if(port == 0)
+        option.type_controller = (uint8_t)mouse;
+    else
+        g_port2_device = mouse;
+    PCFX_SetControllerTypePort((unsigned)port, (uint8_t)mouse);
+    PCFX_Win32_InputResetMouse();
+}
+
 typedef struct MapDialogState
 {
     HWND hwnd;
     HWND parent;
     HWND key_buttons[PCFX_WIN32_PLAYERS][PCFX_WIN32_BUTTONS];
+    HWND pad_buttons[PCFX_WIN32_PLAYERS][PCFX_WIN32_BUTTONS];
+    HWND port_combo[PCFX_WIN32_PLAYERS];
+    HWND pad_combo[PCFX_WIN32_PLAYERS];
+    HWND status;
     uint32_t key_backup[PCFX_WIN32_PLAYERS][PCFX_WIN32_BUTTONS];
+    uint32_t pad_backup[PCFX_WIN32_PLAYERS][PCFX_WIN32_BUTTONS];
+    int pad_dev_backup[PCFX_WIN32_PLAYERS];
+    int stick_backup;
+    int gamepad_backup;
+    uint32_t present_mask;
     int done;
     int cancelled;
     int capture_player;
     int capture_button;
+    int capture_pad;          /* 1 while a gamepad field waits for input */
 } MapDialogState;
 
 static void map_update_button(MapDialogState* st, int p, int b)
 {
-    char vkname[64];
-    PCFX_Win32_InputVKName(PCFX_Win32_InputGetMapping(p, b), vkname, sizeof(vkname));
-    SetWindowTextA(st->key_buttons[p][b], vkname);
+    char name[64];
+    PCFX_Win32_InputVKName(PCFX_Win32_InputGetMapping(p, b), name, sizeof(name));
+    SetWindowTextA(st->key_buttons[p][b], name);
+    PCFX_Win32_InputPadCodeName(PCFX_Win32_InputGetPadMapping(p, b), name, sizeof(name));
+    SetWindowTextA(st->pad_buttons[p][b], name);
+}
+
+static void map_fill_pad_combo(MapDialogState* st, int p)
+{
+    HWND cb = st->pad_combo[p];
+    int want = PCFX_Win32_InputGetPadDevice(p);
+    char text[128];
+    SendMessageA(cb, CB_RESETCONTENT, 0, 0);
+
+    int item;
+    snprintf(text, sizeof(text), "Auto (connected pad #%d)", p + 1);
+    item = (int)SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)text);
+    SendMessageA(cb, CB_SETITEMDATA, item, (LPARAM)PCFX_WIN32_PAD_AUTO);
+    item = (int)SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)"None (keyboard only)");
+    SendMessageA(cb, CB_SETITEMDATA, item, (LPARAM)PCFX_WIN32_PAD_NONE);
+    for(int d = 0; d < PCFX_WIN32_MAX_PADS; d++)
+    {
+        char name[64];
+        if(PCFX_Win32_InputPadDeviceName(d, name, sizeof(name)))
+            snprintf(text, sizeof(text), "Pad %d: %s", d + 1, name);
+        else if(d == want)
+            snprintf(text, sizeof(text), "Pad %d: (not connected)", d + 1);
+        else
+            continue;
+        item = (int)SendMessageA(cb, CB_ADDSTRING, 0, (LPARAM)text);
+        SendMessageA(cb, CB_SETITEMDATA, item, (LPARAM)d);
+    }
+    int count = (int)SendMessageA(cb, CB_GETCOUNT, 0, 0);
+    for(int i = 0; i < count; i++)
+        if((int)SendMessageA(cb, CB_GETITEMDATA, i, 0) == want)
+            SendMessageA(cb, CB_SETCURSEL, i, 0);
+}
+
+static void map_update_status(MapDialogState* st)
+{
+    char text[256];
+    int n = 0;
+    for(int d = 0; d < PCFX_WIN32_MAX_PADS; d++)
+        if(st->present_mask & (1u << d))
+            n++;
+    int p1 = PCFX_Win32_InputResolvePadDevice(0);
+    int p2 = PCFX_Win32_InputResolvePadDevice(1);
+    char p1s[16], p2s[16];
+    if(p1 >= 0) snprintf(p1s, sizeof(p1s), "pad %d", p1 + 1); else snprintf(p1s, sizeof(p1s), "none");
+    if(p2 >= 0) snprintf(p2s, sizeof(p2s), "pad %d", p2 + 1); else snprintf(p2s, sizeof(p2s), "none");
+    snprintf(text, sizeof(text), "Gamepad backend: %s. %d pad%s connected. Player 1 reads %s, Player 2 reads %s.",
+             PCFX_Win32_InputGamepadBackendName(), n, n == 1 ? "" : "s", p1s, p2s);
+    SetWindowTextA(st->status, text);
+}
+
+static void map_refresh_devices(MapDialogState* st)
+{
+    st->present_mask = PCFX_Win32_InputPadPresentMask();
+    for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+        map_fill_pad_combo(st, p);
+    map_update_status(st);
 }
 
 static void map_update_all(MapDialogState* st)
 {
     for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+    {
         for(int b = 0; b < PCFX_WIN32_BUTTONS; b++)
             map_update_button(st, p, b);
-}
-
-static void map_begin_capture(MapDialogState* st, int p, int b)
-{
-    st->capture_player = p;
-    st->capture_button = b;
-    SetWindowTextA(st->key_buttons[p][b], "Press a key...");
-    SetFocus(st->hwnd);
+        SendMessageA(st->port_combo[p], CB_SETCURSEL,
+                     p == 0 ? option.type_controller : g_port2_device, 0);
+    }
+    CheckDlgButton(st->hwnd, ID_MAP_STICK, PCFX_Win32_InputGetStickAsDpad() ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(st->hwnd, ID_MAP_GAMEPAD_EN, PCFX_Win32_InputGetGamepadEnabled() ? BST_CHECKED : BST_UNCHECKED);
+    map_refresh_devices(st);
 }
 
 static void map_cancel_capture(MapDialogState* st)
@@ -1607,7 +1809,44 @@ static void map_cancel_capture(MapDialogState* st)
         map_update_button(st, st->capture_player, st->capture_button);
     st->capture_player = -1;
     st->capture_button = -1;
+    st->capture_pad = 0;
 }
+
+static void map_begin_capture(MapDialogState* st, int p, int b, int pad)
+{
+    map_cancel_capture(st);
+    st->capture_player = p;
+    st->capture_button = b;
+    st->capture_pad = pad;
+    if(pad)
+    {
+        PCFX_Win32_InputPadCaptureBegin();
+        SetWindowTextA(st->pad_buttons[p][b], "Press a pad input...");
+    }
+    else
+    {
+        SetWindowTextA(st->key_buttons[p][b], "Press a key...");
+    }
+    SetFocus(st->hwnd);
+}
+
+static HWND map_child(HWND parent, const char* cls, const char* text, DWORD style,
+                      int x, int y, int w, int h, int id)
+{
+    HWND c = CreateWindowA(cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, parent,
+                           (HMENU)(UINT_PTR)id, g_hinst, NULL);
+    SendMessageA(c, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+    return c;
+}
+
+/* Column layout of the controller dialog. */
+#define MAP_COL_LABEL   12
+#define MAP_COL_W      140
+#define MAP_COL_X(p, pad) (130 + (p) * 300 + ((pad) ? 145 : 0))
+#define MAP_ROW_Y0     166
+#define MAP_ROW_H       25
+#define MAP_CLIENT_W   735
+#define MAP_CLIENT_H   (MAP_ROW_Y0 + PCFX_WIN32_BUTTONS * MAP_ROW_H + 82)
 
 static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -1626,60 +1865,130 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             st->hwnd = hwnd;
             st->capture_player = -1;
             st->capture_button = -1;
-            HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-            CreateWindowA("STATIC",
-                          "Click a keyboard field, then press the replacement key. Delete clears a field. Escape cancels capture.",
-                          WS_CHILD | WS_VISIBLE, 12, 10, 620, 20, hwnd, NULL, g_hinst, NULL);
-            CreateWindowA("STATIC",
-                          "Gamepads use a fixed default mapping; toggle them from the Input menu.",
-                          WS_CHILD | WS_VISIBLE, 12, 31, 620, 20, hwnd, NULL, g_hinst, NULL);
-            CreateWindowA("STATIC", "Player 1 Keyboard", WS_CHILD | WS_VISIBLE, 135, 58, 140, 20, hwnd, NULL, g_hinst, NULL);
-            CreateWindowA("STATIC", "Player 2 Keyboard", WS_CHILD | WS_VISIBLE, 340, 58, 140, 20, hwnd, NULL, g_hinst, NULL);
+            map_child(hwnd, "STATIC",
+                      "Click a field, then press a key (Keyboard column) or a pad button, stick or trigger (Gamepad column). "
+                      "Delete clears a field; Escape cancels.",
+                      0, 12, 8, MAP_CLIENT_W - 24, 30, -1);
+            st->status = map_child(hwnd, "STATIC", "", 0, 12, 40, MAP_CLIENT_W - 24, 18, -1);
+
+            for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+            {
+                char head[48];
+                snprintf(head, sizeof(head), "Player %d  -  PC-FX port %d", p + 1, p + 1);
+                map_child(hwnd, "STATIC", head, 0, MAP_COL_X(p, 0), 66, 285, 18, -1);
+                st->port_combo[p] = map_child(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
+                                              MAP_COL_X(p, 0), 86, 285, 200, ID_MAP_PORT_DEV + p);
+                SendMessageA(st->port_combo[p], CB_ADDSTRING, 0, (LPARAM)"PC-FX Pad");
+                SendMessageA(st->port_combo[p], CB_ADDSTRING, 0, (LPARAM)"PC-FX Mouse");
+                st->pad_combo[p] = map_child(hwnd, "COMBOBOX", "", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL,
+                                             MAP_COL_X(p, 0), 114, 285, 240, ID_MAP_PAD_DEV + p);
+                map_child(hwnd, "STATIC", "Keyboard", 0, MAP_COL_X(p, 0), 146, MAP_COL_W, 18, -1);
+                map_child(hwnd, "STATIC", "Gamepad", 0, MAP_COL_X(p, 1), 146, MAP_COL_W, 18, -1);
+            }
+            map_child(hwnd, "STATIC", "Device:", 0, MAP_COL_LABEL, 90, 110, 18, -1);
+            map_child(hwnd, "STATIC", "Gamepad:", 0, MAP_COL_LABEL, 118, 110, 18, -1);
+
             for(int b = 0; b < PCFX_WIN32_BUTTONS; b++)
             {
-                int y = 84 + b * 25;
-                HWND label = CreateWindowA("STATIC", PCFX_Win32_InputButtonName(b), WS_CHILD | WS_VISIBLE,
-                                           12, y + 4, 110, 20, hwnd, NULL, g_hinst, NULL);
-                SendMessage(label, WM_SETFONT, (WPARAM)font, TRUE);
+                int y = MAP_ROW_Y0 + b * MAP_ROW_H;
+                map_child(hwnd, "STATIC", PCFX_Win32_InputButtonName(b), 0, MAP_COL_LABEL, y + 4, 110, 18, -1);
                 for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
                 {
-                    int key_x = p ? 340 : 135;
-                    st->key_buttons[p][b] = CreateWindowA("BUTTON", "", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                                          key_x, y, 160, 23, hwnd,
-                                                          (HMENU)(UINT_PTR)(ID_MAP_BASE + p * PCFX_WIN32_BUTTONS + b),
-                                                          g_hinst, NULL);
-                    SendMessage(st->key_buttons[p][b], WM_SETFONT, (WPARAM)font, TRUE);
+                    st->key_buttons[p][b] = map_child(hwnd, "BUTTON", "", WS_TABSTOP, MAP_COL_X(p, 0), y, MAP_COL_W, 23,
+                                                      ID_MAP_BASE + p * PCFX_WIN32_BUTTONS + b);
+                    st->pad_buttons[p][b] = map_child(hwnd, "BUTTON", "", WS_TABSTOP, MAP_COL_X(p, 1), y, MAP_COL_W, 23,
+                                                      ID_MAP_PAD_BASE + p * PCFX_WIN32_BUTTONS + b);
                 }
             }
-            HWND def = CreateWindowA("BUTTON", "Defaults", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                     230, 446, 90, 26, hwnd, (HMENU)(UINT_PTR)ID_MAP_DEFAULTS, g_hinst, NULL);
-            HWND ok = CreateWindowA("BUTTON", "OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                                    330, 446, 90, 26, hwnd, (HMENU)(UINT_PTR)ID_MAP_OK, g_hinst, NULL);
-            HWND cancel = CreateWindowA("BUTTON", "Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                                        430, 446, 90, 26, hwnd, (HMENU)(UINT_PTR)ID_MAP_CANCEL, g_hinst, NULL);
-            SendMessage(def, WM_SETFONT, (WPARAM)font, TRUE);
-            SendMessage(ok, WM_SETFONT, (WPARAM)font, TRUE);
-            SendMessage(cancel, WM_SETFONT, (WPARAM)font, TRUE);
+
+            int y = MAP_ROW_Y0 + PCFX_WIN32_BUTTONS * MAP_ROW_H + 8;
+            map_child(hwnd, "BUTTON", "Left stick also moves the D-pad", BS_AUTOCHECKBOX | WS_TABSTOP,
+                      MAP_COL_LABEL, y, 280, 20, ID_MAP_STICK);
+            map_child(hwnd, "BUTTON", "Enable gamepad input", BS_AUTOCHECKBOX | WS_TABSTOP,
+                      300, y, 200, 20, ID_MAP_GAMEPAD_EN);
+            y += 34;
+            map_child(hwnd, "BUTTON", "Defaults", WS_TABSTOP, MAP_CLIENT_W - 312, y, 90, 26, ID_MAP_DEFAULTS);
+            map_child(hwnd, "BUTTON", "OK", WS_TABSTOP | BS_DEFPUSHBUTTON, MAP_CLIENT_W - 212, y, 90, 26, ID_MAP_OK);
+            map_child(hwnd, "BUTTON", "Cancel", WS_TABSTOP, MAP_CLIENT_W - 112, y, 90, 26, ID_MAP_CANCEL);
+
+            PCFX_Win32_InputPollPads();
             map_update_all(st);
+            SetTimer(hwnd, ID_MAP_TIMER, 20, NULL);
             return 0;
         }
+        case WM_TIMER:
+            if(st && wp == ID_MAP_TIMER)
+            {
+                if(st->capture_player >= 0 && st->capture_pad)
+                {
+                    uint32_t code = PCFX_Win32_InputPadCapturePoll();
+                    if(code)
+                    {
+                        PCFX_Win32_InputSetPadMapping(st->capture_player, st->capture_button, code);
+                        map_cancel_capture(st);
+                    }
+                }
+                else
+                {
+                    PCFX_Win32_InputPollPads();
+                }
+                if(PCFX_Win32_InputPadPresentMask() != st->present_mask)
+                    map_refresh_devices(st);
+                return 0;
+            }
+            break;
         case WM_COMMAND:
         {
             int id = LOWORD(wp);
+            int code = HIWORD(wp);
             if(id >= ID_MAP_BASE && id < ID_MAP_BASE + PCFX_WIN32_PLAYERS * PCFX_WIN32_BUTTONS)
             {
                 int n = id - ID_MAP_BASE;
-                map_begin_capture(st, n / PCFX_WIN32_BUTTONS, n % PCFX_WIN32_BUTTONS);
+                map_begin_capture(st, n / PCFX_WIN32_BUTTONS, n % PCFX_WIN32_BUTTONS, 0);
+                return 0;
+            }
+            if(id >= ID_MAP_PAD_BASE && id < ID_MAP_PAD_BASE + PCFX_WIN32_PLAYERS * PCFX_WIN32_BUTTONS)
+            {
+                int n = id - ID_MAP_PAD_BASE;
+                map_begin_capture(st, n / PCFX_WIN32_BUTTONS, n % PCFX_WIN32_BUTTONS, 1);
+                return 0;
+            }
+            if(id >= ID_MAP_PAD_DEV && id < ID_MAP_PAD_DEV + PCFX_WIN32_PLAYERS && code == CBN_SELCHANGE)
+            {
+                int p = id - ID_MAP_PAD_DEV;
+                int sel = (int)SendMessageA((HWND)lp, CB_GETCURSEL, 0, 0);
+                if(sel >= 0)
+                    PCFX_Win32_InputSetPadDevice(p, (int)SendMessageA((HWND)lp, CB_GETITEMDATA, sel, 0));
+                map_update_status(st);
+                return 0;
+            }
+            if(id == ID_MAP_STICK)
+            {
+                PCFX_Win32_InputSetStickAsDpad(IsDlgButtonChecked(hwnd, ID_MAP_STICK) == BST_CHECKED);
+                return 0;
+            }
+            if(id == ID_MAP_GAMEPAD_EN)
+            {
+                PCFX_Win32_InputSetGamepadEnabled(IsDlgButtonChecked(hwnd, ID_MAP_GAMEPAD_EN) == BST_CHECKED);
                 return 0;
             }
             if(id == ID_MAP_DEFAULTS)
             {
+                map_cancel_capture(st);
                 PCFX_Win32_InputDefaults();
+                PCFX_Win32_InputSetGamepadEnabled(1);
                 map_update_all(st);
+                for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+                    SendMessageA(st->port_combo[p], CB_SETCURSEL, 0, 0);
                 return 0;
             }
             if(id == ID_MAP_OK)
             {
+                for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+                {
+                    int sel = (int)SendMessageA(st->port_combo[p], CB_GETCURSEL, 0, 0);
+                    set_port_device(p, sel == 1);
+                }
                 st->done = 1;
                 DestroyWindow(hwnd);
                 return 0;
@@ -1702,9 +2011,20 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                     return 0;
                 }
                 if(wp == VK_DELETE || wp == VK_BACK)
-                    PCFX_Win32_InputSetMapping(st->capture_player, st->capture_button, 0);
-                else
+                {
+                    if(st->capture_pad)
+                        PCFX_Win32_InputSetPadMapping(st->capture_player, st->capture_button, 0);
+                    else
+                        PCFX_Win32_InputSetMapping(st->capture_player, st->capture_button, 0);
+                }
+                else if(!st->capture_pad)
+                {
                     PCFX_Win32_InputSetMapping(st->capture_player, st->capture_button, (uint32_t)wp);
+                }
+                else
+                {
+                    return 0;   /* gamepad field: keep waiting for a pad input */
+                }
                 map_cancel_capture(st);
                 return 0;
             }
@@ -1715,6 +2035,9 @@ static LRESULT CALLBACK MapWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 DestroyWindow(hwnd);
                 return 0;
             }
+            break;
+        case WM_DESTROY:
+            KillTimer(hwnd, ID_MAP_TIMER);
             break;
         case WM_CLOSE:
             if(st)
@@ -1743,12 +2066,20 @@ static void show_input_dialog(HWND parent)
     memset(&st, 0, sizeof(st));
     st.parent = parent;
     for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+    {
         for(int b = 0; b < PCFX_WIN32_BUTTONS; b++)
+        {
             st.key_backup[p][b] = PCFX_Win32_InputGetMapping(p, b);
+            st.pad_backup[p][b] = PCFX_Win32_InputGetPadMapping(p, b);
+        }
+        st.pad_dev_backup[p] = PCFX_Win32_InputGetPadDevice(p);
+    }
+    st.stick_backup = PCFX_Win32_InputGetStickAsDpad();
+    st.gamepad_backup = PCFX_Win32_InputGetGamepadEnabled();
 
-    RECT rc = {0, 0, 545, 520};
+    RECT rc = {0, 0, MAP_CLIENT_W, MAP_CLIENT_H};
     AdjustWindowRect(&rc, WS_CAPTION | WS_SYSMENU | WS_POPUP, FALSE);
-    HWND dlg = CreateWindowExA(WS_EX_DLGMODALFRAME, MAP_CLASS_NAME, "Configure Controllers",
+    HWND dlg = CreateWindowExA(WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT, MAP_CLASS_NAME, "Configure Controllers",
                                WS_CAPTION | WS_SYSMENU | WS_POPUP,
                                CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
                                parent, NULL, g_hinst, &st);
@@ -1762,6 +2093,15 @@ static void show_input_dialog(HWND parent)
     MSG msg;
     while(!st.done && GetMessageA(&msg, NULL, 0, 0) > 0)
     {
+        /* While a field is capturing, keys go to the dialog itself, not to
+         * IsDialogMessage (which would turn Enter/Tab into navigation). */
+        if(st.capture_player >= 0 && msg.message == WM_KEYDOWN && msg.hwnd != dlg && IsChild(dlg, msg.hwnd))
+            msg.hwnd = dlg;
+        if(st.capture_player >= 0 && msg.hwnd == dlg && msg.message == WM_KEYDOWN)
+        {
+            DispatchMessageA(&msg);
+            continue;
+        }
         if(!IsDialogMessageA(dlg, &msg))
         {
             TranslateMessage(&msg);
@@ -1774,13 +2114,22 @@ static void show_input_dialog(HWND parent)
     if(st.cancelled)
     {
         for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+        {
             for(int b = 0; b < PCFX_WIN32_BUTTONS; b++)
+            {
                 PCFX_Win32_InputSetMapping(p, b, st.key_backup[p][b]);
+                PCFX_Win32_InputSetPadMapping(p, b, st.pad_backup[p][b]);
+            }
+            PCFX_Win32_InputSetPadDevice(p, st.pad_dev_backup[p]);
+        }
+        PCFX_Win32_InputSetStickAsDpad(st.stick_backup);
+        PCFX_Win32_InputSetGamepadEnabled(st.gamepad_backup);
     }
     else
     {
         save_config();
     }
+    update_menu_checks();
 }
 
 
@@ -2132,16 +2481,17 @@ static void handle_command(HWND hwnd, int id)
             save_config();
             break;
         case ID_INPUT_PORT1_PAD:
-            option.type_controller = 0;
-            update_menu_checks();
-            save_config();
-            break;
         case ID_INPUT_PORT1_MOUSE:
-            option.type_controller = 1;
-            PCFX_Win32_InputResetMouse();
+        case ID_INPUT_PORT2_PAD:
+        case ID_INPUT_PORT2_MOUSE:
+        {
+            int port = (id == ID_INPUT_PORT2_PAD || id == ID_INPUT_PORT2_MOUSE) ? 1 : 0;
+            int mouse = (id == ID_INPUT_PORT1_MOUSE || id == ID_INPUT_PORT2_MOUSE) ? 1 : 0;
+            set_port_device(port, mouse);
             update_menu_checks();
             save_config();
             break;
+        }
         case ID_HELP_ABOUT:
             show_about(hwnd);
             break;
@@ -2524,6 +2874,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_CREATE:
             PCFX_Win32_SetWindow(hwnd);
             PCFX_Win32_InputSetWindow(hwnd);
+            enable_drag_and_drop(hwnd);
+            return 0;
+        case WM_DROPFILES:
+            handle_drop_files(hwnd, (HDROP)wp);
             return 0;
         case WM_PCFX_OPEN_GAME:
             browse_load(hwnd);

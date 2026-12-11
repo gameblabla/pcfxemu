@@ -32,10 +32,13 @@ void PCFX_Win32_SDL3_Shutdown(void);
  * Call once per input frame before reading pad buttons. */
 void PCFX_Win32_SDL3_Poll(void);
 
-/* Combined PC-FX pad button bitmask for a player, in the same bit layout the
- * keyboard path uses (Up=0x100, Down=0x400, Left=0x800, Right=0x200,
- * I=0x1..VI=0x20, Run=0x80, Select=0x40). Returns 0 when no pad is assigned. */
-uint16_t PCFX_Win32_SDL3_PadButtons(unsigned player);
+/* Raw access to device slots 0..PCFX_WIN32_MAX_PADS-1. Slot numbers are
+ * stable while a pad stays connected. The PC-FX mapping (bindings, which pad
+ * drives which player) lives in shell/input/win32/input_emu.c. */
+int         PCFX_Win32_SDL3_PadPresent(int slot);
+const char *PCFX_Win32_SDL3_PadName(int slot);          /* NULL if empty */
+uint32_t    PCFX_Win32_SDL3_PadButtonMask(int slot);    /* bit n = SDL_GamepadButton n */
+int         PCFX_Win32_SDL3_PadAxis(int slot, int axis); /* SDL_GamepadAxis, -32768..32767 */
 
 /* 1 if SDL delivered a quit request (e.g. via an SDL_EVENT_QUIT), else 0.
  * The native window normally owns shutdown, so this is a fallback only. */

@@ -2,7 +2,7 @@
  * See pcfx_sdl3_input.h. Compiled only when PCFX_WIN32_HAVE_SDL3 is defined. */
 
 #include "pcfx_sdl3_input.h"
-#include "input_win32.h"   /* PCFX_WIN32_PLAYERS */
+#include "input_win32.h"   /* PCFX_WIN32_MAX_PADS */
 
 #define SDL_MAIN_HANDLED 1
 #include <SDL3/SDL.h>
@@ -11,38 +11,24 @@
 #include <stdio.h>
 #include <string.h>
 
-/* PC-FX pad button bits, matching g_button_bits[] in input_emu.c. */
-#define PADB_UP      0x0100u
-#define PADB_DOWN    0x0400u
-#define PADB_LEFT    0x0800u
-#define PADB_RIGHT   0x0200u
-#define PADB_I       0x0001u
-#define PADB_II      0x0002u
-#define PADB_III     0x0004u
-#define PADB_IV      0x0008u
-#define PADB_V       0x0010u
-#define PADB_VI      0x0020u
-#define PADB_RUN     0x0080u
-#define PADB_SELECT  0x0040u
-
-#define AXIS_DEADZONE 16000
-
 static int          g_ready;                       /* SDL gamepad subsystem up */
 static int          g_quit;                        /* SDL_EVENT_QUIT seen */
-static SDL_Gamepad *g_pads[PCFX_WIN32_PLAYERS];    /* one pad per emulated player */
+/* Stable device slots: a pad keeps its slot while it stays connected, and a
+ * newly connected pad takes the lowest free slot. "Pad 1" in the UI is slot 0. */
+static SDL_Gamepad *g_pads[PCFX_WIN32_MAX_PADS];
 static char         g_status[128] = "SDL3 gamepad input disabled";
 
-/* Assign a freshly connected gamepad to the first empty player slot. */
+/* Give a freshly connected gamepad the first free device slot. */
 static void assign_gamepad(SDL_JoystickID id)
 {
     if(!SDL_IsGamepad(id))
         return;
-    for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+    for(int p = 0; p < PCFX_WIN32_MAX_PADS; p++)
     {
         if(g_pads[p] && SDL_GetGamepadID(g_pads[p]) == id)
             return; /* already open */
     }
-    for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+    for(int p = 0; p < PCFX_WIN32_MAX_PADS; p++)
     {
         if(!g_pads[p])
         {
@@ -54,7 +40,7 @@ static void assign_gamepad(SDL_JoystickID id)
 
 static void remove_gamepad(SDL_JoystickID id)
 {
-    for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+    for(int p = 0; p < PCFX_WIN32_MAX_PADS; p++)
     {
         if(g_pads[p] && SDL_GetGamepadID(g_pads[p]) == id)
         {
@@ -91,7 +77,7 @@ int PCFX_Win32_SDL3_Init(void)
     }
 
     int opened = 0;
-    for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+    for(int p = 0; p < PCFX_WIN32_MAX_PADS; p++)
         if(g_pads[p])
             opened++;
     snprintf(g_status, sizeof(g_status), "SDL3 gamepad input: %d pad%s connected",
@@ -103,7 +89,7 @@ void PCFX_Win32_SDL3_Shutdown(void)
 {
     if(!g_ready)
         return;
-    for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
+    for(int p = 0; p < PCFX_WIN32_MAX_PADS; p++)
     {
         if(g_pads[p])
         {
@@ -142,41 +128,35 @@ void PCFX_Win32_SDL3_Poll(void)
     SDL_UpdateGamepads();
 }
 
-uint16_t PCFX_Win32_SDL3_PadButtons(unsigned player)
+int PCFX_Win32_SDL3_PadPresent(int slot)
 {
-    if(!g_ready || player >= PCFX_WIN32_PLAYERS)
+    return g_ready && slot >= 0 && slot < PCFX_WIN32_MAX_PADS && g_pads[slot] != NULL;
+}
+
+const char *PCFX_Win32_SDL3_PadName(int slot)
+{
+    if(!PCFX_Win32_SDL3_PadPresent(slot))
+        return NULL;
+    const char *name = SDL_GetGamepadName(g_pads[slot]);
+    return (name && name[0]) ? name : "Gamepad";
+}
+
+uint32_t PCFX_Win32_SDL3_PadButtonMask(int slot)
+{
+    if(!PCFX_Win32_SDL3_PadPresent(slot))
         return 0;
+    uint32_t mask = 0;
+    for(int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && b < 32; b++)
+        if(SDL_GetGamepadButton(g_pads[slot], (SDL_GamepadButton)b))
+            mask |= 1u << b;
+    return mask;
+}
 
-    SDL_Gamepad *pad = g_pads[player];
-    if(!pad)
+int PCFX_Win32_SDL3_PadAxis(int slot, int axis)
+{
+    if(!PCFX_Win32_SDL3_PadPresent(slot) || axis < 0 || axis >= SDL_GAMEPAD_AXIS_COUNT)
         return 0;
-
-    uint16_t out = 0;
-
-    /* Face buttons -> PC-FX I..VI + shoulders. */
-    if(SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_SOUTH))          out |= PADB_I;
-    if(SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_EAST))           out |= PADB_II;
-    if(SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_WEST))           out |= PADB_III;
-    if(SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_NORTH))          out |= PADB_IV;
-    if(SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER))  out |= PADB_V;
-    if(SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)) out |= PADB_VI;
-    if(SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_START))          out |= PADB_RUN;
-    if(SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_BACK))           out |= PADB_SELECT;
-
-    /* D-pad and left stick both drive the direction pad. */
-    if(SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_UP))    out |= PADB_UP;
-    if(SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_DOWN))  out |= PADB_DOWN;
-    if(SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT))  out |= PADB_LEFT;
-    if(SDL_GetGamepadButton(pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT)) out |= PADB_RIGHT;
-
-    Sint16 lx = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX);
-    Sint16 ly = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
-    if(lx < -AXIS_DEADZONE) out |= PADB_LEFT;
-    if(lx >  AXIS_DEADZONE) out |= PADB_RIGHT;
-    if(ly < -AXIS_DEADZONE) out |= PADB_UP;
-    if(ly >  AXIS_DEADZONE) out |= PADB_DOWN;
-
-    return out;
+    return SDL_GetGamepadAxis(g_pads[slot], (SDL_GamepadAxis)axis);
 }
 
 int PCFX_Win32_SDL3_QuitRequested(void)

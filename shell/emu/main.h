@@ -37,6 +37,9 @@ int PCFX_GetADPCMBuggyCodecMode(void);
 bool PCFX_GetADPCMEmulateBuggyCodec(void);
 bool PCFX_GetADPCMSuppressChannelResetClicks(void);
 #endif
+/* PC-FX controller port device: 0 = pad, 1 = mouse. */
+void PCFX_SetControllerTypePort(unsigned port, uint8_t type);
+uint8_t PCFX_GetControllerTypePort(unsigned port);
 void PCFX_SetCDSpeed(uint_fast32_t speed);
 uint_fast32_t PCFX_GetCDSpeed(void);
 void PCFX_SetSeekAudioDelay(bool enabled);
