@@ -194,6 +194,14 @@ uint32_t pcfx_wasm_get_3d_enabled(void) { return huc6273_enabled; }
 __attribute__((export_name("pcfx_wasm_set_browser_smooth")))
 void pcfx_wasm_set_browser_smooth(uint32_t enabled) { browser_smooth = enabled ? 1u : 0u; }
 
+/* Console chroma bandwidth (composite/S-Video encoder, U/V only): 1 = on (default), 0 = raw digital colour. */
+extern void KING_SetChromaFilter(bool on);
+extern bool KING_GetChromaFilter(void);
+__attribute__((export_name("pcfx_wasm_set_chroma_filter")))
+void pcfx_wasm_set_chroma_filter(uint32_t enabled) { KING_SetChromaFilter(enabled != 0); }
+__attribute__((export_name("pcfx_wasm_get_chroma_filter")))
+uint32_t pcfx_wasm_get_chroma_filter(void) { return KING_GetChromaFilter() ? 1u : 0u; }
+
 __attribute__((export_name("pcfx_wasm_set_interlace_mode")))
 void pcfx_wasm_set_interlace_mode(uint32_t mode)
 {

@@ -45,7 +45,7 @@ const DEFAULT_CONFIG = {
   keys: { ...DEFAULT_KEYS },
   keysP2: { ...DEFAULT_KEYS_P2 },
   touchGamepad: { opacity: 0.72 },
-  video: { aspect: '4:3', interlace: 'edi', smoothUpscale: false, scanlines: false, showFps: true },
+  video: { aspect: '4:3', interlace: 'edi', chromaFilter: true, smoothUpscale: false, scanlines: false, showFps: true },
   videoDefaultsRev: 2,
   audio: { adpcmBuggyMode: 'auto', adpcmSuppressClicks: true, cdSpeed: 2, seekAudioDelay: true },
   biosPatches: { shortIntro: false, english: false, autoLaunch: false },
@@ -105,6 +105,7 @@ const els = {
   aspectMode: document.getElementById('aspectMode'),
   interlaceMode: document.getElementById('interlaceMode'),
   smoothUpscale: document.getElementById('smoothUpscale'),
+  chromaFilter: document.getElementById('chromaFilter'),
   scanlines: document.getElementById('scanlines'),
   showFps: document.getElementById('showFps'),
   controllerType: document.getElementById('controllerType'),
@@ -182,6 +183,7 @@ function loadConfig() {
           // saved before that carry the old default, not a user choice.
           aspect: (saved.videoDefaultsRev ?? 0) >= 2 && ['native', '4:3', 'stretch'].includes(saved.video?.aspect) ? saved.video.aspect : DEFAULT_CONFIG.video.aspect,
           interlace: Object.hasOwn(INTERLACE_MODES, saved.video?.interlace) ? saved.video.interlace : DEFAULT_CONFIG.video.interlace,
+          chromaFilter: saved.video?.chromaFilter !== false,
           smoothUpscale: !!saved.video?.smoothUpscale,
           scanlines: !!saved.video?.scanlines,
           showFps: saved.video?.showFps !== false,
@@ -284,6 +286,7 @@ function applyWasmCoreOptions() {
   wasm.pcfx_wasm_set_seek_audio_delay?.(config.audio?.seekAudioDelay === false ? 0 : 1);
   wasm.pcfx_wasm_set_adpcm_compat?.(adpcmBuggyModeValue(), config.audio?.adpcmSuppressClicks === false ? 0 : 1);
   wasm.pcfx_wasm_set_interlace_mode?.(INTERLACE_MODES[config.video?.interlace] ?? INTERLACE_MODES.edi);
+  wasm.pcfx_wasm_set_chroma_filter?.(config.video?.chromaFilter === false ? 0 : 1);
 }
 function biosKindForSystem(system) { return system === 'pcfxga' ? 2 : 1; }
 function displaySystemName(system) { return system === 'pcfxga' ? 'PC-FXGA' : system === 'auto' ? 'Auto' : 'PC-FX'; }
@@ -308,6 +311,7 @@ function applyConfigToControls() {
   els.aspectMode.value = config.video.aspect;
   if (els.interlaceMode) els.interlaceMode.value = config.video.interlace;
   els.smoothUpscale.checked = config.video.smoothUpscale;
+  if (els.chromaFilter) els.chromaFilter.checked = config.video.chromaFilter !== false;
   els.scanlines.checked = config.video.scanlines;
   els.showFps.checked = config.video.showFps;
   if (els.controllerType) els.controllerType.value = config.controllerType === 'mouse' ? 'mouse' : 'gamepad';
@@ -1562,6 +1566,7 @@ function applyRuntimeOptions() {
   config.video.aspect = els.aspectMode.value;
   config.video.interlace = Object.hasOwn(INTERLACE_MODES, els.interlaceMode?.value) ? els.interlaceMode.value : 'edi';
   config.video.smoothUpscale = els.smoothUpscale.checked;
+  config.video.chromaFilter = els.chromaFilter ? els.chromaFilter.checked : true;
   config.video.scanlines = els.scanlines.checked;
   config.video.showFps = els.showFps.checked;
   config.controllerType = els.controllerType?.value === 'mouse' ? 'mouse' : 'gamepad';
@@ -1697,7 +1702,7 @@ function wireEvents() {
     loadingMedia = false;
   }));
 
-  for (const el of [els.enable3D, els.biosPatchShortIntro, els.biosPatchEnglish, els.biosPatchAutoLaunch, els.adpcmBuggyMode, els.adpcmSuppressClicks, els.cdSpeed, els.seekAudioDelay, els.aspectMode, els.interlaceMode, els.smoothUpscale, els.scanlines, els.showFps, els.controllerType, els.stateSlot, els.touchOpacity].filter(Boolean)) {
+  for (const el of [els.enable3D, els.biosPatchShortIntro, els.biosPatchEnglish, els.biosPatchAutoLaunch, els.adpcmBuggyMode, els.adpcmSuppressClicks, els.cdSpeed, els.seekAudioDelay, els.aspectMode, els.interlaceMode, els.chromaFilter, els.smoothUpscale, els.scanlines, els.showFps, els.controllerType, els.stateSlot, els.touchOpacity].filter(Boolean)) {
     el.addEventListener('change', applyRuntimeOptions);
   }
 
