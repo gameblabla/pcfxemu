@@ -30,7 +30,7 @@ const required = [
 ];
 for (const name of required) if (!(name in e)) throw new Error(`missing export ${name}`);
 if (e.pcfx_wasm_get_controller_type) { e.pcfx_wasm_set_controller_type(1); if (e.pcfx_wasm_get_controller_type() !== 1) throw new Error('controller type export failed'); e.pcfx_wasm_set_controller_type(0); }
-if (e.pcfx_wasm_version() !== 0x00030013) throw new Error(`unexpected ABI version 0x${e.pcfx_wasm_version().toString(16)}`);
+if (e.pcfx_wasm_version() !== 0x00030014) throw new Error(`unexpected ABI version 0x${e.pcfx_wasm_version().toString(16)}`);
 
 // Regression check for browser option ordering.  The web frontend resets the
 // heap/VFS while loading BIOS blobs; that must not discard user-selected

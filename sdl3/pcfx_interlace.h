@@ -9,9 +9,9 @@ typedef enum PCFXInterlaceMode {
     PCFX_INTERLACE_WEAVE = 0,      /* newest odd + even rows, temporal combing possible */
     PCFX_INTERLACE_BOB = 1,        /* current field, each line at its own height and repeated on the line below */
     PCFX_INTERLACE_RAW = 2,        /* current physical field, opposite rows black */
-    PCFX_INTERLACE_ADAPTIVE = 3,   /* weave static blocks; bob moving blocks */
+    PCFX_INTERLACE_ADAPTIVE = 3,   /* field-matched weave; bob tiles in real field motion */
     PCFX_INTERLACE_PAIR_LOCK = 4,  /* present only completed odd/even pairs */
-    PCFX_INTERLACE_EDI = 5         /* per-pixel motion-adaptive, edge-directed (YADIF-style, no added latency) */
+    PCFX_INTERLACE_EDI = 5         /* field-matched weave; edge-directed (YADIF-style) interpolation in real field motion */
 } PCFXInterlaceMode;
 #define PCFX_INTERLACE_MODE_COUNT 6
 
@@ -27,6 +27,9 @@ typedef struct PCFXInterlaceState {
     uint8_t *older[2];            /* the field of each parity before previous[] */
     unsigned older_mask;
     int16_t *edi_rows;            /* EDI scratch: unpacked RGB rows */
+    uint8_t *match_map;           /* field-match decision per tile */
+    unsigned match_cols, match_rows;
+    unsigned match_use_prev;      /* this output shows the previous pair (B + P) */
 } PCFXInterlaceState;
 
 const char *pcfx_interlace_mode_name(PCFXInterlaceMode mode);

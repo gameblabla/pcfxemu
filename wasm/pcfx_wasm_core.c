@@ -1,3 +1,4 @@
+#include "pcfx_game_patches.h"
 #include "pcfx_lzh.h"
 #include <stdint.h>
 #include <stddef.h>
@@ -87,7 +88,7 @@ static uint32_t fnv1a(const uint8_t *p, uint32_t n)
 }
 
 __attribute__((export_name("pcfx_wasm_version")))
-uint32_t pcfx_wasm_version(void) { return 0x00030013u; }
+uint32_t pcfx_wasm_version(void) { return 0x00030014u; }
 
 static void wasm_audio_callback(void *userdata, const int16_t *samples, uint32_t frames)
 {
@@ -327,6 +328,49 @@ void pcfx_wasm_set_bios_patches(uint32_t flags)
 
 __attribute__((export_name("pcfx_wasm_get_bios_patches")))
 uint32_t pcfx_wasm_get_bios_patches(void) { return bios_patch_flags; }
+
+/* Game patches (shell/emu/pcfx_game_patches.c): per-game RAM fixes picked by
+   the disc header.  Settings are global and survive emulator re-creation. */
+__attribute__((export_name("pcfx_wasm_game_patch_count")))
+uint32_t pcfx_wasm_game_patch_count(void) { return PCFX_GamePatchCount(); }
+
+/* field: 0 id, 1 game, 2 name, 3 description; returns a NUL-terminated string. */
+__attribute__((export_name("pcfx_wasm_game_patch_info")))
+const char *pcfx_wasm_game_patch_info(uint32_t index, uint32_t field)
+{
+    const PCFXGamePatchInfo *gp = PCFX_GamePatchGetInfo(index);
+    if(!gp) return "";
+    switch(field)
+    {
+        case 0: return gp->id;
+        case 1: return gp->game;
+        case 2: return gp->name;
+        default: return gp->description;
+    }
+}
+
+__attribute__((export_name("pcfx_wasm_set_game_patches_disabled")))
+void pcfx_wasm_set_game_patches_disabled(const char *ids) { PCFX_GamePatchSetDisabledList(ids); }
+
+__attribute__((export_name("pcfx_wasm_get_game_patches_enabled")))
+uint32_t pcfx_wasm_get_game_patches_enabled(void) { return PCFX_GamePatchGetEnabledMask(); }
+
+/* Bit n set: patch n is written into RAM right now. */
+__attribute__((export_name("pcfx_wasm_get_game_patches_applied")))
+uint32_t pcfx_wasm_get_game_patches_applied(void)
+{
+    uint32_t m = 0;
+    for(unsigned i = 0; i < PCFX_GamePatchCount() && i < 32; i++)
+        if(PCFX_GamePatchIsApplied(i)) m |= 1u << i;
+    return m;
+}
+
+__attribute__((export_name("pcfx_wasm_game_patch_loaded_game")))
+const char *pcfx_wasm_game_patch_loaded_game(void)
+{
+    const char *g = PCFX_GamePatchLoadedGame();
+    return g ? g : "";
+}
 
 __attribute__((export_name("pcfx_wasm_set_cd_speed")))
 void pcfx_wasm_set_cd_speed(uint32_t speed)

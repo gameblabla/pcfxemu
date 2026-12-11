@@ -1,4 +1,5 @@
 #include "pcfx_headless.h"
+#include "pcfx_game_patches.h"
 
 #include <ctype.h>
 #include <stdbool.h>
@@ -66,6 +67,8 @@ static void usage(const char* argv0)
         "  --state-out FILE        Save emulator state after running frames\n"
         "  --disable-3d-hardware   Disable optional HuC6273/Aurora 3D chip\n"
         "  --no-seek-audio-delay   Disable TODO-marked PC-FX SEEK/audio command delays\n"
+        "  --game-patches-off IDS  Switch off built-in game patches (comma-separated ids, or \"all\")\n"
+        "  --list-game-patches     List the built-in game patches and exit\n"
         "  --auto                  Select PC-FX or PC-FXGA from the loaded media (default for frontends)\n"
         "  --pcfxboot              Load the positional file as raw V810 code at RAM $8000 (for .bin cartridge dumps)\n"
         "  --pcfx                  Force standard PC-FX BIOS/startup path only\n"
@@ -630,6 +633,21 @@ int main(int argc, char** argv)
         else if(!strcmp(a, "--state-out")) state_out = need_arg(&i, argc, argv, a);
         else if(!strcmp(a, "--disable-3d-hardware")) disable_3d_hardware = true;
         else if(!strcmp(a, "--no-seek-audio-delay")) disable_seek_audio_delay = true;
+        else if(!strcmp(a, "--game-patches-off"))
+        {
+            const char* ids = need_arg(&i, argc, argv, a);
+            if(!strcmp(ids, "all")) PCFX_GamePatchSetEnabledMask(0);
+            else PCFX_GamePatchSetDisabledList(ids);
+        }
+        else if(!strcmp(a, "--list-game-patches"))
+        {
+            for(unsigned k = 0; k < PCFX_GamePatchCount(); k++)
+            {
+                const PCFXGamePatchInfo* gp = PCFX_GamePatchGetInfo(k);
+                printf("%s\t%s: %s\n    %s\n", gp->id, gp->game, gp->name, gp->description);
+            }
+            return 0;
+        }
         else if(!strcmp(a, "--seek-audio-delay")) disable_seek_audio_delay = false;
         else if(!strcmp(a, "--auto")) bios_mode = 2;
         else if(!strcmp(a, "--pcfx")) bios_mode = 0;

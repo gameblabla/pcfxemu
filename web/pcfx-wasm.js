@@ -49,6 +49,7 @@ const DEFAULT_CONFIG = {
   videoDefaultsRev: 2,
   audio: { adpcmBuggyMode: 'auto', adpcmSuppressClicks: true, cdSpeed: 2, seekAudioDelay: true },
   biosPatches: { shortIntro: false, english: false, autoLaunch: false },
+  gamePatchesOff: [],
   enable3D: true,
   controllerType: 'gamepad',
   stateSlot: 0,
@@ -94,6 +95,8 @@ const els = {
   runtimeResolution: document.getElementById('runtimeResolution'),
   runtimeFrame: document.getElementById('runtimeFrame'),
   runtimeMedia: document.getElementById('runtimeMedia'),
+  gamePatchList: document.getElementById('gamePatchList'),
+  gamePatchLoaded: document.getElementById('gamePatchLoaded'),
   enable3D: document.getElementById('enable3D'),
   biosPatchShortIntro: document.getElementById('biosPatchShortIntro'),
   biosPatchEnglish: document.getElementById('biosPatchEnglish'),
@@ -199,6 +202,7 @@ function loadConfig() {
           english: !!saved.biosPatches?.english,
           autoLaunch: !!saved.biosPatches?.autoLaunch,
         },
+        gamePatchesOff: Array.isArray(saved.gamePatchesOff) ? saved.gamePatchesOff.filter(id => typeof id === 'string') : [],
         enable3D: saved.enable3D !== false,
         controllerType: saved.controllerType === 'mouse' ? 'mouse' : 'gamepad',
         stateSlot: Number.isInteger(saved.stateSlot) ? saved.stateSlot : 0,
@@ -287,6 +291,7 @@ function applyWasmCoreOptions() {
   wasm.pcfx_wasm_set_adpcm_compat?.(adpcmBuggyModeValue(), config.audio?.adpcmSuppressClicks === false ? 0 : 1);
   wasm.pcfx_wasm_set_interlace_mode?.(INTERLACE_MODES[config.video?.interlace] ?? INTERLACE_MODES.edi);
   wasm.pcfx_wasm_set_chroma_filter?.(config.video?.chromaFilter === true ? 1 : 0);
+  pushGamePatchesToCore();
 }
 function biosKindForSystem(system) { return system === 'pcfxga' ? 2 : 1; }
 function displaySystemName(system) { return system === 'pcfxga' ? 'PC-FXGA' : system === 'auto' ? 'Auto' : 'PC-FX'; }
@@ -398,10 +403,87 @@ async function instantiateBackend() {
   wasm.pcfx_wasm_set_3d_enabled(config.enable3D ? 1 : 0);
   wasm.pcfx_wasm_set_browser_smooth(config.video.smoothUpscale ? 1 : 0);
   applyWasmCoreOptions();
+  buildGamePatchList();
   renderOnce();
 }
 
 function wasmU8() { return new Uint8Array(memory.buffer); }
+function wasmCString(ptr) {
+  if (!ptr) return '';
+  const m = wasmU8();
+  let e = ptr;
+  while (m[e]) e++;
+  return new TextDecoder().decode(m.subarray(ptr, e));
+}
+
+// ---- Game patches (shell/emu/pcfx_game_patches.c) ----
+// The list comes from the core; the config keeps the ids switched off, so a
+// patch added later is on by default.
+function pushGamePatchesToCore() {
+  if (!wasm?.pcfx_wasm_set_game_patches_disabled) return;
+  const bytes = new TextEncoder().encode((config.gamePatchesOff || []).join(','));
+  const ptr = wasm.pcfx_wasm_malloc(bytes.byteLength + 1);
+  if (!ptr) return;
+  const m = wasmU8();
+  m.set(bytes, ptr);
+  m[ptr + bytes.byteLength] = 0;
+  wasm.pcfx_wasm_set_game_patches_disabled(ptr);
+}
+function buildGamePatchList() {
+  const list = els.gamePatchList;
+  if (!list) return;
+  list.textContent = '';
+  const count = wasm?.pcfx_wasm_game_patch_count ? wasm.pcfx_wasm_game_patch_count() : 0;
+  if (!count) {
+    const p = document.createElement('p');
+    p.className = 'hint';
+    p.textContent = 'This core has no game patches.';
+    list.appendChild(p);
+    return;
+  }
+  for (let i = 0; i < count; i++) {
+    const id = wasmCString(wasm.pcfx_wasm_game_patch_info(i, 0));
+    const box = document.createElement('div');
+    box.className = 'game-patch';
+    const row = document.createElement('label');
+    row.className = 'check-row';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.dataset.patchId = id;
+    input.checked = !(config.gamePatchesOff || []).includes(id);
+    input.addEventListener('change', () => {
+      const off = new Set(config.gamePatchesOff || []);
+      if (input.checked) off.delete(id); else off.add(id);
+      config.gamePatchesOff = [...off];
+      saveConfig();
+      pushGamePatchesToCore();
+    });
+    const text = document.createElement('span');
+    text.textContent = `${wasmCString(wasm.pcfx_wasm_game_patch_info(i, 1))}: ${wasmCString(wasm.pcfx_wasm_game_patch_info(i, 2))}`;
+    const state = document.createElement('span');
+    state.className = 'patch-state';
+    state.dataset.patchIndex = String(i);
+    row.append(input, text, state);
+    const desc = document.createElement('p');
+    desc.className = 'hint';
+    desc.textContent = wasmCString(wasm.pcfx_wasm_game_patch_info(i, 3));
+    box.append(row, desc);
+    list.appendChild(box);
+  }
+}
+let lastGamePatchStatus = '';
+function updateGamePatchStatus() {
+  if (!wasm?.pcfx_wasm_get_game_patches_applied) return;
+  const applied = wasm.pcfx_wasm_get_game_patches_applied() >>> 0;
+  const game = wasmCString(wasm.pcfx_wasm_game_patch_loaded_game());
+  const key = `${applied}|${game}`;
+  if (key === lastGamePatchStatus) return;
+  lastGamePatchStatus = key;
+  if (els.gamePatchLoaded) els.gamePatchLoaded.textContent = game || 'no patched game';
+  els.gamePatchList?.querySelectorAll('.patch-state').forEach(el => {
+    el.textContent = (applied >>> Number(el.dataset.patchIndex)) & 1 ? 'active' : '';
+  });
+}
 
 function wasmErrorString(code) {
   if (code === undefined || code === null) return 'unknown';
@@ -1289,6 +1371,7 @@ function renderOnce() {
   els.runtimeResolution.textContent = `${w}x${h}`;
   els.runtimeFrame.textContent = String(frame);
   els.runtimeMedia.textContent = media === 0 && status >= 3 ? 'BIOS / no CD' : (MEDIA_TEXT[media] || String(media));
+  updateGamePatchStatus();
   if (els.dropHint) els.dropHint.classList.add('hidden');
 }
 

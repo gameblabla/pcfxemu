@@ -11,7 +11,8 @@ only while the core reports an interlaced 480-line mode.
 - **Bob** doubles the newest field to all output rows.
 - **Raw** displays only the newest field's scanlines and paints the other
   parity opaque black.
-- **Motion-adaptive** weaves static 8x4 field-line tiles and bobs moving tiles.
+- **Motion-adaptive** is field-matched (below); tiles in real motion between
+  fields are bobbed from the newest field.
 - **Pair-locked weave** holds the last completed odd/even image. It publishes a
   new image only after both fields arrive, and bobs the latest field until the
   first complete pair is available.
@@ -22,6 +23,22 @@ only while the core reports an interlaced 480-line mode.
   the newest field's rows along the best edge direction, clamped against the
   opposite field by the measured motion, so field-rendered games neither comb
   nor bounce by a line. The edge search scales with the 1024-clock surface.
+
+Both motion-adaptive modes are **field-matched**, as IVTC filters are. Many
+PC-FX pictures are not field-rendered: one 240-line picture is scanned out in
+both fields (N-nyuu's HuC6273 3D layer, VDC/KING layers updated per frame),
+and it may change on either field. Each output chooses one pair: the newest
+field with the field before it, or, when clearly fewer 16-dot x 8-line tiles
+comb that way, the field before it with the one before that (the newest field
+is then the first half of a new picture, and the complete previous picture
+stays one more field). Per tile, a static tile weaves exactly, a tile that
+weaves without combing in the chosen pair is woven, and only a tile that
+combs is interpolated (from the newest field, or from the pair's own base
+field). A picture change therefore shows as one clean step instead of a soft
+or half-resolution field followed by the sharp one; field-rendered motion
+still follows every field with no added latency. The comb test also catches
+fades (every row of a tile offset beyond both neighbours), while the
+staircase a weave makes of a field-repeated gradient does not count.
 
 The filters update once per newly emulated field, even if SDL redraws without
 advancing emulation. The video menu cycles through all six modes. The saved

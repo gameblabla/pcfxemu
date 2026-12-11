@@ -21,6 +21,7 @@
 #include "menu.h"
 #include "config.h"
 #include "pcfx_interlace.h"
+#include "pcfx_game_patches.h"
 #include "video_blit.h"
 #include "input_emu.h"
 #include "input_win32.h"
@@ -137,6 +138,8 @@ static const char* const g_media_exts[] = {
 #define ID_INPUT_PORT2_PAD       405
 #define ID_INPUT_PORT2_MOUSE     406
 #define ID_HELP_ABOUT            500
+#define ID_GAME_PATCH_LOADED     600
+#define ID_GAME_PATCH_BASE       610   /* + patch index */
 
 #define ID_MAP_BASE              1000
 #define ID_MAP_OK                2000
@@ -169,6 +172,7 @@ static HMENU g_menu;
 static HMENU g_window_menu;
 static HMENU g_state_menu;
 static HMENU g_bios_patch_menu;
+static HMENU g_game_patch_menu;
 static HMENU g_audio_menu;
 static HMENU g_adpcm_buggy_menu;
 static HMENU g_interlace_menu;
@@ -514,6 +518,7 @@ static void save_config(void)
     WritePrivateProfileStringA("System", "HuC6273", tmp, g_ini_path);
     snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)g_bios_patch_flags);
     WritePrivateProfileStringA("System", "BIOSPatches", tmp, g_ini_path);
+    WritePrivateProfileStringA("GamePatches", "Disabled", PCFX_GamePatchGetDisabledList(), g_ini_path);
     snprintf(tmp, sizeof(tmp), "%d", g_save_slot);
     WritePrivateProfileStringA("State", "Slot", tmp, g_ini_path);
     snprintf(tmp, sizeof(tmp), "%d", option.type_controller);
@@ -629,6 +634,11 @@ static void load_config(void)
     g_bios_patch_flags = (uint32_t)read_ini_int_range("System", "BIOSPatches", 0, 0,
         (int)(PCFX_BIOS_PATCH_SHORTINTRO | PCFX_BIOS_PATCH_ENGLISH | PCFX_BIOS_PATCH_AUTOLAUNCH));
     g_bios_patch_flags &= (PCFX_BIOS_PATCH_SHORTINTRO | PCFX_BIOS_PATCH_ENGLISH | PCFX_BIOS_PATCH_AUTOLAUNCH);
+    {
+        char disabled[1024];
+        GetPrivateProfileStringA("GamePatches", "Disabled", "", disabled, sizeof(disabled), g_ini_path);
+        PCFX_GamePatchSetDisabledList(disabled);
+    }
     g_save_slot = read_ini_int_range("State", "Slot", 0, 0, 9);
     option.type_controller = (uint8_t)(read_ini_int_range("Input", "Port1Device", 0, 0, 1) ? 1 : 0);
     g_port2_device = read_ini_int_range("Input", "Port2Device", 0, 0, 1) ? 1 : 0;
@@ -784,6 +794,23 @@ static void apply_core_options(void)
 #endif
 }
 
+static void update_game_patch_menu(void)
+{
+    if(!g_game_patch_menu)
+        return;
+    const char *game = PCFX_GamePatchLoadedGame();
+    char text[256];
+    snprintf(text, sizeof(text), "Loaded game: %s", game ? game : "no patched game");
+    ModifyMenuA(g_game_patch_menu, ID_GAME_PATCH_LOADED, MF_BYCOMMAND | MF_STRING | MF_GRAYED, ID_GAME_PATCH_LOADED, text);
+    for(unsigned k = 0; k < PCFX_GamePatchCount(); k++)
+    {
+        const PCFXGamePatchInfo *gp = PCFX_GamePatchGetInfo(k);
+        snprintf(text, sizeof(text), "%s: %s%s", gp->game, gp->name, PCFX_GamePatchIsApplied(k) ? "  (active)" : "");
+        ModifyMenuA(g_game_patch_menu, ID_GAME_PATCH_BASE + k, MF_BYCOMMAND | MF_STRING, ID_GAME_PATCH_BASE + k, text);
+        CheckMenuItem(g_game_patch_menu, ID_GAME_PATCH_BASE + k, MF_BYCOMMAND | (PCFX_GamePatchGetEnabled(k) ? MF_CHECKED : MF_UNCHECKED));
+    }
+}
+
 static void update_menu_checks(void)
 {
     int scale, mode, smooth;
@@ -798,6 +825,7 @@ static void update_menu_checks(void)
         CheckMenuItem(g_bios_patch_menu, ID_SYSTEM_PATCH_ENGLISH, MF_BYCOMMAND | ((g_bios_patch_flags & PCFX_BIOS_PATCH_ENGLISH) ? MF_CHECKED : MF_UNCHECKED));
         CheckMenuItem(g_bios_patch_menu, ID_SYSTEM_PATCH_AUTOLAUNCH, MF_BYCOMMAND | ((g_bios_patch_flags & PCFX_BIOS_PATCH_AUTOLAUNCH) ? MF_CHECKED : MF_UNCHECKED));
     }
+    update_game_patch_menu();
     if(g_state_menu)
     {
         char slot_text[64];
@@ -1040,9 +1068,9 @@ static HMENU build_menu(void)
     AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_WEAVE, "&Weave (both fields)");
     AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_BOB, "&Bob (latest field)");
     AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_RAW, "&Raw interlace (scanlines)");
-    AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_ADAPTIVE, "&Motion-adaptive");
+    AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_ADAPTIVE, "&Motion-adaptive (field-matched)");
     AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_PAIR, "&Pair-locked weave");
-    AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_EDI, "&Edge-directed (EDI)");
+    AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_EDI, "&Edge-directed (EDI, field-matched)");
     AppendMenuA(video, MF_POPUP, (UINT_PTR)interlace, "480i &deinterlacer");
 
 #if defined(PCFX_WIN32_HAVE_D3D11)
@@ -1095,12 +1123,27 @@ static HMENU build_menu(void)
 
     AppendMenuA(help, MF_STRING, ID_HELP_ABOUT, "&About");
 
+    /* Game patches: small per-game fixes written into console RAM (the
+       emulated hardware is unchanged), identified from the disc header. */
+    HMENU game_patches = CreatePopupMenu();
+    g_game_patch_menu = game_patches;
+    AppendMenuA(game_patches, MF_STRING | MF_GRAYED, ID_GAME_PATCH_LOADED, "Loaded game: none");
+    AppendMenuA(game_patches, MF_SEPARATOR, 0, NULL);
+    for(unsigned k = 0; k < PCFX_GamePatchCount(); k++)
+    {
+        const PCFXGamePatchInfo *gp = PCFX_GamePatchGetInfo(k);
+        char text[256];
+        snprintf(text, sizeof(text), "%s: %s", gp->game, gp->name);
+        AppendMenuA(game_patches, MF_STRING, ID_GAME_PATCH_BASE + k, text);
+    }
+
     AppendMenuA(menu, MF_POPUP, (UINT_PTR)file, "&File");
     AppendMenuA(menu, MF_POPUP, (UINT_PTR)system, "&System");
     AppendMenuA(menu, MF_POPUP, (UINT_PTR)state, "S&tate");
     AppendMenuA(menu, MF_POPUP, (UINT_PTR)video, "&Video");
     AppendMenuA(menu, MF_POPUP, (UINT_PTR)audio, "&Audio");
     AppendMenuA(menu, MF_POPUP, (UINT_PTR)input, "&Input");
+    AppendMenuA(menu, MF_POPUP, (UINT_PTR)game_patches, "&Patches");
     AppendMenuA(menu, MF_POPUP, (UINT_PTR)help, "&Help");
     return menu;
 }
@@ -2555,6 +2598,15 @@ static void handle_command(HWND hwnd, int id)
         case ID_HELP_ABOUT:
             show_about(hwnd);
             break;
+        default:
+            if(id >= ID_GAME_PATCH_BASE && id < ID_GAME_PATCH_BASE + (int)PCFX_GamePatchCount())
+            {
+                const unsigned k = (unsigned)(id - ID_GAME_PATCH_BASE);
+                PCFX_GamePatchSetEnabled(k, !PCFX_GamePatchGetEnabled(k));
+                update_menu_checks();
+                save_config();
+            }
+            break;
     }
 }
 
@@ -2945,6 +2997,10 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case WM_COMMAND:
             handle_command(hwnd, LOWORD(wp));
             return 0;
+        case WM_INITMENUPOPUP:
+            if((HMENU)wp == g_game_patch_menu)
+                update_game_patch_menu();
+            break;
         case WM_ACTIVATEAPP:
             g_window_active = wp ? 1 : 0;
             update_audio_mute_state();

@@ -42,6 +42,7 @@
 #endif
 #include "mednafen/cdrom/scsicd.h"
 #include "mednafen/cdrom/cdromif.h"
+#include "pcfx_game_patches.h"
 #include "mednafen/md5.h"
 #include "mednafen/clamp.h"
 #include "mednafen/state_helpers.h"
@@ -1271,6 +1272,7 @@ static int LoadCD(CDIFList *CDInterfaces)
  cdifs = CDInterfaces;
 
  DoMD5CDVoodoo(CDInterfaces);
+ PCFX_GamePatchIdentifyDiscs(CDInterfaces->items, CDInterfaces->count);
 
  if(!LoadCommon(CDInterfaces))
   return(0);
@@ -2134,6 +2136,7 @@ static bool HuEXE_LoadSegments(const uint8* data, size_t size, uint32* start_pc)
 
 static int LoadHuEXE(const char* name)
 {
+ PCFX_GamePatchForget();
  PCFX_PathDirname(name, HuEXEBaseDir, sizeof(HuEXEBaseDir));
  EmuFlags = CDGE_FLAG_FXGA;
 #ifdef HAVE_HUC6273
@@ -2196,6 +2199,7 @@ static int LoadHuEXE(const char* name)
  * state before entering the image. */
 static int LoadPCFXBoot(const char* name)
 {
+ PCFX_GamePatchForget();
  struct MDFNFILE *BootFile = file_open(name);
  if(!BootFile)
   return 0;
@@ -2331,6 +2335,7 @@ int PCFX_SwapCD(const char *path)
 
 static uint8_t MDFNI_LoadBIOSOnly(void)
 {
+ PCFX_GamePatchForget();
  HuEXEBaseDir[0] = 0;
  EmuFlags = PCFX_SystemModeForcesFXGA() ? CDGE_FLAG_FXGA : 0;
 #ifdef HAVE_HUC6273
@@ -2499,6 +2504,9 @@ void Emulation_Run()
    PCFX_Win32_SetFullWidth(WantHuC6273 ? 1 : 0);
 #endif
    PCFX_ServicePendingHuEXEUpload();
+   /* Game patches: code/data fixes in console RAM, applied once their
+      original bytes are present (see pcfx_game_patches.c). */
+   PCFX_GamePatchService(RAM, RAM ? 0x200000 : 0);
 	EmulateSpecStruct spec = {0};
 	static int16_t sound_buf[0x10000];
 	static int32 rects[FB_MAX_HEIGHT];

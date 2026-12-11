@@ -20,6 +20,7 @@
 #include "mednafen/cdrom/cdromif.h"
 #include "video_blit.h"
 #include "pcfx_interlace.h"
+#include "pcfx_game_patches.h"
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
@@ -56,11 +57,12 @@ enum MenuTab
     MENU_TAB_AUDIO,
     MENU_TAB_STATES,
     MENU_TAB_CONTROLS,
+    MENU_TAB_PATCHES,
     MENU_TAB_COUNT
 };
 
 static const char* const k_menu_tabs[MENU_TAB_COUNT] = {
-    "Media", "System", "Video", "Audio", "States", "Controls"
+    "Media", "System", "Video", "Audio", "States", "Controls", "Patches"
 };
 
 
@@ -591,6 +593,8 @@ static void load_sdl3_config(struct App* app, const char* home_dir)
             app->adpcm_buggy_codec_mode = parse_int_clamped(val, app->adpcm_buggy_codec_mode, PCFX_ADPCM_BUGGY_AUTO, PCFX_ADPCM_BUGGY_ON);
         else if(!strcmp(key, "bios_patch_flags"))
             app->bios_patch_flags = parse_u32_value(val, app->bios_patch_flags);
+        else if(!strcmp(key, "game_patches_off"))
+            PCFX_GamePatchSetDisabledList(val);
         else if(sscanf(key, "p1_key_%d", &idx) == 1 && idx >= 0 && idx < (int)ARRAY_SIZE(k_bindings))
             app->keymap[0][idx] = (SDL_Scancode)parse_int_clamped(val, app->keymap[0][idx], 0, SDL_SCANCODE_COUNT - 1);
         else if(sscanf(key, "p2_key_%d", &idx) == 1 && idx >= 0 && idx < (int)ARRAY_SIZE(k_bindings))
@@ -637,6 +641,7 @@ static bool save_sdl3_config(const struct App* app, const char* home_dir)
     fprintf(fp, "adpcm_buggy_codec_mode=%d\n", app->adpcm_buggy_codec_mode);
     fprintf(fp, "adpcm_suppress_reset_clicks=%d\n", app->adpcm_suppress_reset_clicks ? 1 : 0);
     fprintf(fp, "bios_patch_flags=0x%08x\n", app->bios_patch_flags);
+    fprintf(fp, "game_patches_off=%s\n", PCFX_GamePatchGetDisabledList());
     for(i = 0; i < ARRAY_SIZE(k_bindings); i++)
         fprintf(fp, "p1_key_%02zu=%d\n", i, (int)app->keymap[0][i]);
     for(i = 0; i < ARRAY_SIZE(k_bindings); i++)
@@ -1675,6 +1680,7 @@ static int menu_item_count(const struct App* app, int tab)
         case MENU_TAB_AUDIO: return 4;
         case MENU_TAB_STATES: return 5;
         case MENU_TAB_CONTROLS: return 11;
+        case MENU_TAB_PATCHES: return 1 + (int)PCFX_GamePatchCount();
         default: return 0;
     }
 }
@@ -1805,6 +1811,25 @@ static void menu_item_label(const struct App* app, int tab, int index, char* out
                 case 8: label = "Mouse mode: click game window to capture, Esc releases"; break;
                 case 9: label = "Menu mouse: click tabs and rows"; break;
                 case 10: label = "Hotkeys: F5 save, F7 load, F11 fullscreen, F12 swap"; break;
+            }
+            break;
+        case MENU_TAB_PATCHES:
+            if(index == 0)
+            {
+                const char *game = PCFX_GamePatchLoadedGame();
+                snprintf(out, out_size, "Game patches (RAM fixes, core unchanged). Loaded: %s", game ? game : "no patched game");
+                return;
+            }
+            else
+            {
+                const unsigned k = (unsigned)index - 1u;
+                const PCFXGamePatchInfo *gp = PCFX_GamePatchGetInfo(k);
+                if(gp)
+                {
+                    snprintf(out, out_size, "[%s] %s: %s%s", PCFX_GamePatchGetEnabled(k) ? "on" : "off", gp->game, gp->name,
+                             PCFX_GamePatchIsApplied(k) ? "  (active)" : "");
+                    return;
+                }
             }
             break;
     }
@@ -2063,6 +2088,19 @@ static void activate_menu_item(struct App* app)
                     app->state_slot = (app->state_slot + 9) % 10;
                     set_message(app, "State slot %d", app->state_slot);
                     break;
+            }
+            break;
+        case MENU_TAB_PATCHES:
+            if(idx >= 1)
+            {
+                const unsigned k = (unsigned)idx - 1u;
+                const PCFXGamePatchInfo *gp = PCFX_GamePatchGetInfo(k);
+                if(gp)
+                {
+                    PCFX_GamePatchSetEnabled(k, !PCFX_GamePatchGetEnabled(k));
+                    set_message(app, "%s %s. %s Reset the game to apply fully.", gp->name,
+                                PCFX_GamePatchGetEnabled(k) ? "on" : "off", gp->description);
+                }
             }
             break;
         case MENU_TAB_CONTROLS:
