@@ -32,6 +32,9 @@
 #include "resource.h"
 #include "mednafen/cdrom/cdromif.h"
 
+void KING_SetChromaFilter(bool on);
+bool KING_GetChromaFilter(void);
+
 #ifndef ARRAY_SIZE
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 #endif
@@ -108,6 +111,7 @@ static const char* const g_media_exts[] = {
 #define ID_VIDEO_INTERLACE_ADAPTIVE 323
 #define ID_VIDEO_INTERLACE_PAIR  324
 #define ID_VIDEO_INTERLACE_EDI   325
+#define ID_VIDEO_CHROMA_FILTER   326
 #define ID_AUDIO_WAVEOUT         350
 #define ID_AUDIO_WASAPI_SHARED   351
 #define ID_AUDIO_WASAPI_EXCLUSIVE 352
@@ -550,6 +554,8 @@ static void save_config(void)
     snprintf(tmp, sizeof(tmp), "%d", g_fullscreen); WritePrivateProfileStringA("Video", "Fullscreen", tmp, g_ini_path);
     snprintf(tmp, sizeof(tmp), "%d", PCFX_Win32_GetInterlaceMode());
     WritePrivateProfileStringA("Video", "InterlaceMode", tmp, g_ini_path);
+    snprintf(tmp, sizeof(tmp), "%d", KING_GetChromaFilter() ? 1 : 0);
+    WritePrivateProfileStringA("Video", "ChromaFilter", tmp, g_ini_path);
 
     for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
     {
@@ -690,6 +696,7 @@ static void load_config(void)
 #endif
     PCFX_Win32_SetInterlaceMode(read_ini_int_range("Video", "InterlaceMode", PCFX_INTERLACE_EDI,
                                                   0, PCFX_INTERLACE_MODE_COUNT - 1));
+    KING_SetChromaFilter(read_ini_int_range("Video", "ChromaFilter", 1, 0, 1) != 0);
 
     for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
     {
@@ -810,6 +817,7 @@ static void update_menu_checks(void)
                        mode == PCFX_WIN32_SCALE_INTEGER ? ID_VIDEO_INTEGER : ID_VIDEO_MODE_FIXED,
                        MF_BYCOMMAND);
     CheckMenuItem(g_menu, ID_VIDEO_SMOOTH, MF_BYCOMMAND | (smooth ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(g_menu, ID_VIDEO_CHROMA_FILTER, MF_BYCOMMAND | (KING_GetChromaFilter() ? MF_CHECKED : MF_UNCHECKED));
 #if defined(PCFX_WIN32_HAVE_D3D11)
     CheckMenuRadioItem(g_menu, ID_VIDEO_BACKEND_D3D11, ID_VIDEO_BACKEND_GDI,
                        PCFX_Win32_GetVideoBackend() == PCFX_WIN32_VIDEO_GDI ? ID_VIDEO_BACKEND_GDI : ID_VIDEO_BACKEND_D3D11,
@@ -1022,6 +1030,7 @@ static HMENU build_menu(void)
     AppendMenuA(video, MF_STRING, ID_VIDEO_KEEP_ASPECT, "Keep &aspect ratio");
     AppendMenuA(video, MF_STRING, ID_VIDEO_INTEGER, "&Integer scale to window");
     AppendMenuA(video, MF_STRING, ID_VIDEO_SMOOTH, "&Smooth stretch/filtering");
+    AppendMenuA(video, MF_STRING, ID_VIDEO_CHROMA_FILTER, "&Console chroma bandwidth (as a real PC-FX)");
     AppendMenuA(video, MF_SEPARATOR, 0, NULL);
 
     HMENU interlace = CreatePopupMenu();
@@ -2402,6 +2411,11 @@ static void handle_command(HWND hwnd, int id)
             break;
         case ID_VIDEO_SMOOTH:
             toggle_smooth_stretch();
+            break;
+        case ID_VIDEO_CHROMA_FILTER:
+            KING_SetChromaFilter(!KING_GetChromaFilter());
+            update_menu_checks();
+            save_config();
             break;
 #if defined(PCFX_WIN32_HAVE_D3D11)
         case ID_VIDEO_BACKEND_D3D11:

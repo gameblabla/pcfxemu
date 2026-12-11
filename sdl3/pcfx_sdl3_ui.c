@@ -234,6 +234,7 @@ struct App
     int aspect; /* 0=4:3, 1=integer sharp, 2=stretch */
     int width_mode;
     int analog_mode;
+    int chroma_filter; /* console chroma bandwidth in the core, U/V only */
     int vdc_phase;
     int state_slot;
     int controller_type[2]; /* per port: 0=gamepad, 1=mouse */
@@ -570,6 +571,8 @@ static void load_sdl3_config(struct App* app, const char* home_dir)
             app->width_mode = parse_int_clamped(val, app->width_mode, PCFX_OUTPUT_AUTO, PCFX_OUTPUT_CLOCK);
         else if(!strcmp(key, "analog_mode"))
             app->analog_mode = parse_int_clamped(val, app->analog_mode, 0, 2);
+        else if(!strcmp(key, "chroma_filter"))
+            app->chroma_filter = parse_int_clamped(val, app->chroma_filter, 0, 1);
         else if(!strcmp(key, "vdc_phase"))
             app->vdc_phase = parse_int_clamped(val, app->vdc_phase, -64, 64);
         else if(!strcmp(key, "state_slot"))
@@ -624,6 +627,7 @@ static bool save_sdl3_config(const struct App* app, const char* home_dir)
     fprintf(fp, "aspect=%d\n", app->aspect);
     fprintf(fp, "horizontal_width=%d\n", app->width_mode);
     fprintf(fp, "analog_mode=%d\n", app->analog_mode);
+    fprintf(fp, "chroma_filter=%d\n", app->chroma_filter);
     fprintf(fp, "vdc_phase=%d\n", app->vdc_phase);
     fprintf(fp, "state_slot=%d\n", app->state_slot);
     fprintf(fp, "controller_type_p1=%d\n", app->controller_type[0]);
@@ -1394,6 +1398,7 @@ static bool recreate_emulator_for_path(struct App* app, const char* selected_pat
     }
     pcfx_headless_set_horizontal_width_mode(app->emu, app->width_mode);
     pcfx_headless_set_analog_mode(app->emu, app->analog_mode);
+    pcfx_headless_set_chroma_filter(app->emu, app->chroma_filter);
     pcfx_headless_set_vdc_phase(app->emu, app->vdc_phase);
     pcfx_headless_set_audio_callback(app->emu, audio_cb, app->audio_stream);
     apply_all_controller_types(app);
@@ -1665,7 +1670,7 @@ static int menu_item_count(const struct App* app, int tab)
         case MENU_TAB_MEDIA: return (int)ARRAY_SIZE(k_media_actions);
 #endif
         case MENU_TAB_SYSTEM: return 9;
-        case MENU_TAB_VIDEO: return 8;
+        case MENU_TAB_VIDEO: return 9;
         case MENU_TAB_AUDIO: return 4;
         case MENU_TAB_STATES: return 5;
         case MENU_TAB_CONTROLS: return 11;
@@ -1763,6 +1768,7 @@ static void menu_item_label(const struct App* app, int tab, int index, char* out
                 case 5: snprintf(out, out_size, "Horizontal output: %s", app->width_mode == PCFX_OUTPUT_AUTO ? "Auto native / mixed clocks" : (app->width_mode == PCFX_OUTPUT_DOTS ? "Physical dots" : "1024 mixer clocks")); return;
                 case 6: snprintf(out, out_size, "Analog filter: %s", app->analog_mode == 0 ? "off" : (app->analog_mode == 1 ? "component estimate" : "S-Video estimate")); return;
                 case 7: snprintf(out, out_size, "VDC HSYNC phase: %d ticks (console: 18)", app->vdc_phase); return;
+                case 8: snprintf(out, out_size, "Console chroma bandwidth: %s", app->chroma_filter ? "on (as a real PC-FX)" : "off (raw digital colour)"); return;
             }
             break;
         case MENU_TAB_AUDIO:
@@ -2005,6 +2011,11 @@ static void activate_menu_item(struct App* app)
                     app->vdc_phase = app->vdc_phase < 24 ? app->vdc_phase + 1 : 12;
                     pcfx_headless_set_vdc_phase(app->emu, app->vdc_phase);
                     set_message(app, "VDC HSYNC phase: %d ticks", app->vdc_phase);
+                    break;
+                case 8:
+                    app->chroma_filter = !app->chroma_filter;
+                    pcfx_headless_set_chroma_filter(app->emu, app->chroma_filter);
+                    set_message(app, "Console chroma bandwidth: %s", app->chroma_filter ? "on" : "off");
                     break;
             }
             break;
@@ -2512,7 +2523,7 @@ static void handle_event(struct App* app, const SDL_Event* e)
 static void print_usage(const char* argv0)
 {
     fprintf(stderr,
-            "Usage: %s [--bios-dir DIR|BIOS] [--save-dir DIR] [--disable-3d-hardware|--enable-3d-hardware] [--auto] [--pcfx] [--pcfxga] [--fullscreen|--windowed] [--integer-scale|--native-aspect] [--horizontal auto|dots|clock] [--analog off|component|svideo] [--vdc-phase -64..64] [--stretch] [--nearest|--linear] [--scanlines|--no-scanlines] [--weave|--bob|--raw-interlace|--motion-adaptive|--pair-locked|--edi] [--mouse|--gamepad] [--mouse-p2|--gamepad-p2] [--cd-speed N] [--seek-audio-delay|--no-seek-audio-delay] [--adpcm-buggy=auto|off|on] [--bios-patches LIST]"
+            "Usage: %s [--bios-dir DIR|BIOS] [--save-dir DIR] [--disable-3d-hardware|--enable-3d-hardware] [--auto] [--pcfx] [--pcfxga] [--fullscreen|--windowed] [--integer-scale|--native-aspect] [--horizontal auto|dots|clock] [--analog off|component|svideo] [--chroma-filter on|off] [--vdc-phase -64..64] [--stretch] [--nearest|--linear] [--scanlines|--no-scanlines] [--weave|--bob|--raw-interlace|--motion-adaptive|--pair-locked|--edi] [--mouse|--gamepad] [--mouse-p2|--gamepad-p2] [--cd-speed N] [--seek-audio-delay|--no-seek-audio-delay] [--adpcm-buggy=auto|off|on] [--bios-patches LIST]"
 #ifdef PCFX_ENABLE_PHYSICAL_CD
             " [--physical-cd[=DEVICE]|--cdrom [INDEX]]"
 #endif
@@ -2570,6 +2581,7 @@ int main(int argc, char** argv)
     app.aspect = 0;
     app.width_mode = PCFX_OUTPUT_AUTO;
     app.analog_mode = 0;
+    app.chroma_filter = 1;
     app.vdc_phase = 18;
     app.adpcm_buggy_codec_mode = PCFX_ADPCM_BUGGY_AUTO;
     app.adpcm_suppress_reset_clicks = true;
@@ -2627,6 +2639,13 @@ int main(int argc, char** argv)
             else if(!strcmp(v, "component")) app.analog_mode = 1;
             else if(!strcmp(v, "svideo")) app.analog_mode = 2;
             else { fprintf(stderr, "Unknown --analog mode: %s\n", v); return 2; }
+        }
+        else if(!strcmp(argv[i], "--chroma-filter") && i + 1 < argc)
+        {
+            const char* v = argv[++i];
+            if(!strcmp(v, "on")) app.chroma_filter = 1;
+            else if(!strcmp(v, "off")) app.chroma_filter = 0;
+            else { fprintf(stderr, "Unknown --chroma-filter mode: %s\n", v); return 2; }
         }
         else if(!strcmp(argv[i], "--vdc-phase") && i + 1 < argc)
         {
@@ -2869,6 +2888,7 @@ int main(int argc, char** argv)
     }
     pcfx_headless_set_horizontal_width_mode(app.emu, app.width_mode);
     pcfx_headless_set_analog_mode(app.emu, app.analog_mode);
+    pcfx_headless_set_chroma_filter(app.emu, app.chroma_filter);
     pcfx_headless_set_vdc_phase(app.emu, app.vdc_phase);
     pcfx_headless_set_audio_callback(app.emu, audio_cb, app.audio_stream);
     apply_all_controller_types(&app);

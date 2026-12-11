@@ -37,6 +37,8 @@ int pcfx_headless_video_get_analog_mode(void);
 int pcfx_headless_video_field_half_line_offset(void);
 void KING_SetVDCHSyncPhase(int ticks);
 int KING_GetVDCHSyncPhase(void);
+void KING_SetChromaFilter(bool on);
+bool KING_GetChromaFilter(void);
 const void* pcfx_headless_video_raw_pixels(int* width, int* height, int* pitch_pixels);
 
 extern void Emu_Init(void);
@@ -505,6 +507,17 @@ void pcfx_headless_set_analog_mode(PCFX_Headless* emu, int mode)
 {
     (void)emu;
     pcfx_headless_video_set_analog_mode(mode);
+}
+void pcfx_headless_set_chroma_filter(PCFX_Headless* emu, int on)
+{
+    (void)emu;
+    KING_SetChromaFilter(on != 0);
+    pcfx_headless_video_set_analog_mode(pcfx_headless_video_get_analog_mode());
+}
+int pcfx_headless_get_chroma_filter(PCFX_Headless* emu)
+{
+    (void)emu;
+    return KING_GetChromaFilter() ? 1 : 0;
 }
 int pcfx_headless_get_analog_mode(PCFX_Headless* emu)
 {

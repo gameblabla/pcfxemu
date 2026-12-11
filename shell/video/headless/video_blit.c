@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include <stdbool.h>
 #include <string.h>
 #include <stdlib.h>
 #include "video_blit.h"
@@ -172,9 +173,13 @@ static MDFN_Pixel analog_pack(int r, int g, int b)
     return MAKECOLOR(r,g,b,255);
 #endif
 }
+extern bool KING_GetChromaFilter(void);
 static void analog_filter_rows(const MDFN_Pixel* src, MDFN_Pixel* dest,
                                int w, int h, int pitch, int mode)
 {
+    /* The core already band-limits chroma as the console's encoder does
+       (KING_GetChromaFilter): filter luma only then, not chroma twice. */
+    static const int c_none[] = {1};
     /* Normalised symmetric integer kernels; zero phase to avoid shifting
        measured TETSU edge positions. Component has wider bandwidth. */
     static const int y_comp[] = {1,14,1};
@@ -182,9 +187,10 @@ static void analog_filter_rows(const MDFN_Pixel* src, MDFN_Pixel* dest,
     static const int y_svid[] = {1,6,1};
     static const int c_svid[] = {1,6,15,20,15,6,1};
     const int* yw = mode == 1 ? y_comp : y_svid;
-    const int* cw = mode == 1 ? c_comp : c_svid;
-    const int yn = 3, cn = mode == 1 ? 3 : 7;
-    const int yd = mode == 1 ? 16 : 8, cd = mode == 1 ? 8 : 64;
+    const bool core_chroma = KING_GetChromaFilter();
+    const int* cw = core_chroma ? c_none : (mode == 1 ? c_comp : c_svid);
+    const int yn = 3, cn = core_chroma ? 1 : (mode == 1 ? 3 : 7);
+    const int yd = mode == 1 ? 16 : 8, cd = core_chroma ? 1 : (mode == 1 ? 8 : 64);
     for(int row=0;row<h;row++)
     {
         const MDFN_Pixel* line = src + row*pitch;

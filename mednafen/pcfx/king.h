@@ -43,6 +43,8 @@ uint8 KING_RB_Fetch(void);
 int KING_RB_Peek(void);
 MDFN_Pixel FXVCE_GetPaletteNative(uint16 index);
 void KING_SetLayerEnableMask(uint64 mask);
+void KING_SetChromaFilter(bool on);
+bool KING_GetChromaFilter(void);
 int KING_StateAction(StateMem *sm, int load, int data_only);
 void KING_NotifyOfBPE(bool read, bool write);
 void KING_SetLogFunc(void (*logfunc)(const char *, const char *, ...));

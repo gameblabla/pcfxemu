@@ -1,4 +1,4 @@
-/* Unit tests for documented DAC input levels and analog-YUV RGB presentation.
+/* Unit tests for documented DAC input levels and BT.601 RGB presentation.
  * No claim about unmeasured PCB, encoder or CRT transfer functions. */
 #include <assert.h>
 #include <stdio.h>

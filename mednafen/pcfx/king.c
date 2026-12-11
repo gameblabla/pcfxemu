@@ -5258,6 +5258,94 @@ static void MixVDC(void)
    Rightmost half-dot is masked, as described in the manual.
    This is deliberately downstream of compositing and upstream of frontend
    downsampling, so the 1024-clock mixed waveform is preserved up to here. */
+/* Chroma bandwidth of the console's video output (optional, on by default).
+ * The PC-FX has only composite and S-Video outputs: its NTSC encoder modulates U and V onto the colour subcarrier, which
+ * carries about 1 MHz, against a 5.37 MHz dot clock.  Luma passes at full bandwidth.  So a single dot of colour never
+ * reaches the screen as such: Team Innocent's asteroid (a 256-colour BG whose grey ramp carries U/V nibbles 7..9) shows
+ * lavender and olive dots in a raw digital picture, and none on a console capture (issues/, 2026-12-11).  This stage
+ * low-passes U and V of the finished line (after RAINBOW, KING, VDC and HuC6273 are mixed: all go through the same DAC
+ * and encoder) with a Gaussian of sigma 1.22 dots at 5.37 MHz (-3 dB at about 0.83 MHz), scaled to the line's output
+ * width, and leaves luma alone.  The bandwidth is the S-Video estimate the presentation filter already used, not a
+ * measured transfer function.  KING_SetChromaFilter(false) or PCFX_CHROMA_FILTER=0 gives the raw digital picture. */
+static int ChromaFilterOn = -1;
+
+void KING_SetChromaFilter(bool on)
+{
+ ChromaFilterOn = on ? 1 : 0;
+}
+
+bool KING_GetChromaFilter(void)
+{
+ if(ChromaFilterOn < 0)
+ {
+  const char *e = getenv("PCFX_CHROMA_FILTER");
+  ChromaFilterOn = (e && e[0] == '0') ? 0 : 1;
+ }
+ return ChromaFilterOn != 0;
+}
+
+#ifndef YUV_YCBCR
+static void VCE_ChromaLowpass(MDFN_Pixel *line, unsigned width)
+{
+ enum { MAXR = 16, WSHIFT = 12 };
+ static unsigned kw_width = 0;
+ static int kr;
+ static int32 kw[MAXR + 1];
+ int16 ys[1024], us[1024 + 2 * MAXR], vs[1024 + 2 * MAXR];
+ bool chroma = false;
+
+ if(width < 2 || width > 1024)
+  return;
+ if(kw_width != width)
+ {
+  const double sigma = 1.22 * (double)width / 256.0;
+  double w[MAXR + 1], sum = 0;
+  kr = (int)ceil(3.0 * sigma);
+  if(kr > MAXR) kr = MAXR;
+  for(int k = 0; k <= kr; k++) { w[k] = exp(-0.5 * k * k / (sigma * sigma)); sum += k ? 2 * w[k] : w[k]; }
+  int32 isum = 0;
+  for(int k = 1; k <= kr; k++) { kw[k] = (int32)lrint(w[k] / sum * (1 << WSHIFT)); isum += 2 * kw[k]; }
+  kw[0] = (1 << WSHIFT) - isum;
+  kw_width = width;
+ }
+ for(unsigned x = 0; x < width; x++)
+ {
+  const MDFN_Pixel p = line[x];
+  int r, g, b;
+#if defined(MDFN_PIXEL_FORMAT_RGB565)
+  r = (((p >> 11) & 31) * 255 + 15) / 31; g = (((p >> 5) & 63) * 255 + 31) / 63; b = ((p & 31) * 255 + 15) / 31;
+#elif defined(MDFN_PIXEL_FORMAT_RGB555)
+  r = (((p >> 10) & 31) * 255 + 15) / 31; g = (((p >> 5) & 31) * 255 + 15) / 31; b = ((p & 31) * 255 + 15) / 31;
+#else
+  r = (p >> RED_SHIFT) & 255; g = (p >> GREEN_SHIFT) & 255; b = (p >> BLUE_SHIFT) & 255;
+#endif
+  const int y = (77 * r + 150 * g + 29 * b + 128) >> 8;
+  ys[x] = (int16)y;
+  us[x + MAXR] = (int16)(b - y);
+  vs[x + MAXR] = (int16)(r - y);
+  chroma |= (r != g) || (g != b);
+ }
+ if(!chroma)
+  return;
+ for(int k = 1; k <= MAXR; k++)	/* edges: hold the end dots */
+ {
+  us[MAXR - k] = us[MAXR]; vs[MAXR - k] = vs[MAXR];
+  us[MAXR + width - 1 + k] = us[MAXR + width - 1]; vs[MAXR + width - 1 + k] = vs[MAXR + width - 1];
+ }
+ for(unsigned x = 0; x < width; x++)
+ {
+  const int16 *uc = &us[x + MAXR], *vc = &vs[x + MAXR];
+  int32 su = kw[0] * uc[0], sv = kw[0] * vc[0];
+  for(int k = 1; k <= kr; k++) { su += kw[k] * (uc[k] + uc[-k]); sv += kw[k] * (vc[k] + vc[-k]); }
+  const int y = ys[x];
+  const int b = y + ((su + (1 << (WSHIFT - 1))) >> WSHIFT);
+  const int r = y + ((sv + (1 << (WSHIFT - 1))) >> WSHIFT);
+  const int g = (256 * y - 77 * r - 29 * b + 75) / 150;
+  line[x] = MAKECOLOR(clamp_to_u8(r), clamp_to_u8(g), clamp_to_u8(b), 0xFF);
+ }
+}
+#endif
+
 static void VCE_ApplyHalfDotShift(MDFN_Pixel *line, unsigned width, bool high_clock)
 {
  if(width < 2) return;
@@ -5644,6 +5732,11 @@ static void MixLayers(void)
        TETSU colour compositing, so any replacement VDC layer shifts too. */
     if((vce_rendercache.picture_mode & 3u) == 3u && !fx_vce.odd_field)
      VCE_ApplyHalfDotShift(target, DisplayRect->w, fx_vce.dot_clock);
+
+#ifndef YUV_YCBCR
+    if(KING_GetChromaFilter())
+     VCE_ChromaLowpass(target, DisplayRect->w);
+#endif
 
 	// FIXME
 	LineWidths[fx_vce.raster_counter - 22] = DisplayRect->w;

@@ -52,6 +52,7 @@ static void usage(const char* argv0)
         "  --horizontal auto|dots|clock  Output 256/341 dots, or 1024-clock mixed mode (default: auto)\n"
         ""
         "  --analog off|component|svideo  Approximate output bandwidth (default: off, raw exact)\n"
+        "  --chroma-filter on|off  Console chroma bandwidth, U/V only (default: on, as a console's video output; off: raw digital colour)\n"
         "  --vdc-phase N           VDC HSYNC phase in mixer ticks, a test override (-64..64, default: 18, as Mednafen and the console)\n"
         "  --screenshot FILE.png   Save final screenshot as 8-bit RGBA PNG\n"
         "  --y4m FILE.y4m          Capture every executed frame as YUV4MPEG2 C444\n"
@@ -540,6 +541,7 @@ int main(int argc, char** argv)
     uint64_t frames = 1;
     int horizontal_width_mode = PCFX_OUTPUT_AUTO;
     int analog_mode = 0;
+    int chroma_filter = 1;
     int vdc_phase = 18;
     uint16_t initial_pad = 0;
     bool have_initial_pad = false;
@@ -581,6 +583,13 @@ int main(int argc, char** argv)
             else if(!strcmp(v,"component")) analog_mode=1;
             else if(!strcmp(v,"svideo")) analog_mode=2;
             else { fprintf(stderr,"Invalid analog mode: %s\n",v); return 2; }
+        }
+        else if(!strcmp(a, "--chroma-filter"))
+        {
+            const char* v = need_arg(&i,argc,argv,a);
+            if(!strcmp(v,"on")) chroma_filter=1;
+            else if(!strcmp(v,"off")) chroma_filter=0;
+            else { fprintf(stderr,"Invalid --chroma-filter: %s\n",v); return 2; }
         }
         else if(!strcmp(a,"--vdc-phase"))
         {
@@ -711,6 +720,7 @@ int main(int argc, char** argv)
 
     pcfx_headless_set_horizontal_width_mode(emu, horizontal_width_mode);
     pcfx_headless_set_analog_mode(emu, analog_mode);
+    pcfx_headless_set_chroma_filter(emu, chroma_filter);
     pcfx_headless_set_vdc_phase(emu, vdc_phase);
     int status = 1;
     size_t next_cmd = 0;
