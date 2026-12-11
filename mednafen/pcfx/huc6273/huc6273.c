@@ -1045,6 +1045,62 @@ static MDFN_Pixel ApplyNeutralPostPaletteShade(MDFN_Pixel native, float shade)
  return ShadeNative(native, s);
 }
 
+// NEC's lighting calculation (HuC6273 manual 1.2.5) sums ambient, diffuse
+// and specular coefficients.  Same Game FX authors coefficients whose
+// brightest lit face reaches only about 0.75, while its I/C palette ramps
+// put the full-colour point at I=32 of 63.  Console captures show those
+// faces at full colour, so saturated material is mapped through a display
+// response before it is applied to the I field.  Light neutral ramps
+// (Same Game's cursor hand) already sit high in the ramp; the response
+// would push every facet to pure white, so they keep the raw NEC factor
+// and retain their grey falloff.  The manual gives no transfer curve for
+// this stage, so the response is matched to the console capture.
+#define PCFX_LIGHT_FLOOR 0.34f
+#define PCFX_LIGHT_GAIN  0.86f
+
+static float DisplayLightResponse(float shade)
+{
+ float f = PCFX_LIGHT_FLOOR + PCFX_LIGHT_GAIN * shade;
+ if(f < PCFX_LIGHT_FLOOR) f = PCFX_LIGHT_FLOOR;
+ if(f > 1.16f) f = 1.16f;
+ return f;
+}
+
+static float RawLightFromResponse(float shade)
+{
+ const float f = (shade - PCFX_LIGHT_FLOOR) / PCFX_LIGHT_GAIN;
+ return f > 0.0f ? f : 0.0f;
+}
+
+static bool IsLightNeutralNative(MDFN_Pixel c)
+{
+#if defined(WANT_16BPP)
+ const int rmax = (int)(RED_MASK >> RED_SHIFT);
+ const int gmax = (int)(GREEN_MASK >> GREEN_SHIFT);
+ const int bmax = (int)(BLUE_MASK >> BLUE_SHIFT);
+ int r = (int)(((c & RED_MASK) >> RED_SHIFT) * 255 + (rmax >> 1)) / rmax;
+ int g = (int)(((c & GREEN_MASK) >> GREEN_SHIFT) * 255 + (gmax >> 1)) / gmax;
+ int b = (int)(((c & BLUE_MASK) >> BLUE_SHIFT) * 255 + (bmax >> 1)) / bmax;
+#else
+ int r = (int)((c >> RED_SHIFT) & 0xFF);
+ int g = (int)((c >> GREEN_SHIFT) & 0xFF);
+ int b = (int)((c >> BLUE_SHIFT) & 0xFF);
+#endif
+ const int mx = huc_max_int(r, huc_max_int(g, b));
+ const int mn = huc_min_int(r, huc_min_int(g, b));
+ const int luma = (77 * r + 150 * g + 29 * b) >> 8;
+ return luma >= 150 && (mx - mn) <= 58;
+}
+
+// Factor to apply to a colour word's intensity field.  Neutral material
+// keeps the raw NEC factor; saturated material uses the display response.
+static float ICMaterialShade(uint16 c_word, float shade)
+{
+ const uint16 mask = PE[7] ? (PE[7] & 0x0FFF) : 0x0FC7;
+ const MDFN_Pixel base = FXVCE_GetPaletteNative(CompressIC(c_word & 0x0FFF, mask));
+ return IsLightNeutralNative(base) ? RawLightFromResponse(shade) : shade;
+}
+
 static MDFN_Pixel RGB444ToNativeShaded(uint16 c, float shade)
 {
  if(shade < 0.0f) shade = 0.0f;
@@ -1070,7 +1126,8 @@ static MDFN_Pixel ColorWordToNativeShaded(uint16 pix, float shade)
    return FXVCE_GetPaletteNative(FARLDefaultI5C4IndexShaded(pix, shade));
   if(FARLDefaultI5C4Word(pix, mask))
    return FXVCE_GetPaletteNative(FARLDefaultI5C4Index(pix));
-  return ApplyNeutralPostPaletteShade(FXVCE_GetPaletteNative(CompressIC(ApplyICShade(pix, shade), mask)), shade);
+  const float ic_shade = ICMaterialShade(pix, shade);
+  return ApplyNeutralPostPaletteShade(FXVCE_GetPaletteNative(CompressIC(ApplyICShade(pix, ic_shade), mask)), ic_shade);
  }
  return ApplyNeutralPostPaletteShade(RGB444ToNativeShaded(pix, shade), shade);
 }
@@ -1253,7 +1310,7 @@ static float ComputeShadeFromNormal(float nx, float ny, float nz, bool textured)
   f += spec1 * SpecularTerm(74, 76, 78, nx, ny, nz);
   f += spec2 * SpecularTerm(80, 82, 84, nx, ny, nz);
  }
- return f;
+ return DisplayLightResponse(f);
 }
 
 static bool ReadNormalShadeEx(const uint16* cmd, size_t count, size_t* pos, float* shade, float* nx, float* ny, float* nz, float* src_nx, float* src_ny, float* src_nz, bool textured)
@@ -1327,7 +1384,8 @@ static MDFN_Pixel TextureWordToNative(uint16 pix, float shade)
  if(!(PE[3] & PE_CTRL_C12M))
  {
   const uint16 mask = PE[7] ? (PE[7] & 0x0FFF) : 0x0FC7;
-  return ApplyNeutralPostPaletteShade(FXVCE_GetPaletteNative(CompressIC(ApplyICShade(pix, shade), mask)), shade);
+  const float ic_shade = ICMaterialShade(pix, shade);
+  return ApplyNeutralPostPaletteShade(FXVCE_GetPaletteNative(CompressIC(ApplyICShade(pix, ic_shade), mask)), ic_shade);
  }
  return ApplyNeutralPostPaletteShade(RGB444ToNativeShaded(pix, shade), shade);
 }
@@ -1861,9 +1919,9 @@ static void RasterTriangle(const Vtx* pa, const Vtx* pb, const Vtx* pc, bool tex
  const float iwa = 1.0f / a.cw, iwb = 1.0f / b.cw, iwc = 1.0f / c.cw;
  const bool ic_mode = (TE[255] & TE_CTRL_ICM) && !(PE[3] & PE_CTRL_C12M);
  // Lit I (6-bit field scale) per vertex: colour-word I x lighting factor.
- const float lit_ia = (float)((ca >> 6) & 0x3F) * a.shade;
- const float lit_ib = (float)((cb >> 6) & 0x3F) * b.shade;
- const float lit_ic = (float)((cc >> 6) & 0x3F) * c.shade;
+ const float lit_ia = (float)((ca >> 6) & 0x3F) * ICMaterialShade(ca, a.shade);
+ const float lit_ib = (float)((cb >> 6) & 0x3F) * ICMaterialShade(cb, b.shade);
+ const float lit_ic = (float)((cc >> 6) & 0x3F) * ICMaterialShade(cc, c.shade);
 
  for(int y = miny; y <= maxy; y++)
   for(int x = minx; x <= maxx; x++)
@@ -1994,7 +2052,7 @@ static void DrawCoincidentLine(const Vtx* f, const Vtx* last, const Vtx* p, cons
  const uint16 cf = f->color ? f->color : default_word;
  const uint16 cl = last->color ? last->color : default_word;
  const bool ic_mode = (TE[255] & TE_CTRL_ICM) && !(PE[3] & PE_CTRL_C12M);
- const float lit_i = (float)((cf >> 6) & 0x3F) * f->shade;
+ const float lit_i = (float)((cf >> 6) & 0x3F) * ICMaterialShade(cf, f->shade);
  const uint16 base_word = (uint16)(cl & 0x1FFF);
  MDFN_Pixel flat = 0;
 
