@@ -2391,6 +2391,9 @@ void Emulation_Run()
 #endif
 #ifdef PCFX_WIN32
    PCFX_Win32_SetDisplayWidth(spec.DisplayRect.w);
+   /* One 480i field (or one 240p frame) was just drawn into the framebuffer.
+      Filter it now; window repaints must only redraw the filtered result. */
+   PCFX_Win32_ApplyField();
 #endif
 
    //int16 *const SoundBuf = spec.SoundBuf + spec.SoundBufSizeALMS * curgame->soundchan;

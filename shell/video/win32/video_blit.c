@@ -17,7 +17,9 @@
 #endif
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include "pcfx_interlace.h"
 #include "video_blit.h"
 
 #if defined(PCFX_WIN32_HAVE_D3D11)
@@ -28,7 +30,11 @@
 #define PCFX_WIN32_D3D_SWAP_BUFFERS 2
 #endif
 
+/* g_framebuffer is written by the core (480i fields land on alternating rows).
+   g_output_framebuffer is what the window presents after the selected 480i
+   filter; keeping them separate lets a repaint reuse the last filtered field. */
 static MDFN_Pixel g_framebuffer[PCFX_WIN32_FB_WIDTH * PCFX_WIN32_FB_HEIGHT];
+static MDFN_Pixel g_output_framebuffer[PCFX_WIN32_FB_WIDTH * PCFX_WIN32_FB_HEIGHT];
 #if defined(WANT_32BPP)
 uint32_t* __restrict__ internal_pix = (uint32_t*)g_framebuffer;
 #elif defined(WANT_16BPP)
@@ -38,8 +44,13 @@ const uint32_t internal_pitch = PCFX_WIN32_FB_WIDTH;
 
 static HWND g_hwnd;
 static int g_active_w = 256;
-static int g_active_h = PCFX_WIN32_FB_HEIGHT;
+static int g_active_h = 240;
 static int g_full_width = 0;
+static int g_interlaced = 0;
+static int g_last_odd = 0;
+static int g_interlace_mode = PCFX_INTERLACE_EDI;
+static PCFXInterlaceState g_interlace;
+static int g_interlace_ready = 0;
 static int g_window_scale = 2;
 static int g_scale_mode = PCFX_WIN32_SCALE_ASPECT;
 static int g_smooth = 0;
@@ -68,7 +79,10 @@ typedef struct PCFXWin32DIBInfo
     DWORD masks[3];
 } PCFXWin32DIBInfo;
 
+/* GDI header for the presented image, rebuilt whenever the active height
+   changes: see draw_frame_gdi() for why its height must match the source. */
 static PCFXWin32DIBInfo g_bmi;
+static int g_bmi_height;
 
 static void video_set_error(const char* text)
 {
@@ -102,9 +116,16 @@ static void setup_bmi_struct(PCFXWin32DIBInfo* bmi, int width, int height)
 #endif
 }
 
-static void video_setup_bmi(void)
+/* biWidth stays the full surface width because it sets the row stride of
+   g_output_framebuffer; biHeight is the active line count (240p or 480i). */
+static void video_setup_bmi(int height)
 {
-    setup_bmi_struct(&g_bmi, PCFX_WIN32_FB_WIDTH, PCFX_WIN32_FB_HEIGHT);
+    if(height < 1) height = 1;
+    if(height > PCFX_WIN32_FB_HEIGHT) height = PCFX_WIN32_FB_HEIGHT;
+    if(g_bmi_height == height)
+        return;
+    setup_bmi_struct(&g_bmi, PCFX_WIN32_FB_WIDTH, height);
+    g_bmi_height = height;
 }
 
 static int rect_same(const RECT* a, const RECT* b)
@@ -941,7 +962,7 @@ static int d3d_init(void)
     srv_desc.Texture2D.MipLevels = 1;
 
     memset(&initial_data, 0, sizeof(initial_data));
-    initial_data.pSysMem = g_framebuffer;
+    initial_data.pSysMem = g_output_framebuffer;
     initial_data.SysMemPitch = PCFX_WIN32_FB_WIDTH * (UINT)sizeof(MDFN_Pixel);
     initial_data.SysMemSlicePitch = PCFX_WIN32_FB_WIDTH * PCFX_WIN32_FB_HEIGHT * (UINT)sizeof(MDFN_Pixel);
 
@@ -1056,7 +1077,7 @@ static int d3d_upload_frame(int src_w, int src_h, ID3D11ShaderResourceView** out
         return 0;
     }
 
-    src = (const uint8_t*)g_framebuffer;
+    src = (const uint8_t*)g_output_framebuffer;
     dst = (uint8_t*)mapped.pData;
     for(int y = 0; y < src_h; y++)
         memcpy(dst + (size_t)y * mapped.RowPitch, src + (size_t)y * src_pitch, copy_bytes);
@@ -1234,10 +1255,18 @@ static void draw_frame_gdi(HDC hdc, int force_margin_clear)
         SetStretchBltMode(target, COLORONCOLOR);
     SetBrushOrgEx(target, 0, 0, NULL);
 
+    /* StretchDIBits measures the source rectangle's Y from the bottom of the
+       DIB, top-down DIBs included.  With a 480-line header, a 240p frame (rows
+       0..239) was read from rows 240..479, which are blank outside 480i: the
+       BIOS and every 240p screen presented black.  Describe exactly the active
+       lines instead, so the source rectangle always spans the whole DIB height
+       and no origin convention can pick the wrong rows. */
+    const int src_h = current_source_height();
+    video_setup_bmi(src_h);
     StretchDIBits(target,
                   dst.left, dst.top, dst_w, dst_h,
-                  0, 0, current_source_width(), current_source_height(),
-                  g_framebuffer,
+                  0, 0, current_source_width(), src_h,
+                  g_output_framebuffer,
                   (BITMAPINFO*)&g_bmi,
                   DIB_RGB_COLORS,
                   SRCCOPY);
@@ -1419,22 +1448,116 @@ const char* PCFX_Win32_GetPixelFormatName(void)
 #endif
 }
 
+/* 480i field bookkeeping.  king.c uses these names in both the headless and
+   Windows builds, so the field is noted at the start of every 480-line field
+   and the filter itself runs once, after the core has drawn that field. */
+void pcfx_headless_video_set_interlaced(int interlaced)
+{
+    interlaced = !!interlaced;
+    if(g_interlaced == interlaced)
+        return;
+    g_interlaced = interlaced;
+    g_active_h = interlaced ? PCFX_WIN32_FB_HEIGHT : 240;
+    if(g_interlace_ready)
+        pcfx_interlace_reset(&g_interlace);
+    memset(g_framebuffer, 0, sizeof(g_framebuffer));
+    memset(g_output_framebuffer, 0, sizeof(g_output_framebuffer));
+    request_paint(1);
+}
+
+void pcfx_headless_video_note_field(int odd) { g_last_odd = !!odd; }
+
+int pcfx_headless_video_field_row(int odd)
+{
+    static int odd_top = -1;
+    if(odd_top < 0)
+    {
+        const char* e = getenv("PCFXEMU_ODD_FIELD_TOP");
+        odd_top = e && e[0] == '1';
+    }
+    return (!!odd) ^ odd_top;
+}
+
+int pcfx_headless_video_is_interlaced(void) { return g_interlaced; }
+int pcfx_headless_video_last_field_row(void) { return pcfx_headless_video_field_row(g_last_odd); }
+int pcfx_headless_video_last_field_is_odd(void) { return g_last_odd; }
+
+void PCFX_Win32_ApplyField(void)
+{
+    const size_t pitch = (size_t)PCFX_WIN32_FB_WIDTH * sizeof(MDFN_Pixel);
+
+    if(!g_interlaced)
+    {
+        memcpy(g_output_framebuffer, g_framebuffer, pitch * 240u);
+        return;
+    }
+    if(!g_interlace_ready)
+    {
+        /* Out of memory: degrade to plain weave rather than presenting black. */
+        if(!pcfx_interlace_init(&g_interlace, pitch, PCFX_WIN32_FB_HEIGHT))
+        {
+            memcpy(g_output_framebuffer, g_framebuffer, pitch * PCFX_WIN32_FB_HEIGHT);
+            return;
+        }
+        g_interlace_ready = 1;
+    }
+    pcfx_interlace_present(&g_interlace, g_output_framebuffer, g_framebuffer,
+                            pitch, PCFX_WIN32_FB_HEIGHT, sizeof(MDFN_Pixel),
+                            pcfx_headless_video_last_field_row(), g_last_odd,
+                            (PCFXInterlaceMode)g_interlace_mode);
+}
+
+void PCFX_Win32_SetInterlaceMode(int mode)
+{
+    if(mode < 0 || mode >= PCFX_INTERLACE_MODE_COUNT)
+        mode = PCFX_INTERLACE_EDI;
+    if(g_interlace_mode == mode)
+        return;
+    g_interlace_mode = mode;
+    if(g_interlace_ready)
+        pcfx_interlace_reset(&g_interlace);
+    request_paint(1);
+}
+
+int PCFX_Win32_GetInterlaceMode(void) { return g_interlace_mode; }
+
+const char* PCFX_Win32_InterlaceModeName(int mode)
+{
+    if(mode < 0 || mode >= PCFX_INTERLACE_MODE_COUNT)
+        mode = PCFX_INTERLACE_EDI;
+    return pcfx_interlace_mode_name((PCFXInterlaceMode)mode);
+}
+
 void Clear_Video(void)
 {
     memset(g_framebuffer, 0, sizeof(g_framebuffer));
+    memset(g_output_framebuffer, 0, sizeof(g_output_framebuffer));
+    if(g_interlace_ready)
+        pcfx_interlace_reset(&g_interlace);
     request_paint(1);
 }
 
 void Init_Video(void)
 {
-    video_setup_bmi();
+    g_bmi_height = 0;
+    video_setup_bmi(current_source_height());
     Clear_Video();
     Set_Video_InGame();
 }
 
 void Set_Video_Menu(void) { }
 void Set_Video_InGame(void) { internal_pix = (void*)g_framebuffer; }
-void Video_Close(void) { g_hwnd = NULL; destroy_backbuffer(); d3d_destroy(); }
+void Video_Close(void)
+{
+    g_hwnd = NULL;
+    destroy_backbuffer();
+    d3d_destroy();
+    if(g_interlace_ready)
+    {
+        pcfx_interlace_destroy(&g_interlace);
+        g_interlace_ready = 0;
+    }
+}
 void Update_Video_Menu(void) { request_paint(1); }
 
 void Update_Video_Ingame(void)

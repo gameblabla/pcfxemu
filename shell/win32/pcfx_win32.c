@@ -20,6 +20,7 @@
 #include "main.h"
 #include "menu.h"
 #include "config.h"
+#include "pcfx_interlace.h"
 #include "video_blit.h"
 #include "input_emu.h"
 #include "input_win32.h"
@@ -96,6 +97,12 @@
 #define ID_VIDEO_BACKEND_GDI     316
 #define ID_VIDEO_FS_EXCLUSIVE    317
 #define ID_VIDEO_FS_BORDERLESS   318
+#define ID_VIDEO_INTERLACE_WEAVE 320
+#define ID_VIDEO_INTERLACE_BOB   321
+#define ID_VIDEO_INTERLACE_RAW   322
+#define ID_VIDEO_INTERLACE_ADAPTIVE 323
+#define ID_VIDEO_INTERLACE_PAIR  324
+#define ID_VIDEO_INTERLACE_EDI   325
 #define ID_AUDIO_WAVEOUT         350
 #define ID_AUDIO_WASAPI_SHARED   351
 #define ID_AUDIO_WASAPI_EXCLUSIVE 352
@@ -145,6 +152,7 @@ static HMENU g_state_menu;
 static HMENU g_bios_patch_menu;
 static HMENU g_audio_menu;
 static HMENU g_adpcm_buggy_menu;
+static HMENU g_interlace_menu;
 static int g_game_loaded;
 static int g_audio_open;
 static int g_window_active = 1;
@@ -522,6 +530,8 @@ static void save_config(void)
     snprintf(tmp, sizeof(tmp), "%d", PCFX_Win32_GetVideoBackend()); WritePrivateProfileStringA("Video", "Backend", tmp, g_ini_path);
     snprintf(tmp, sizeof(tmp), "%d", PCFX_Win32_GetFullscreenMode()); WritePrivateProfileStringA("Video", "FullscreenMode", tmp, g_ini_path);
     snprintf(tmp, sizeof(tmp), "%d", g_fullscreen); WritePrivateProfileStringA("Video", "Fullscreen", tmp, g_ini_path);
+    snprintf(tmp, sizeof(tmp), "%d", PCFX_Win32_GetInterlaceMode());
+    WritePrivateProfileStringA("Video", "InterlaceMode", tmp, g_ini_path);
 
     for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
     {
@@ -561,6 +571,7 @@ static void load_config(void)
     g_open_hotkey_key = VK_F10;
     PCFX_Win32_SetScaleMode(2, PCFX_WIN32_SCALE_ASPECT, 0);
     PCFX_Win32_SetVideoBackend(PCFX_WIN32_DEFAULT_VIDEO_BACKEND);
+    PCFX_Win32_SetInterlaceMode(PCFX_INTERLACE_EDI);
     PCFX_Win32_SetFullscreenMode(PCFX_WIN32_FULLSCREEN_EXCLUSIVE);
 
     if(!config_usable)
@@ -639,6 +650,8 @@ static void load_config(void)
 #else
     PCFX_Win32_SetFullscreenMode(PCFX_WIN32_FULLSCREEN_BORDERLESS);
 #endif
+    PCFX_Win32_SetInterlaceMode(read_ini_int_range("Video", "InterlaceMode", PCFX_INTERLACE_EDI,
+                                                  0, PCFX_INTERLACE_MODE_COUNT - 1));
 
     for(int p = 0; p < PCFX_WIN32_PLAYERS; p++)
     {
@@ -746,6 +759,9 @@ static void update_menu_checks(void)
                        MF_BYCOMMAND);
 #endif
     CheckMenuItem(g_menu, ID_VIDEO_FULLSCREEN, MF_BYCOMMAND | (g_fullscreen ? MF_CHECKED : MF_UNCHECKED));
+    if(g_interlace_menu)
+        CheckMenuRadioItem(g_interlace_menu, ID_VIDEO_INTERLACE_WEAVE, ID_VIDEO_INTERLACE_EDI,
+                           ID_VIDEO_INTERLACE_WEAVE + PCFX_Win32_GetInterlaceMode(), MF_BYCOMMAND);
 #if defined(PCFX_WIN32_HAVE_WASAPI)
     CheckMenuRadioItem(g_menu, ID_AUDIO_WAVEOUT, ID_AUDIO_WASAPI_EXCLUSIVE,
                        ID_AUDIO_WAVEOUT + PCFX_Win32_AudioGetBackend(),
@@ -944,6 +960,17 @@ static HMENU build_menu(void)
     AppendMenuA(video, MF_STRING, ID_VIDEO_INTEGER, "&Integer scale to window");
     AppendMenuA(video, MF_STRING, ID_VIDEO_SMOOTH, "&Smooth stretch/filtering");
     AppendMenuA(video, MF_SEPARATOR, 0, NULL);
+
+    HMENU interlace = CreatePopupMenu();
+    g_interlace_menu = interlace;
+    AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_WEAVE, "&Weave (both fields)");
+    AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_BOB, "&Bob (latest field)");
+    AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_RAW, "&Raw interlace (scanlines)");
+    AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_ADAPTIVE, "&Motion-adaptive");
+    AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_PAIR, "&Pair-locked weave");
+    AppendMenuA(interlace, MF_STRING, ID_VIDEO_INTERLACE_EDI, "&Edge-directed (EDI)");
+    AppendMenuA(video, MF_POPUP, (UINT_PTR)interlace, "480i &deinterlacer");
+
 #if defined(PCFX_WIN32_HAVE_D3D11)
     HMENU video_backend = CreatePopupMenu();
     AppendMenuA(video_backend, MF_STRING, ID_VIDEO_BACKEND_D3D11, "&D3D11 (hardware accelerated)");
@@ -1083,6 +1110,14 @@ static void toggle_smooth_stretch(void)
     int scale, mode, smooth;
     PCFX_Win32_GetScaleMode(&scale, &mode, &smooth);
     PCFX_Win32_SetScaleMode(scale, mode, !smooth);
+    force_video_redraw(g_hwnd);
+    update_menu_checks();
+    save_config();
+}
+
+static void set_interlace_mode(int mode)
+{
+    PCFX_Win32_SetInterlaceMode(mode);
     force_video_redraw(g_hwnd);
     update_menu_checks();
     save_config();
@@ -2036,6 +2071,24 @@ static void handle_command(HWND hwnd, int id)
         case ID_VIDEO_FULLSCREEN:
             toggle_fullscreen(hwnd);
             break;
+        case ID_VIDEO_INTERLACE_WEAVE:
+            set_interlace_mode(PCFX_INTERLACE_WEAVE);
+            break;
+        case ID_VIDEO_INTERLACE_BOB:
+            set_interlace_mode(PCFX_INTERLACE_BOB);
+            break;
+        case ID_VIDEO_INTERLACE_RAW:
+            set_interlace_mode(PCFX_INTERLACE_RAW);
+            break;
+        case ID_VIDEO_INTERLACE_ADAPTIVE:
+            set_interlace_mode(PCFX_INTERLACE_ADAPTIVE);
+            break;
+        case ID_VIDEO_INTERLACE_PAIR:
+            set_interlace_mode(PCFX_INTERLACE_PAIR_LOCK);
+            break;
+        case ID_VIDEO_INTERLACE_EDI:
+            set_interlace_mode(PCFX_INTERLACE_EDI);
+            break;
         case ID_AUDIO_WAVEOUT:
             set_audio_backend(hwnd, PCFX_WIN32_AUDIO_WAVEOUT);
             break;
@@ -2109,6 +2162,8 @@ typedef struct CommandLineOptions
     int audio_backend;
     int video_backend_set;
     int video_backend;
+    int interlace_mode_set;
+    int interlace_mode;
     int fullscreen_mode_set;
     int fullscreen_mode;
     int gamepad_set;
@@ -2257,6 +2312,36 @@ static void parse_command_line_options(CommandLineOptions* opt)
                 opt->video_backend = PCFX_WIN32_VIDEO_GDI;
             }
         }
+        else if(option_match(arg, "weave"))
+        {
+            opt->interlace_mode_set = 1;
+            opt->interlace_mode = PCFX_INTERLACE_WEAVE;
+        }
+        else if(option_match(arg, "bob"))
+        {
+            opt->interlace_mode_set = 1;
+            opt->interlace_mode = PCFX_INTERLACE_BOB;
+        }
+        else if(option_match(arg, "raw-interlace"))
+        {
+            opt->interlace_mode_set = 1;
+            opt->interlace_mode = PCFX_INTERLACE_RAW;
+        }
+        else if(option_match(arg, "motion-adaptive"))
+        {
+            opt->interlace_mode_set = 1;
+            opt->interlace_mode = PCFX_INTERLACE_ADAPTIVE;
+        }
+        else if(option_match(arg, "pair-locked"))
+        {
+            opt->interlace_mode_set = 1;
+            opt->interlace_mode = PCFX_INTERLACE_PAIR_LOCK;
+        }
+        else if(option_match(arg, "edi") || option_match(arg, "deinterlace"))
+        {
+            opt->interlace_mode_set = 1;
+            opt->interlace_mode = PCFX_INTERLACE_EDI;
+        }
         else if((value = option_value(arg, "fullscreen-mode")) != NULL)
         {
             if(lstrcmpiA(value, "exclusive") == 0 || lstrcmpiA(value, "real") == 0)
@@ -2342,6 +2427,8 @@ static void apply_command_line_options(const CommandLineOptions* opt)
         PCFX_Win32_AudioSetBackend(opt->audio_backend);
     if(opt->video_backend_set)
         PCFX_Win32_SetVideoBackend(opt->video_backend);
+    if(opt->interlace_mode_set)
+        PCFX_Win32_SetInterlaceMode(opt->interlace_mode);
     if(opt->fullscreen_mode_set)
         PCFX_Win32_SetFullscreenMode(opt->fullscreen_mode);
     if(opt->gamepad_set)
@@ -2380,6 +2467,8 @@ static void show_command_line_help(HWND hwnd)
         "  --video=gdi           Override the saved video backend.\n"
 #endif
         "  --gamepad | --no-gamepad Override gamepad enable state.\n"
+        "  --weave | --bob | --raw-interlace | --motion-adaptive |\n"
+        "  --pair-locked | --edi  Select the 480i deinterlacer (also in Video menu).\n"
         "\n"
         "LaunchBox example:\n"
         "  pcfx.exe --launchbox --fullscreen \"C:\\Games\\PC-FX\\Game.cue\"",

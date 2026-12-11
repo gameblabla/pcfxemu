@@ -26,7 +26,7 @@ INCLUDES  = -Ishell/win32 -Ishell/video/win32 -Ishell/input/win32 -Ishell/audio/
 INCLUDES += -Ishell/headers -Ishell/menu -Ishell/emu -Ishell/input -Ishell/audio
 INCLUDES += -Imednafen -Imednafen/pcfx -I./mednafen/vb -I./mednafen/sound
 INCLUDES += -Imednafen/include -Imednafen/video -Imednafen/hw_cpu -Imednafen/hw_sound
-INCLUDES += -Ipcfx-common/include -I.
+INCLUDES += -Ipcfx-common/include -I. -Isdl3
 
 DEFINES_COMMON  = -DLSB_FIRST -DNDEBUG -DWANT_STEREO_SOUND -DWANT_PCFX_EMU
 DEFINES_COMMON += -DPCFX_EXTERNAL_FRONTEND -DPCFX_WIN32 -DWIN32_LEAN_AND_MEAN -DNOMINMAX
@@ -77,9 +77,12 @@ endif
 SDL3_INPUT_SRC = ./shell/input/win32/pcfx_sdl3_input.c
 SRC_C = $(filter-out $(SDL3_INPUT_SRC),$(sort $(foreach dir,$(SRCDIR),$(wildcard $(dir)/*.c))))
 SRC_REL = $(patsubst ./%,%,$(SRC_C))
+# The deinterlacer is shared with the SDL3/WASM frontends; it is a plain C
+# display filter with no SDL dependency, so both Windows builds can use it.
 OBJ64 = $(addprefix build/win64/,$(SRC_REL:.c=.o)) build/win64/shell/win32/pcfx_win32_res.o \
-        build/win64/shell/input/win32/pcfx_sdl3_input.o
-OBJ32 = $(addprefix build/winxp/,$(SRC_REL:.c=.o)) build/winxp/shell/win32/pcfx_win32_res.o
+        build/win64/shell/input/win32/pcfx_sdl3_input.o build/win64/sdl3/pcfx_interlace.o
+OBJ32 = $(addprefix build/winxp/,$(SRC_REL:.c=.o)) build/winxp/shell/win32/pcfx_win32_res.o \
+        build/winxp/sdl3/pcfx_interlace.o
 
 # SDL3 is built from source as a static MinGW library (mirrors GP32emu). The
 # native frontend keeps its own window / D3D11+GDI video / WASAPI+waveOut audio;
@@ -95,7 +98,7 @@ DEFINES64 += -DPCFX_WIN32_HAVE_SDL3 -DSDL_MAIN_HANDLED
 CFLAGS_COMMON = -O3 -fno-common -Wall -Wextra -Wno-unused-parameter $(INCLUDES)
 CFLAGS64 = $(CFLAGS_COMMON) $(DEFINES64) -I$(SDL3_PREFIX)/include
 CFLAGS32 = $(CFLAGS_COMMON) $(DEFINES32)
-LDFLAGS64 = -mwindows -lcomdlg32 -lgdi32 -ld3d11 -ldxgi -ldxguid -lwinmm -lole32 -luuid -lshell32 $(SDL3_LDLIBS) -lm
+LDFLAGS64 = -mwindows -lcomdlg32 -lgdi32 -ld3d11 -ldxgi -ldxguid -lwinmm -lole32 -luuid -lshell32 $(SDL3_LDLIBS) -lm -s -Wl,--gc-sections
 LDFLAGS32 = -mwindows -lcomdlg32 -lgdi32 -lwinmm -lshell32 -lm -s -Wl,--as-needed -Wl,--gc-sections -flto
 
 # Build the static SDL3 library from source before compiling/linking win64.

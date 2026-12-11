@@ -4971,8 +4971,8 @@ void KING_StartFrame(VDC **arg_vdc_chips, EmulateSpecStruct *espec)	//MDFN_Surfa
 
  // For the case of interlaced mode(clear ~0 state)
  LineWidths[0] = 0;
-#ifdef PCFX_HEADLESS
- /* Change the headless crop at frame entry, not after the field is drawn.
+#if defined(PCFX_HEADLESS) || defined(PCFX_WIN32)
+ /* Change the video crop at frame entry, not after the field is drawn.
     In 480i, the two 240-line scanouts weave into separate parity rows. */
  pcfx_headless_video_set_interlaced((fx_vce.active_picture_mode & 0x2u) != 0);
 #endif
@@ -5378,7 +5378,7 @@ static void MixLayers(void)
 
     MDFN_Pixel *target;
     uint32 BPC_Cache = (LAYER_NONE << 28); // Backmost pixel color(cache)
-#ifdef PCFX_HEADLESS
+#if defined(PCFX_HEADLESS) || defined(PCFX_WIN32)
         /* Weave *different* decoded field lines, never copy/scale the prior field. Which field's lines lie lower: Mednafen's
            ((raster - 22) * 2 + odd_field: the odd field, SR bit 14 set, on the lower lines), which interlaced software is written for
            (FE_game's 480i renderer and stills rasterise the odd field half a line lower; with the odd field on top every pair of lines
@@ -5679,7 +5679,7 @@ static void MDFN_FASTCALL KING_RunGfx(int32 clocks)
                         {
                          if(fx_vce.raster_counter >= 22 && fx_vce.raster_counter < 262)
                          {
-#ifdef PCFX_HEADLESS
+#if defined(PCFX_HEADLESS) || defined(PCFX_WIN32)
                           if(fx_vce.raster_counter == 22 && (fx_vce.active_picture_mode & 2u))
                            pcfx_headless_video_note_field(fx_vce.odd_field);
 #endif

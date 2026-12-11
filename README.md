@@ -119,3 +119,14 @@ The SDL3 frontend also includes pair-locked interlace presentation and sharp
 integer scaling; see `README_V35_INTERLACE_SDL3.md`. Mode 2 Form 2 FMV playback
 and TRELLIS tooling are documented in
 `README_PC_FX_Mode2_Form2_Trellis.md`.
+
+## Windows 480i deinterlacer
+
+The win32 (`pcfx-winxp.exe`) and win64 (`pcfx.exe`) builds now weave the two
+240-line fields into a 480-line framebuffer before presentation, instead of
+letting one field overwrite the other. The same display filters as SDL3/WASM
+are available from **Video > 480i deinterlacer** (or `--weave`, `--bob`,
+`--raw-interlace`, `--motion-adaptive`, `--pair-locked`, `--edi` on the command
+line), and the choice is saved as `Video=InterlaceMode` in the INI. The default
+is edge-directed deinterlacing (EDI). Filtering runs once per emulated field;
+window repaints only redraw the last field. Build with `make -f Makefile.win32`.

@@ -18,8 +18,13 @@ typedef struct HDC__ *HDC;
 typedef struct tagRECT RECT;
 #endif
 
-#define PCFX_WIN32_FB_WIDTH 512
-#define PCFX_WIN32_FB_HEIGHT 240
+/* The HuC6261 mixer runs at 1024 clocks in high-dotclock mode, and 480i weaves
+   its two 240-line fields into alternating rows.  A 512x240 framebuffer clipped
+   FE_game's 1024-dot 480i title screen to the left half, so keep the full
+   surface here and let the presentation rect select the active 256/341/1024
+   dots and 240/480 lines. */
+#define PCFX_WIN32_FB_WIDTH 1024
+#define PCFX_WIN32_FB_HEIGHT 480
 
 #define HOST_WIDTH_RESOLUTION  PCFX_WIN32_FB_WIDTH
 #define HOST_HEIGHT_RESOLUTION PCFX_WIN32_FB_HEIGHT
@@ -84,6 +89,23 @@ int  PCFX_Win32_GetDisplayWidth(void);
 int  PCFX_Win32_GetDisplayHeight(void);
 int  PCFX_Win32_GetBytesPerPixel(void);
 const char* PCFX_Win32_GetPixelFormatName(void);
+
+/* The core calls these once per emulated field (480i) or frame (240p).  The
+   names match the headless backend's API so mednafen/pcfx/king.c can use one
+   code path for both builds; only one backend is linked into a given exe. */
+void pcfx_headless_video_set_interlaced(int interlaced);
+void pcfx_headless_video_note_field(int odd);
+int  pcfx_headless_video_field_row(int odd);
+int  pcfx_headless_video_is_interlaced(void);
+int  pcfx_headless_video_last_field_row(void);
+int  pcfx_headless_video_last_field_is_odd(void);
+
+/* 0..5: PCFXInterlaceMode from sdl3/pcfx_interlace.h.  Called once per new
+   field from the emulation loop; window repaints only redraw the last result. */
+void PCFX_Win32_ApplyField(void);
+void PCFX_Win32_SetInterlaceMode(int mode);
+int  PCFX_Win32_GetInterlaceMode(void);
+const char* PCFX_Win32_InterlaceModeName(int mode);
 
 #ifdef __cplusplus
 }
