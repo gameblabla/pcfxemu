@@ -46,6 +46,7 @@
 #include "cd_xfer_debug.h"
 #include "pcfx.h"
 #include "king.h"
+#include "../hw_cpu/v810/v810_ktrace.h"
 extern unsigned long KING_SALateWrites;
 #include "interrupt.h"
 #include "rainbow_huffman_stream.h"
@@ -3273,7 +3274,11 @@ uint32 KING_IOBusWrite(const v810_timestamp_t timestamp, uint32 A)
  {
   KING_Update(timestamp);
   if(king->KRAMWriteBusyUntil > start) start = king->KRAMWriteBusyUntil;
+  KT_SIDE(flags, KT_F_KDATA)
  }
+#ifdef V810_PROFILE
+ const v810_timestamp_t kt_s0 = start;
+#endif
  start = KING_IOHold(timestamp, start);
  king->IOBusPrevUntil = king->IOBusBusyUntil;
  king->IOBusBusyUntil = start + IOBUS_WRITE_CLK + king->SysWaitStates;
@@ -3282,6 +3287,10 @@ uint32 KING_IOBusWrite(const v810_timestamp_t timestamp, uint32 A)
  king->IOWriteLands = king->IOBusBusyUntil;
  king->IOSinceKRAMWrite = 1;
  KING_IOWriteIssued = timestamp + wait + IOBUS_ISSUE_CLK;
+#ifdef V810_PROFILE
+ if(v810kt_on) { v810kt_side.kind = KT_KBUSW; v810kt_side.wait = wait; v810kt_side.start = (uint32)(start - timestamp);
+   v810kt_side.len = (uint32)(king->IOBusBusyUntil - start); v810kt_side.hold = (uint32)(start - kt_s0); }
+#endif
  return wait + IOBUS_ISSUE_CLK;
 }
 
@@ -3293,8 +3302,16 @@ uint32 KING_IOBusRead(const v810_timestamp_t timestamp, uint32 A)
  {
   KING_Update(timestamp);
   if(king->KRAMWriteBusyUntil > start) start = king->KRAMWriteBusyUntil;
+  KT_SIDE(flags, KT_F_KDATA)
  }
+#ifdef V810_PROFILE
+ const v810_timestamp_t kt_s0 = start;
+#endif
  start = KING_IOHold(timestamp, start);
+#ifdef V810_PROFILE
+ if(v810kt_on) { v810kt_side.kind = KT_KBUSR; v810kt_side.wait = (uint32)(start - timestamp); v810kt_side.start = (uint32)(start - timestamp);
+   v810kt_side.hold = (uint32)(start - kt_s0); }
+#endif
  const uint32 cost = (uint32)(start - timestamp) + (uint32)(iobus_fit_w < 0 ? (iobus_fit_init(), iobus_fit_r) : iobus_fit_r) + king->SysWaitStates;
  king->IOBusPrevUntil = king->IOBusBusyUntil = timestamp + cost;
  king->IOSinceKRAMWrite = 1;
@@ -3361,6 +3378,9 @@ uint32 KING_KRAMWriteWaitCycles(const v810_timestamp_t timestamp, uint32 A)
  ready = timestamp + wait;
  if(king->IOBusBusyUntil > ready) ready = king->IOBusBusyUntil;
  if(king->KRAMWriteBusyUntil > ready) ready = king->KRAMWriteBusyUntil;
+#ifdef V810_PROFILE
+ const v810_timestamp_t kt_r0 = ready;
+#endif
  ready = KING_IOHold(timestamp, ready);
 
  {
@@ -3373,6 +3393,9 @@ uint32 KING_KRAMWriteWaitCycles(const v810_timestamp_t timestamp, uint32 A)
  king->IOBusPrevUntil = king->IOBusBusyUntil;
  king->IOBusBusyUntil = ready + IOBUS_WRITE_CLK + king->SysWaitStates;
 #ifdef V810_PROFILE
+ if(v810kt_on) { v810kt_side.kind = KT_KRAMW; v810kt_side.wait = wait; v810kt_side.start = (uint32)(ready - timestamp);
+   v810kt_side.len = (uint32)(king->IOBusBusyUntil - ready); v810kt_side.drain = (uint32)(king->KRAMWriteBusyUntil - ready);
+   v810kt_side.hold = (uint32)(ready - kt_r0); }
  kbt_write_count++;
  { unsigned b=kbt_source_bucket();
    if(b<V810_PROF_NBUCKET) { kbt_pc_write_count[b]++; kbt_pc_latch_wait[b]+=wait; }
@@ -6196,3 +6219,11 @@ int KING_StateAction(StateMem *sm, int load, int data_only)
  }
  return(ret);
 }
+
+#ifdef V810_PROFILE
+void KING_KTState(int32_t ts, int32_t rel[4], int32_t par[4])
+{
+ rel[0] = king->IOBusPrevUntil - ts; rel[1] = king->IOBusBusyUntil - ts; rel[2] = king->KRAMWriteBusyUntil - ts; rel[3] = KING_IOWriteIssued - ts;
+ par[0] = IOBUS_WRITE_CLK; par[1] = (iobus_fit_w < 0 ? (iobus_fit_init(), iobus_fit_r) : iobus_fit_r); par[2] = king->SysWaitStates; par[3] = IOBUS_ISSUE_CLK;
+}
+#endif

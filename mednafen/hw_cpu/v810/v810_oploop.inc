@@ -46,7 +46,12 @@
 
     /* Flag-use pipeline stall: +2 cycles when this (flag-reading) instruction
      * immediately follows a flag-writing one. See v810_cpu.c op_writes_flags[]. */
-    #define V810_FLAG_STALL()   { if(v810_flagset) { ADDCLOCK(2); V810_PROF_FLAGSTALL(1); } else { V810_PROF_FLAGSTALL(0); } }
+    #ifdef V810_PROFILE
+    #define KT_FLAG_STALL() { v810kt_flag += 2; }
+    #else
+    #define KT_FLAG_STALL()
+    #endif
+    #define V810_FLAG_STALL()   { if(v810_flagset) { ADDCLOCK(2); V810_PROF_FLAGSTALL(1); KT_FLAG_STALL() } else { V810_PROF_FLAGSTALL(0); } }
     #define V810_FLAG_TRACK()   { v810_flagset = op_writes_flags[opcode & 0xFF]; }
 
     #define CHECK_HALTED();	{ if(Halted && timestamp < next_event_ts) { timestamp = next_event_ts; } }
@@ -92,7 +97,11 @@
 	  tmpop = RB_RDOP(0, 0);
 
 	  /* taken branch to a 4n+2 target: +1 only if the instruction there is 32-bit (formats IV-VII, opcode >= 0x28) */
-	  if(v810_bt2) { v810_bt2 = 0; if((tmpop >> 10) >= 0x28) timestamp++; }
+	  if(v810_bt2) { v810_bt2 = 0; if((tmpop >> 10) >= 0x28) { timestamp++;
+	  #ifdef V810_PROFILE
+	   v810kt_bt2++;
+	  #endif
+	  } }
 
 	  timestamp_rl = timestamp;
 	 }

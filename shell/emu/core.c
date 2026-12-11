@@ -31,6 +31,7 @@
 #include "mednafen/pcfx/timer.h"
 #include "mednafen/pcfx/interrupt.h"
 #include "mednafen/hw_cpu/v810/v810_cpu.h"
+#include "mednafen/hw_cpu/v810/v810_ktrace.h"
 #include "mednafen/pcfx/rainbow.h"
 #ifdef HAVE_HUC6273
 #include "mednafen/pcfx/huc6273.h"
@@ -170,8 +171,9 @@ static inline v810_timestamp_t PCFX_BusHoldAt(v810_timestamp_t ts, v810_timestam
 #define KBUS_R		{ if(!BusLastKING) (*timestamp) += KingSwitchR; BusLastKING = 1; }
 #define KBUS_W		{ BusLastKING = 1; }
 #define OBUS		{ BusLastKING = 0; }
-#define BUSHOLD_R	{ v810_bus_data = 2; BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 16 : 64) if(IODrain) (*timestamp) += KING_IOBusDrain((*timestamp) - (IODrain - 1)); }
-#define BUSHOLD_W	{ v810_bus_data = 2; BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 32 : 128) }
+#define BUSHOLD_R	{ v810_bus_data = 2; KT_SIDE(flags, KT_F_PORT) BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 16 : 64) \
+		  if(IODrain) { const uint32 dw_ = KING_IOBusDrain((*timestamp) - (IODrain - 1)); (*timestamp) += dw_; KT_SIDE(flags, KT_F_DRAIN) KT_SIDE(drainw, dw_) } }
+#define BUSHOLD_W	{ v810_bus_data = 2; KT_SIDE(flags, KT_F_PORT) BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 32 : 128) }
 /* a DRAM cycle: held like any bus cycle, and a hold since the last DRAM cycle closed the open page */
 #define RAMHOLD	\
 {					\
@@ -484,15 +486,16 @@ static void FitDrainInit(void)
 {					\
   RAMLP_PROFILE				\
   if(!v810_ifetch_flag && (*timestamp) < RAM_WrDone)	\
-   (*timestamp) = RAM_WrDone + RAM_TURN_CLK; \
+  { KT_SIDE(turn, RAM_WrDone + RAM_TURN_CLK - (*timestamp)) (*timestamp) = RAM_WrDone + RAM_TURN_CLK; } \
   RAMHOLD				\
   if(!v810_ifetch_flag) { BusLastKING = 0; v810_bus_data = 1; if(FitLdDrain < 0) FitDrainInit(); \
-   if(FitLdDrain) { const uint32 dr_ = KING_IOBusDrain(*timestamp); if(dr_) (*timestamp) += dr_ + FitLdDrain - 1; } \
+   if(FitLdDrain) { const uint32 dr_ = KING_IOBusDrain(*timestamp); if(dr_) { (*timestamp) += dr_ + FitLdDrain - 1; KT_SIDE(ldw, dr_ + FitLdDrain - 1) } } \
    else if(FitLdWin >= 0 && (int32)((*timestamp) - KING_IOWriteIssued) <= FitLdWin) { const int32 dr_ = (int32)KING_IOBusDrain(*timestamp) + FitLdAdj; \
-    if(dr_ > 0) (*timestamp) += (uint32)dr_; } } \
+    if(dr_ > 0) { (*timestamp) += (uint32)dr_; KT_SIDE(ldw, dr_) } } } \
   if((A & RAM_PageNOTMask) != RAM_LPA)	\
   {					\
    (*timestamp) += RAM_PAGE_PEN;	\
+   if(!v810_ifetch_flag) KT_SIDE(pen, RAM_PAGE_PEN) \
    RAM_LPA = A & RAM_PageNOTMask;	\
    RAMLP_PROFILE_PEN			\
   }					\
@@ -517,7 +520,7 @@ static inline void RAM_Store(v810_timestamp_t *timestamp, uint32 A)
  v810_timestamp_t ws, hs = 0;
  if(BusHoldR < 0) BusHoldInit();
  if((*timestamp) < (RAM_WR_QUEUE > 1 ? RAM_WrPrev : RAM_WrDone))
-  (*timestamp) = (RAM_WR_QUEUE > 1 ? RAM_WrPrev : RAM_WrDone);
+  { KT_SIDE(stq, (RAM_WR_QUEUE > 1 ? RAM_WrPrev : RAM_WrDone) - (*timestamp)) (*timestamp) = (RAM_WR_QUEUE > 1 ? RAM_WrPrev : RAM_WrDone); }
  if(BusHoldW > 0 && (BusHoldMask & 2)) (*timestamp) = PCFX_BusHoldAt(*timestamp, NULL);
  ws = (*timestamp) > RAM_WrDone ? (*timestamp) : RAM_WrDone;
  if(BusHoldW > 0)
@@ -533,7 +536,7 @@ static inline void RAM_Store(v810_timestamp_t *timestamp, uint32 A)
  RAM_WrDone = ws + RAM_WRITE_CLK;
  if((A & RAM_PageNOTMask) != RAM_LPA)
  {
-  RAM_WrDone += RAM_PAGE_PEN; RAMLP_PROFILE_WPEN(RAM_PAGE_PEN)
+  RAM_WrDone += RAM_PAGE_PEN; RAMLP_PROFILE_WPEN(RAM_PAGE_PEN) KT_SIDE(pen, RAM_PAGE_PEN)
   RAM_LPA = A & RAM_PageNOTMask;
  }
 }
@@ -755,6 +758,10 @@ static void Emulate(EmulateSpecStruct *espec)
 
  espec->MasterCycles = v810_timestamp - new_base_ts;
 
+#ifdef V810_PROFILE
+ v810kt_rebase(v810_timestamp - new_base_ts);
+ v810kt_field_end();
+#endif
  V810_ResetTS(new_base_ts);
 }
 
@@ -2699,4 +2706,9 @@ int main(int argc, char* argv[])
 
     return 0;
 }
+#endif
+
+#ifdef V810_PROFILE
+uint32_t PCFX_KTRamLPA(void) { return RAM_LPA; }
+void PCFX_KTParams(int32_t par[4]) { if(BusHoldR < 0) BusHoldInit(); if(FitLdDrain < 0) FitDrainInit(); par[0] = IODrain; par[1] = FitLdWin; par[2] = FitLdAdj; par[3] = FitLdDrain; }
 #endif

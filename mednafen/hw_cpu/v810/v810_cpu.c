@@ -57,6 +57,7 @@ found freely through public domain sources.
 #include "v810_opt.h"
 #include "v810_cpu.h"
 #include "v810_profile.h"
+#include "v810_ktrace.h"
 
 #include "../../state_helpers.h"
 
@@ -359,6 +360,7 @@ static inline uint32 V810_RDCACHE(v810_timestamp_t *timestamp, uint32 addr)
   return(Cache[CI].data[SBI]);
  }
 #ifdef V810_PROFILE
+ const v810_timestamp_t kt_t0 = *timestamp;
  v810_prof_cache(Cache[CI].tag == (addr >> 10) ? V810_PROF_MISS_SUB : V810_PROF_MISS_TAG, addr);
  v810p_ram_ifetch = 1;
 #endif
@@ -371,6 +373,7 @@ static inline uint32 V810_RDCACHE(v810_timestamp_t *timestamp, uint32 addr)
  v810_ifetch_flag = 0;
 #ifdef V810_PROFILE
  v810p_ram_ifetch = 0;
+ v810kt_ic += (uint32)(*timestamp - kt_t0);
 #endif
  Cache[CI].data_valid[0] = Cache[CI].data_valid[1] = TRUE;
  return(Cache[CI].data[SBI]);
@@ -388,6 +391,9 @@ static inline uint16 V810_RDOP(v810_timestamp_t *timestamp, uint32 addr, uint32 
  }
  else
  {
+#ifdef V810_PROFILE
+  const v810_timestamp_t kt_t0 = *timestamp;
+#endif
   if((addr & ~3u) != v810_unc_word)
   {
    (*timestamp) += V810_UNC_WORD;
@@ -397,6 +403,9 @@ static inline uint16 V810_RDOP(v810_timestamp_t *timestamp, uint32 addr, uint32 
   v810_ifetch_flag = 1;
   ret = MemRead16(timestamp, addr);
   v810_ifetch_flag = 0;
+#ifdef V810_PROFILE
+  v810kt_unc += (uint32)(*timestamp - kt_t0);
+#endif
  }
  return(ret);
 }
@@ -405,7 +414,12 @@ static inline uint16 V810_RDOP(v810_timestamp_t *timestamp, uint32 addr, uint32 
    refetch costs V810_UNC_BRANCH (K19 cache-off 'add; bne' loop 8.13 clk/iteration = 6 + 2) */
 #define V810_UNC_BRANCH v810_fit_unc_branch
 #define V810_IRQ_ENTRY_CACHED v810_fit_irq_pre  /* see op_INT_HANDLER */
-#define BRANCH_ALIGN_CHECK(x)	{ if(S_REG[CHCW] & 0x2) v810_bt2 = ((x) & 0x2) != 0; else { v810_unc_word = ~0u; ADDCLOCK(V810_UNC_BRANCH); } }
+#ifdef V810_PROFILE
+#define KT_UNC_BRANCH()	{ v810kt_unc += V810_UNC_BRANCH; }
+#else
+#define KT_UNC_BRANCH()
+#endif
+#define BRANCH_ALIGN_CHECK(x)	{ if(S_REG[CHCW] & 0x2) v810_bt2 = ((x) & 0x2) != 0; else { v810_unc_word = ~0u; ADDCLOCK(V810_UNC_BRANCH); KT_UNC_BRANCH() } }
 
 // Reinitialize the defaults in the CPU
 void V810_Reset() 
@@ -529,6 +543,9 @@ void V810_SetMemReadHandlers(uint8 MDFN_FASTCALL (*read8)(v810_timestamp_t *, ui
 	MemRead8 = read8;
 	MemRead16 = read16;
 	MemRead32 = read32;
+#ifdef V810_PROFILE
+	v810kt_wrap(0, (void *)&MemRead8, (void *)&MemRead16, (void *)&MemRead32);
+#endif
 }
 
 void V810_SetMemWriteHandlers(void MDFN_FASTCALL (*write8)(v810_timestamp_t *, uint32, uint8), void MDFN_FASTCALL (*write16)(v810_timestamp_t *, uint32, uint16), void MDFN_FASTCALL (*write32)(v810_timestamp_t *, uint32, uint32))
@@ -536,6 +553,9 @@ void V810_SetMemWriteHandlers(void MDFN_FASTCALL (*write8)(v810_timestamp_t *, u
 	MemWrite8 = write8;
 	MemWrite16 = write16;
 	MemWrite32 = write32;
+#ifdef V810_PROFILE
+	v810kt_wrap(1, (void *)&MemWrite8, (void *)&MemWrite16, (void *)&MemWrite32);
+#endif
 }
 
 void V810_SetIOReadHandlers(uint8 MDFN_FASTCALL (*read8)(v810_timestamp_t *, uint32), uint16 MDFN_FASTCALL (*read16)(v810_timestamp_t *, uint32), uint32 MDFN_FASTCALL (*read32)(v810_timestamp_t *, uint32))
@@ -543,6 +563,9 @@ void V810_SetIOReadHandlers(uint8 MDFN_FASTCALL (*read8)(v810_timestamp_t *, uin
 	IORead8 = read8;
 	IORead16 = read16;
 	IORead32 = read32;
+#ifdef V810_PROFILE
+	v810kt_wrap(2, (void *)&IORead8, (void *)&IORead16, (void *)&IORead32);
+#endif
 }
 
 void V810_SetIOWriteHandlers(void MDFN_FASTCALL (*write8)(v810_timestamp_t *, uint32, uint8), void MDFN_FASTCALL (*write16)(v810_timestamp_t *, uint32, uint16), void MDFN_FASTCALL (*write32)(v810_timestamp_t *, uint32, uint32))
@@ -550,6 +573,9 @@ void V810_SetIOWriteHandlers(void MDFN_FASTCALL (*write8)(v810_timestamp_t *, ui
 	IOWrite8 = write8;
 	IOWrite16 = write16;
 	IOWrite32 = write32;
+#ifdef V810_PROFILE
+	v810kt_wrap(3, (void *)&IOWrite8, (void *)&IOWrite16, (void *)&IOWrite32);
+#endif
 }
 
 
@@ -620,6 +646,9 @@ static inline void V810_SetSREG(v810_timestamp_t *timestamp, unsigned int which,
               	 case 0x00: break;
 
               	 case 0x01: V810_CacheClear((value >> 20) & 0xFFF, (value >> 8) & 0xFFF);
+#ifdef V810_PROFILE
+                            if(v810kt_on) v810kt_cache_op(1, (value >> 20) & 0xFFF, (value >> 8) & 0xFFF);
+#endif
                             /* FE_game hwtest page 12 (console 2026-12-01): clearing 1 entry costs 36 clk over the LDSR, all
                              * 128 cost 295 (K2 43.1, K1 309.2 clk per LDSR; the LDSR itself 7, 13 for a clear-all) */
                             { uint32 n = (value >> 8) & 0xFFF, st = (value >> 20) & 0xFFF; n = st >= 128 ? 0 : (n > 128 - st ? 128 - st : n);
@@ -748,7 +777,7 @@ void V810_Run_Accurate(int32 MDFN_FASTCALL (*event_handler)(const v810_timestamp
 	const bool RB_AccurateMode = true;
 	#define RB_ADDBT(n,o,p)
 #ifdef V810_PROFILE
-	#define RB_CPUHOOK(n) v810_prof_instr((n), timestamp_rl)
+	#define RB_CPUHOOK(n) { v810_prof_instr((n), timestamp_rl); if(v810kt_on) v810kt_instr((n), timestamp_rl, (S_REG[CHCW] & 0x2) != 0); }
 #else
 	#define RB_CPUHOOK(n)
 #endif
@@ -1420,3 +1449,17 @@ int V810_StateAction(StateMem *sm, int load, int data_only)
 
  return(ret);
 }
+
+#ifdef V810_PROFILE
+void V810_KTSnapshot(uint32_t tag[128], uint8_t valid[128][2], uint32_t *unc_word, int *bus_data, int *bt2)
+{
+	for(int i = 0; i < 128; i++) { tag[i] = Cache[i].tag; valid[i][0] = Cache[i].data_valid[0]; valid[i][1] = Cache[i].data_valid[1]; }
+	*unc_word = v810_unc_word; *bus_data = v810_bus_data; *bt2 = v810_bt2;
+}
+void V810_KTParams(int32_t par[8])
+{
+	v810_fit_init();
+	par[0] = v810_fit_refill; par[1] = v810_fit_unc_seq; par[2] = v810_fit_unc_data; par[3] = v810_fit_unc_io;
+	par[4] = v810_fit_unc_branch; par[5] = v810_fit_irq_pre; par[6] = v810_fit_irq_post; par[7] = v810_fit_rom_wait;
+}
+#endif

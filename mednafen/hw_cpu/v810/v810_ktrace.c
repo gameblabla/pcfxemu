@@ -1,0 +1,215 @@
+/* V810 cycle trace for offline replay: see v810_ktrace.h. Profiler builds only. */
+#ifdef V810_PROFILE
+#include "mednafen/mednafen-types.h"
+#include "v810_cpu.h"
+#include "v810_ktrace.h"
+#include "v810_profile.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- file format (little-endian; tools/v810sim/v810sim.c reads it) ----
+ * header: "V8KT", u32 version, u32 header bytes, then the fields of kt_hdr_t below.
+ * records, each starting with its type byte:
+ *   1 instruction (16 bytes): type, op (the emulator's opcode index: o6 << 1 | bit, 0xFF the interrupt entry), nmem (memory
+ *     records that follow), fl (bit 0: cache on), u32 pc, u32 cycles charged, u8 refill clk, u8 cache-off fetch clk,
+ *     u8 flag-stall clk, u8 4n+2 branch-target clk
+ *   2 memory access (28 bytes): type, kind (KT_* | KT_F_*), size, 0, u32 address, u16 clk from the instruction's start,
+ *     u16 cost (the CPU's clock across the access), u16 wait, u16 start, u16 len, u16 drain, u8 hold, u8 drainw, u8 ldw,
+ *     u8 turn, u8 stq, u8 pen  (v810kt_side_t); kind 7 (KT_CACHEOP) is a CHCW cache clear instead: size 1, address = first entry,
+ *     len = entries
+ *   3 field end (8 bytes): type, 0, 0, 0, u32 field number */
+#define KT_VERSION 1
+typedef struct
+{
+	char magic[4]; uint32_t version, hdr_bytes;
+	int32_t kpar[4];      /* KING: I/O write cycle, read cycle, system wait states, write issue clk */
+	int32_t ppar[4];      /* core.c: IODrain, LdWin, LdAdj, LdDrain */
+	int32_t vpar[8];      /* CPU: refill, cache-off seq / data / io / branch, irq pre / post, rom wait */
+	int32_t krel[4];      /* KING bus state at the first instruction, relative to it: prev-until, busy-until, KRAM busy, write issued */
+	uint32_t ram_lpa, unc_word; int32_t bus_data, bt2;
+	uint32_t from_field, fields, rsv[2];
+	uint32_t tag[128];
+	uint8_t valid[128][2];
+} kt_hdr_t;
+
+#pragma pack(push, 1)
+typedef struct { uint8_t type, op, nmem, fl; uint32_t pc, cyc; uint8_t ic, unc, flag, bt2; } kt_ins_t;
+typedef struct { uint8_t type, kind, size, z; uint32_t addr; uint16_t off, cost, wait, start, len, drain; uint8_t hold, drainw, ldw, turn, stq, pen; } kt_mem_t;
+typedef struct { uint8_t type, z[3]; uint32_t field; } kt_fld_t;
+#pragma pack(pop)
+
+int v810kt_on;
+v810kt_side_t v810kt_side;
+uint32_t v810kt_ic, v810kt_unc, v810kt_flag, v810kt_bt2;
+
+static FILE *kt_f;
+static int kt_init, kt_want, kt_hdr_done, kt_have;
+static uint32_t kt_from, kt_fields, kt_field;
+static uint32_t kt_pc; static int32_t kt_ts; static int kt_cache;
+#define KT_MAXMEM 32
+static kt_mem_t kt_mem[KT_MAXMEM]; static unsigned kt_nmem;
+static unsigned long long kt_ninsn, kt_nmem_total, kt_mem_dropped;
+
+static void kt_setup(void)
+{
+	const char *o = getenv("V810_KTRACE_OUT"), *e;
+	kt_init = 1;
+	if(!o || !*o) return;
+	kt_f = fopen(o, "wb");
+	if(!kt_f) { fprintf(stderr, "V810_KTRACE_OUT: cannot open %s\n", o); return; }
+	setvbuf(kt_f, NULL, _IOFBF, 1 << 20);
+	e = getenv("V810_KTRACE_FROM"); kt_from = (e && *e) ? (uint32_t)strtoul(e, 0, 10) : 0;
+	e = getenv("V810_KTRACE_FIELDS"); kt_fields = (e && *e) ? (uint32_t)strtoul(e, 0, 10) : 10;
+	kt_want = 1;
+	if(kt_from == 0) v810kt_on = 1;
+}
+
+static void kt_header(int32_t ts)
+{
+	kt_hdr_t h;
+	memset(&h, 0, sizeof(h));
+	memcpy(h.magic, "V8KT", 4); h.version = KT_VERSION; h.hdr_bytes = sizeof(h);
+	KING_KTState(ts, h.krel, h.kpar);
+	PCFX_KTParams(h.ppar);
+	V810_KTParams(h.vpar);
+	h.ram_lpa = PCFX_KTRamLPA();
+	V810_KTSnapshot(h.tag, h.valid, &h.unc_word, &h.bus_data, &h.bt2);
+	h.from_field = kt_from; h.fields = kt_fields;
+	fwrite(&h, sizeof(h), 1, kt_f);
+	kt_hdr_done = 1;
+}
+
+static void kt_close(void)
+{
+	if(!kt_f) return;
+	fclose(kt_f); kt_f = NULL;
+	v810kt_on = 0;
+	fprintf(stderr, "V810_KTRACE: %llu instructions, %llu memory records (%llu dropped), fields %u..%u\n",
+		kt_ninsn, kt_nmem_total, kt_mem_dropped, kt_from, kt_from + kt_fields - 1);
+}
+
+static inline uint16_t c16(uint32_t v) { return v > 0xFFFF ? 0xFFFF : (uint16_t)v; }
+static inline uint8_t c8(uint32_t v) { return v > 0xFF ? 0xFF : (uint8_t)v; }
+
+void v810kt_instr(uint32_t pc, int32_t ts, int cache_on)
+{
+	if(!kt_f) return;
+	if(!kt_hdr_done) kt_header(ts);
+	if(kt_have)
+	{
+		kt_ins_t r;
+		r.type = 1; r.op = (uint8_t)v810p_prev_op; r.nmem = (uint8_t)kt_nmem; r.fl = (uint8_t)(kt_cache ? 1 : 0);
+		r.pc = kt_pc; r.cyc = (uint32_t)(ts - kt_ts);
+		r.ic = c8(v810kt_ic); r.unc = c8(v810kt_unc); r.flag = c8(v810kt_flag); r.bt2 = c8(v810kt_bt2);
+		fwrite(&r, sizeof(r), 1, kt_f);
+		if(kt_nmem) fwrite(kt_mem, sizeof(kt_mem_t), kt_nmem, kt_f);
+		kt_ninsn++; kt_nmem_total += kt_nmem;
+	}
+	v810kt_ic = v810kt_unc = v810kt_flag = v810kt_bt2 = 0;
+	kt_nmem = 0;
+	kt_pc = pc; kt_ts = ts; kt_cache = cache_on; kt_have = 1;
+}
+
+void v810kt_rebase(int32_t delta)
+{
+	kt_ts -= delta;
+}
+
+void v810kt_field_end(void)
+{
+	if(!kt_init) kt_setup();
+	if(!kt_want) return;
+	kt_field++;
+	if(v810kt_on && kt_f)
+	{
+		kt_fld_t r; memset(&r, 0, sizeof(r)); r.type = 3; r.field = kt_field - 1;
+		fwrite(&r, sizeof(r), 1, kt_f);
+		if(kt_field >= kt_from + kt_fields) kt_close();
+	}
+	else if(!v810kt_on && kt_f && kt_field == kt_from)
+		v810kt_on = 1;
+}
+
+/* a CHCW cache operation, as a memory record of kind KT_CACHEOP: addr = first entry, len = entries (op 1, clear) */
+void v810kt_cache_op(int op, uint32_t start, uint32_t count)
+{
+	kt_mem_t m;
+	if(kt_nmem >= KT_MAXMEM) { kt_mem_dropped++; return; }
+	memset(&m, 0, sizeof(m));
+	m.type = 2; m.kind = KT_CACHEOP; m.size = (uint8_t)op; m.addr = start; m.len = c16(count);
+	kt_mem[kt_nmem++] = m;
+}
+
+/* ---- memory handler wrappers: every data access of the CPU (instruction fetches are counted in v810kt_ic / _unc) ---- */
+extern int v810_ifetch_flag;
+typedef uint8 MDFN_FASTCALL (*r8_t)(v810_timestamp_t *, uint32);
+typedef uint16 MDFN_FASTCALL (*r16_t)(v810_timestamp_t *, uint32);
+typedef uint32 MDFN_FASTCALL (*r32_t)(v810_timestamp_t *, uint32);
+typedef void MDFN_FASTCALL (*w8_t)(v810_timestamp_t *, uint32, uint8);
+typedef void MDFN_FASTCALL (*w16_t)(v810_timestamp_t *, uint32, uint16);
+typedef void MDFN_FASTCALL (*w32_t)(v810_timestamp_t *, uint32, uint32);
+static r8_t o_mr8, o_ir8; static r16_t o_mr16, o_ir16; static r32_t o_mr32, o_ir32;
+static w8_t o_mw8, o_iw8; static w16_t o_mw16, o_iw16; static w32_t o_mw32, o_iw32;
+
+/* io: 0 memory space, 1 port space (in / out) */
+static void kt_access(int write, int io, uint32 A, unsigned size, int32_t t0, int32_t t1)
+{
+	const v810kt_side_t *s = &v810kt_side;
+	kt_mem_t m;
+	unsigned kind;
+	if(kt_nmem >= KT_MAXMEM) { kt_mem_dropped++; return; }
+	if(s->kind) kind = s->kind;
+	else if(!io && A <= 0x00FFFFFF) kind = write ? KT_RAMW : KT_RAMR;
+	else kind = write ? KT_OTHW : KT_OTHR;
+	kind |= s->flags;
+	memset(&m, 0, sizeof(m));
+	m.type = 2; m.kind = (uint8_t)kind; m.size = (uint8_t)size; m.addr = A;
+	m.off = c16((uint32_t)(t0 - kt_ts)); m.cost = c16((uint32_t)(t1 - t0));
+	m.wait = c16(s->wait); m.start = c16(s->start); m.len = c16(s->len); m.drain = c16(s->drain);
+	m.hold = c8(s->hold); m.drainw = c8(s->drainw); m.ldw = c8(s->ldw); m.turn = c8(s->turn); m.stq = c8(s->stq); m.pen = c8(s->pen);
+	kt_mem[kt_nmem++] = m;
+}
+
+#define KT_RD(name, T, orig, io, size) \
+static T MDFN_FASTCALL name(v810_timestamp_t *ts, uint32 A) \
+{ \
+	if(!v810kt_on || v810_ifetch_flag) return orig(ts, A); \
+	const int32_t t0 = *ts; T v; \
+	memset(&v810kt_side, 0, sizeof(v810kt_side)); \
+	v = orig(ts, A); \
+	kt_access(0, io, A, size, t0, *ts); \
+	return v; \
+}
+#define KT_WR(name, T, orig, io, size) \
+static void MDFN_FASTCALL name(v810_timestamp_t *ts, uint32 A, T V) \
+{ \
+	if(!v810kt_on || v810_ifetch_flag) { orig(ts, A, V); return; } \
+	const int32_t t0 = *ts; \
+	memset(&v810kt_side, 0, sizeof(v810kt_side)); \
+	orig(ts, A, V); \
+	kt_access(1, io, A, size, t0, *ts); \
+}
+KT_RD(w_mr8, uint8, o_mr8, 0, 1)  KT_RD(w_mr16, uint16, o_mr16, 0, 2)  KT_RD(w_mr32, uint32, o_mr32, 0, 4)
+KT_RD(w_ir8, uint8, o_ir8, 1, 1)  KT_RD(w_ir16, uint16, o_ir16, 1, 2)  KT_RD(w_ir32, uint32, o_ir32, 1, 4)
+KT_WR(w_mw8, uint8, o_mw8, 0, 1)  KT_WR(w_mw16, uint16, o_mw16, 0, 2)  KT_WR(w_mw32, uint32, o_mw32, 0, 4)
+KT_WR(w_iw8, uint8, o_iw8, 1, 1)  KT_WR(w_iw16, uint16, o_iw16, 1, 2)  KT_WR(w_iw32, uint32, o_iw32, 1, 4)
+
+void v810kt_wrap(int which, void *p8, void *p16, void *p32)
+{
+	if(!kt_init) kt_setup();
+	if(!kt_f) return;
+#define WRAP(o, w, p, T) { T *pp = (T *)(p); if(*pp) { o = *pp; *pp = w; } }
+	switch(which)
+	{
+	 case 0: WRAP(o_mr8, w_mr8, p8, r8_t) WRAP(o_mr16, w_mr16, p16, r16_t) WRAP(o_mr32, w_mr32, p32, r32_t) break;
+	 case 1: WRAP(o_mw8, w_mw8, p8, w8_t) WRAP(o_mw16, w_mw16, p16, w16_t) WRAP(o_mw32, w_mw32, p32, w32_t) break;
+	 case 2: WRAP(o_ir8, w_ir8, p8, r8_t) WRAP(o_ir16, w_ir16, p16, r16_t) WRAP(o_ir32, w_ir32, p32, r32_t) break;
+	 case 3: WRAP(o_iw8, w_iw8, p8, w8_t) WRAP(o_iw16, w_iw16, p16, w16_t) WRAP(o_iw32, w_iw32, p32, w32_t) break;
+	}
+#undef WRAP
+}
+
+static void kt_atexit(void) __attribute__((destructor));
+static void kt_atexit(void) { kt_close(); }
+#endif
