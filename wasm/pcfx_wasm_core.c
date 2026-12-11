@@ -1,3 +1,4 @@
+#include "pcfx_lzh.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -116,6 +117,49 @@ static void wasm_audio_callback(void *userdata, const int16_t *samples, uint32_t
 __attribute__((export_name("pcfx_wasm_malloc")))
 uint32_t pcfx_wasm_malloc(uint32_t size) { return (uint32_t)(uintptr_t)malloc(size ? size : 1); }
 
+/* LZH/LHA archives: the page copies the archive into wasm memory, calls
+ * pcfx_wasm_lzh_expand(), then reads each file back with the accessors
+ * below (name, size, data) and registers it like a zip entry. */
+typedef struct { char name[512]; uint8_t* data; uint32_t size; } WasmLzhEntry;
+static WasmLzhEntry* lzh_entries;
+static uint32_t lzh_count, lzh_cap;
+static char lzh_error[512];
+
+static int wasm_lzh_cb(void* user, const char* name, const uint8_t* data, size_t size, char* err, size_t err_size)
+{
+    (void)user;
+    if(lzh_count == lzh_cap)
+    {
+        uint32_t cap = lzh_cap ? lzh_cap * 2u : 32u;
+        WasmLzhEntry* n = (WasmLzhEntry*)realloc(lzh_entries, cap * sizeof(*n));
+        if(!n) { snprintf(err, err_size, "out of memory"); return 0; }
+        lzh_entries = n;
+        lzh_cap = cap;
+    }
+    WasmLzhEntry* e = &lzh_entries[lzh_count];
+    e->data = (uint8_t*)malloc(size ? size : 1);
+    if(!e->data) { snprintf(err, err_size, "out of memory"); return 0; }
+    memcpy(e->data, data, size);
+    e->size = (uint32_t)size;
+    snprintf(e->name, sizeof(e->name), "%s", name);
+    lzh_count++;
+    return 1;
+}
+
+__attribute__((export_name("pcfx_wasm_lzh_expand")))
+uint32_t pcfx_wasm_lzh_expand(uint32_t ptr, uint32_t size)
+{
+    for(uint32_t i = 0; i < lzh_count; i++) free(lzh_entries[i].data);
+    lzh_count = 0;
+    lzh_error[0] = 0;
+    int n = PCFX_LzhForEach((const uint8_t*)(uintptr_t)ptr, size, wasm_lzh_cb, NULL, lzh_error, sizeof(lzh_error));
+    return n > 0 ? (uint32_t)n : 0u;
+}
+__attribute__((export_name("pcfx_wasm_lzh_error"))) uint32_t pcfx_wasm_lzh_error(void) { return (uint32_t)(uintptr_t)lzh_error; }
+__attribute__((export_name("pcfx_wasm_lzh_name"))) uint32_t pcfx_wasm_lzh_name(uint32_t i) { return i < lzh_count ? (uint32_t)(uintptr_t)lzh_entries[i].name : 0u; }
+__attribute__((export_name("pcfx_wasm_lzh_data"))) uint32_t pcfx_wasm_lzh_data(uint32_t i) { return i < lzh_count ? (uint32_t)(uintptr_t)lzh_entries[i].data : 0u; }
+__attribute__((export_name("pcfx_wasm_lzh_size"))) uint32_t pcfx_wasm_lzh_size(uint32_t i) { return i < lzh_count ? lzh_entries[i].size : 0u; }
+
 __attribute__((export_name("pcfx_wasm_heap_used")))
 uint32_t pcfx_wasm_heap_used(void) { return __pcfx_wasm_heap_used(); }
 
@@ -125,6 +169,8 @@ void pcfx_wasm_reset_heap(void)
     if(emu) { pcfx_headless_destroy(emu); emu = NULL; }
     pcfx_wasm_vfs_clear();
     __pcfx_wasm_heap_reset();
+    lzh_entries = NULL;
+    lzh_count = lzh_cap = 0;
     interlace_ready = 0;
     interlace_active = 0;
     save_buf = NULL;

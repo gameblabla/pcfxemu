@@ -43,7 +43,7 @@ WASM_EXPORTS := \
   --export=pcfx_wasm_get_frame_count --export=pcfx_wasm_get_media_kind --export=pcfx_wasm_get_audio_rate \
   --export=pcfx_wasm_get_audio_ptr --export=pcfx_wasm_get_audio_frames --export=pcfx_wasm_audio_consume \
   --export=pcfx_wasm_save_state \
-  --export=pcfx_wasm_get_save_ptr --export=pcfx_wasm_get_save_size --export=pcfx_wasm_load_state
+  --export=pcfx_wasm_get_save_ptr --export=pcfx_wasm_get_save_size --export=pcfx_wasm_load_state --export=pcfx_wasm_lzh_expand --export=pcfx_wasm_lzh_error --export=pcfx_wasm_lzh_name --export=pcfx_wasm_lzh_data --export=pcfx_wasm_lzh_size
 
 CORE_SRCS := $(shell find headless shell/emu shell/video/headless shell/audio/headless shell/input/headless mednafen deps/libchdr/src deps/lzma-19.00/src deps/zlib-1.2.11 wasm/libc/src -name '*.c' | grep -v headless/pcfx_headless_cli.c | grep -v deps/zlib-1.2.11/example.c | grep -v deps/zlib-1.2.11/minigzip.c | grep -v 'deps/zlib-1.2.11/gz') sdl3/pcfx_interlace.c wasm/pcfx_wasm_core.c
 OBJS := $(patsubst %.c,$(BUILD_DIR)/%.o,$(CORE_SRCS))

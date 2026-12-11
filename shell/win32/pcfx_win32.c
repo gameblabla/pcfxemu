@@ -32,6 +32,7 @@
 #include "resource.h"
 #include "mednafen/cdrom/cdromif.h"
 #include "pcfx_zip.h"
+#include "pcfx_lzh.h"
 
 void KING_SetChromaFilter(bool on);
 bool KING_GetChromaFilter(void);
@@ -46,7 +47,7 @@ bool KING_GetChromaFilter(void);
 
 /* Extensions accepted by File > Load and by dropping a file on the window. */
 static const char* const g_media_exts[] = {
-    ".cue", ".ccd", ".toc", ".chd", ".m3u", ".bin", ".iso", ".img", ".ex", ".exe", ".pcfxboot", ".zip"
+    ".cue", ".ccd", ".toc", ".chd", ".m3u", ".bin", ".iso", ".img", ".ex", ".exe", ".pcfxboot", ".zip", ".lzh", ".lha"
 };
 
 #if defined(PCFX_WIN32_HAVE_D3D11)
@@ -973,7 +974,7 @@ static HMENU build_menu(void)
     HMENU input = CreatePopupMenu();
     HMENU help = CreatePopupMenu();
 
-    AppendMenuA(file, MF_STRING, ID_FILE_LOAD, "&Load Disc / EXE / ZIP...\tCtrl+O");
+    AppendMenuA(file, MF_STRING, ID_FILE_LOAD, "&Load Disc / EXE / ZIP / LZH...\tCtrl+O");
 #ifdef PCFX_ENABLE_PHYSICAL_CD
     AppendMenuA(file, MF_STRING, ID_FILE_LOAD_PHYSICAL, "Load &Physical CD-ROM");
     AppendMenuA(file, MF_STRING, ID_FILE_SWAP_PHYSICAL, "&Swap to Physical CD-ROM");
@@ -1473,7 +1474,7 @@ static int open_audio_once(HWND hwnd)
     return g_audio_open;
 }
 
-/* A zip archive (PC-FXGA HuEXE programs with their data files, or a disc
+/* A zip or LZH archive (PC-FXGA HuEXE programs with their data files, or a disc
  * image) is unpacked to %TEMP%\PCFXEmu\<archive name>, and the disc image or
  * executable inside it is loaded from there.  The archive name stays the game
  * name, so SRAM, save states and per-game settings follow the archive. */
@@ -1494,13 +1495,15 @@ static int extract_zip_media(HWND hwnd, const char* zip_path, char* media, size_
 
     char err[512];
     HCURSOR old_cursor = SetCursor(LoadCursor(NULL, IDC_WAIT));
-    const int ok = PCFX_ZipExtractMedia(zip_path, dest, media, media_size, err, sizeof(err));
+    const int is_lzh = PCFX_LzhIsArchivePath(zip_path);
+    const int ok = is_lzh ? PCFX_LzhExtractMedia(zip_path, dest, media, media_size, err, sizeof(err))
+                          : PCFX_ZipExtractMedia(zip_path, dest, media, media_size, err, sizeof(err));
     SetCursor(old_cursor);
     if(!ok)
     {
         char msg[1024];
         snprintf(msg, sizeof(msg), "%s\n\n%s", path_basename_win32(zip_path), err);
-        pcfx_message_box(hwnd, msg, "PCFXEmu - Zip archive", MB_ICONERROR | MB_OK);
+        pcfx_message_box(hwnd, msg, is_lzh ? "PCFXEmu - LZH archive" : "PCFXEmu - Zip archive", MB_ICONERROR | MB_OK);
     }
     return ok;
 }
@@ -1512,7 +1515,7 @@ static int load_game_path(HWND hwnd, const char* path)
 
     const char* archive = NULL;
     char extracted[4096];
-    if(PCFX_ZipIsArchivePath(path))
+    if(PCFX_ZipIsArchivePath(path) || PCFX_LzhIsArchivePath(path))
     {
         if(!extract_zip_media(hwnd, path, extracted, sizeof(extracted)))
             return 0;
@@ -1625,7 +1628,7 @@ static void handle_drop_files(HWND hwnd, HDROP drop)
     if(!is_media_path(chosen))
     {
         pcfx_message_box(hwnd, "Drop a PC-FX disc image (.cue, .ccd, .toc, .chd, .m3u, .bin, .iso, .img), "
-                               "a PC-FX executable (.ex, .exe, .pcfxboot), or a .zip archive holding one.",
+                               "a PC-FX executable (.ex, .exe, .pcfxboot), or a .zip / .lzh archive holding one.",
                          "PCFXEmu - Unsupported file", MB_ICONWARNING | MB_OK);
         return;
     }
@@ -1657,7 +1660,7 @@ static void browse_load(HWND hwnd)
     memset(&ofn, 0, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = "PC-FX / PC-FXGA images\0*.cue;*.ccd;*.toc;*.chd;*.m3u;*.bin;*.iso;*.img;*.ex;*.exe;*.zip\0Zip archives\0*.zip\0All files\0*.*\0";
+    ofn.lpstrFilter = "PC-FX / PC-FXGA images\0*.cue;*.ccd;*.toc;*.chd;*.m3u;*.bin;*.iso;*.img;*.ex;*.exe;*.zip;*.lzh;*.lha\0Zip archives\0*.zip\0LZH archives\0*.lzh;*.lha\0All files\0*.*\0";
     ofn.lpstrFile = path;
     ofn.nMaxFile = sizeof(path);
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;

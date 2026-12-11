@@ -17,6 +17,7 @@
 #include "menu.h"
 #include "config.h"
 #include "settings.h"
+#include "pcfx_lzh.h"
 
 void pcfx_headless_set_paths(const char* bios_dir, const char* save_dir);
 void pcfx_headless_input_set_pad(uint16_t state);
@@ -358,9 +359,33 @@ int pcfx_headless_load_cd(PCFX_Headless* emu, const char* cd_path)
     if(!cd_path || !cd_path[0])
         return pcfx_headless_boot_bios(emu);
     char resolved_path[1024];
+    const char* name_path = NULL;
+#if !defined(PCFX_WASM)
+    /* LZH/LHA archive (PC-FXGA programs with their data files): unpack to
+     * <save dir>/lzhmedia_<archive> and load the disc image or executable
+     * found in it; the archive name stays the game name. */
+    char extracted[4096];
+    if(PCFX_LzhIsArchivePath(cd_path))
+    {
+        char dest[4096], id[256], err[512];
+        const char* base = strrchr(cd_path, '/');
+#ifdef _WIN32
+        const char* bs = strrchr(cd_path, '\\');
+        if(!base || (bs && bs > base)) base = bs;
+#endif
+        snprintf(id, sizeof(id), "%s", base ? base + 1 : cd_path);
+        char* dot = strrchr(id, '.');
+        if(dot && dot != id) *dot = 0;
+        snprintf(dest, sizeof(dest), "%s/lzhmedia_%s", save_path[0] ? save_path : ".", id);
+        if(!PCFX_LzhExtractMedia(cd_path, dest, extracted, sizeof(extracted), err, sizeof(err)))
+            return set_error(emu, "%s: %s", cd_path, err);
+        name_path = cd_path;
+        cd_path = extracted;
+    }
+#endif
     if(!resolve_homebrew_path(cd_path, resolved_path, sizeof(resolved_path)))
         return set_error(emu, "game path is not a regular file or a directory containing .EX/.EXE: %s", cd_path ? cd_path : "(null)");
-    make_game_name(resolved_path);
+    make_game_name(name_path ? name_path : resolved_path);
     if(!Load_Game_Memory(resolved_path))
         return set_error(emu, "failed to load game or BIOS from --bios-dir: %s", home_path);
     Load_Configuration();

@@ -1274,10 +1274,11 @@ static void render_game(struct App* app)
 }
 
 static const SDL_DialogFileFilter k_load_filters[] = {
-    { "PC-FX / PC-FXGA media", "cue;ccd;toc;m3u;chd;iso;bin;img;ex;exe;zip" },
+    { "PC-FX / PC-FXGA media", "cue;ccd;toc;m3u;chd;iso;bin;img;ex;exe;zip;lzh;lha" },
     { "CD images", "cue;ccd;toc;m3u;chd;iso;bin;img" },
     { "PC-FXGA homebrew", "ex;exe" },
     { "ZIP archives", "zip" },
+    { "LZH/LHA archives", "lzh;lha" },
     { "All files", "*" }
 };
 
@@ -2527,7 +2528,7 @@ static void print_usage(const char* argv0)
 #ifdef PCFX_ENABLE_PHYSICAL_CD
             " [--physical-cd[=DEVICE]|--cdrom [INDEX]]"
 #endif
-            " game.cue|game.chd|game.zip|homebrew_dir|program.EX\n\n"
+            " game.cue|game.chd|game.zip|game.lzh|homebrew_dir|program.EX\n\n"
 #ifdef PCFX_ENABLE_PHYSICAL_CD
             "Physical CD-ROM: --physical-cd opens the default drive; --cdrom [INDEX] opens the default drive or Linux /dev/srINDEX (0 selects /dev/sr0); --cdrom=/dev/sr0 selects a device path.\n"
 #endif

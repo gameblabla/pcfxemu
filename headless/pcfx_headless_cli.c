@@ -40,7 +40,7 @@ struct DumpList
 static void usage(const char* argv0)
 {
     fprintf(stderr,
-        "Usage: %s [options] [game.cue|game.chd|game.toc|game.bin|game.iso|playlist.m3u|program.ex|raw.pcfxboot]\n"
+        "Usage: %s [options] [game.cue|game.chd|game.toc|game.bin|game.iso|playlist.m3u|program.ex|archive.lzh|raw.pcfxboot]\n"
         "\n"
         "Options:\n"
         "  --bios-dir DIR          Directory or BIOS file; accepts pcfx.rom, pcfxbios.bin, pcfxv101.bin, pcfxga.rom (auto-searches $HOME/.pcfxemu)\n"

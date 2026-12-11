@@ -551,18 +551,48 @@ async function expandZipArchive(file) {
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+// LZH/LHA archives (PC-FXGA GMAKER programs such as Maze2D.lzh) are decoded by
+// the wasm core (shell/emu/pcfx_lzh.c); entries come back like expandZipArchive's.
+async function expandLzhArchive(file) {
+  if (!wasm || typeof wasm.pcfx_wasm_lzh_expand !== 'function') throw new Error('this wasm core cannot read LZH archives');
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const ptr = wasm.pcfx_wasm_malloc(bytes.byteLength || 1);
+  if (!ptr) throw new Error('wasm allocation failed for the LZH archive');
+  wasmU8().set(bytes, ptr);
+  const count = wasm.pcfx_wasm_lzh_expand(ptr, bytes.byteLength);
+  const cstr = (p) => { const m = wasmU8(); let e = p; while (m[e]) e++; return new TextDecoder().decode(m.subarray(p, e)); };
+  if (!count) throw new Error(`LZH: ${cstr(wasm.pcfx_wasm_lzh_error()) || 'archive could not be read'}`);
+  const out = [];
+  const seen = new Set();
+  for (let i = 0; i < count; i++) {
+    const fullName = cstr(wasm.pcfx_wasm_lzh_name(i)).replace(/\\/g, '/');
+    if (!fullName || fullName.endsWith('/') || fullName.split('/').includes('..')) continue;
+    const name = baseName(fullName);
+    if (!name || name.startsWith('.')) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) throw new Error(`LZH archive contains duplicate media basename: ${name}`);
+    seen.add(key);
+    const p = wasm.pcfx_wasm_lzh_data(i), n = wasm.pcfx_wasm_lzh_size(i);
+    const data = wasmU8().slice(p, p + n);
+    out.push({ name, size: data.byteLength, bytes: data });
+  }
+  if (!out.length) throw new Error('LZH archive contains no usable files');
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
 async function expandSelectedMedia(fileList) {
   const files = [...fileList];
-  if (files.length !== 1) throw new Error('Select exactly one file: a .chd, a PC-FXGA .ex/.exe, or a .zip archive containing sidecars');
+  if (files.length !== 1) throw new Error('Select exactly one file: a .chd, a PC-FXGA .ex/.exe, or a .zip/.lzh archive containing sidecars');
   const file = files[0];
   const name = String(file.name || '').toLowerCase();
   if (name.endsWith('.chd')) return [file];
   if (name.endsWith('.ex') || name.endsWith('.exe')) return [file];
   if (name.endsWith('.zip')) return expandZipArchive(file);
+  if (name.endsWith('.lzh') || name.endsWith('.lha')) return expandLzhArchive(file);
   if (name.endsWith('.cue') || name.endsWith('.bin') || name.endsWith('.iso') || name.endsWith('.toc') || name.endsWith('.m3u')) {
     throw new Error('Browser loading accepts one file only; package cue/bin or other sidecar sets into a .zip archive, or use .chd');
   }
-  throw new Error('Unsupported browser media. Use .chd, .ex/.exe, or .zip with sidecars inside.');
+  throw new Error('Unsupported browser media. Use .chd, .ex/.exe, or .zip/.lzh with sidecars inside.');
 }
 
 const HOST_FILE_THRESHOLD = 8 * 1024 * 1024;
