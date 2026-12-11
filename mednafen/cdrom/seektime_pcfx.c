@@ -1,13 +1,10 @@
 /*
- * PC-FX CD-ROM seek delay, calibrated against retail hardware.
- *
- * The PCE spiral/zone model supplies the head-travel curve; the Queen of Queens
- * hardware comparison calibrated its resulting latency to 0.6 for the PC-FX.
- * Keep this PC-FX-specific calibration here rather than changing the shared PCE
- * model used by PC Engine emulation.
+ * PC-FX CD-ROM seek delay.  Two disc media profiles: pressed (retail, default) and CD-R (burned discs, the lab model);
+ * see PCFX_GetCDMedia().  The PCE spiral/zone model supplies the head-travel curve for both.
  */
 #include <stdlib.h>
 #include <stdio.h>
+#include <stdbool.h>
 #include "seektime_pcfx.h"
 
 typedef struct
@@ -111,8 +108,77 @@ static float seek_interp(const SeekNode *n, int count, float d)
 
 static float PCFX_CDSeekMS_Old(int start_sector, int target_sector);
 
+/* ---- disc media profile ---------------------------------------------------------------------------
+ * The measured model above came from burned CD-Rs (DIAG5, the FE_game labs).  A CD-R's weaker reflection makes the
+ * same drive seek, lock and settle far more slowly than on a pressed disc: retail games load much faster on a console
+ * than those lab figures predict (Queen of Queens' boot and loads, PDG's 60 fps capture of a retail console, 2026-11).
+ * PCFX_CD_MEDIA_PRESSED (default) uses PDG's retail fit; PCFX_CD_MEDIA_CDR the lab model.  PCFXEMU_CD_MEDIA=cdr|pressed
+ * or PCFX_SetCDMedia() selects. */
+static int cd_media = -1;
+
+void PCFX_SetCDMedia(int media)
+{
+    cd_media = media == PCFX_CD_MEDIA_CDR ? PCFX_CD_MEDIA_CDR : PCFX_CD_MEDIA_PRESSED;
+}
+
+int PCFX_GetCDMedia(void)
+{
+    if(cd_media < 0)
+    {
+        const char *e = getenv("PCFXEMU_CD_MEDIA");
+        cd_media = (e && (e[0] == 'c' || e[0] == 'C')) ? PCFX_CD_MEDIA_CDR : PCFX_CD_MEDIA_PRESSED;
+    }
+    return cd_media;
+}
+
+/* Dave Shadoff's PC Engine seek curve exactly as PDG's seektime_pce.cpp computes it (its integer divisions included):
+ * the retail table below is indexed by its values. */
+static float pce_curve_ms(int start_sector, int target_sector)
+{
+    const int si = pcfx_find_sector_group(start_sector), ti = pcfx_find_sector_group(target_sector);
+    const int d = abs(target_sector - start_sector);
+    float tracks;
+    if(ti == si)
+        tracks = (float)(d / pcfx_sector_groups[ti].sec_per_revolution);
+    else if(ti > si)
+        tracks = (float)((pcfx_sector_groups[si].sec_end - start_sector) / pcfx_sector_groups[si].sec_per_revolution
+               + (target_sector - pcfx_sector_groups[ti].sec_start) / pcfx_sector_groups[ti].sec_per_revolution)
+               + 1606.48f * (float)(ti - si - 1);
+    else
+        tracks = (float)((start_sector - pcfx_sector_groups[si].sec_start) / pcfx_sector_groups[si].sec_per_revolution
+               + (pcfx_sector_groups[ti].sec_end - target_sector) / pcfx_sector_groups[ti].sec_per_revolution)
+               + 1606.48f * (float)(si - ti - 1);
+    const float rot = pcfx_sector_groups[ti].rotation_ms_1x;
+    if(d <= 3) return 100.0f + rot * 0.75f;
+    if(d < 7) return 150.0f + rot * 0.75f;
+    if(tracks <= 80.0f) return 283.0f + rot * 0.75f;
+    if(tracks <= 160.0f) return 366.0f + rot * 0.75f;
+    if(tracks <= 644.0f) return 366.0f + rot * 0.75f + (tracks - 161.0f) * 16.66f / 80.0f;
+    return 600.0f + rot * 0.5f + (tracks - 644.0f) * 16.66f / 195.0f;
+}
+
+/* Retail (pressed disc) seek: PDG pcfx-pdg-mednafen scsicd.cpp, pcfx.cd_seek_model 1 (2026-11-27/30).  x is the PC Engine
+ * curve for this seek less its value for a same-spot read; rows are console figures from PDG's diagnostic discs D1/D5 and,
+ * for 2000..21000 sectors, nine Queen of Queens load gaps on a retail console (every gap within 0.1 s).  Linear between
+ * rows, extrapolated past the last. */
+static float PCFX_CDSeekMS_Pressed(int start_sector, int target_sector)
+{
+    static const float fwd[][2] = { { 0, 0 }, { 183, 140 }, { 285, 215 }, { 592, 240 }, { 678, 494 }, { 1003, 542 }, { 1283, 667 } };
+    static const float back[][2] = { { 0, 110 }, { 183, 140 }, { 274, 228 }, { 530, 582 }, { 1183, 786 } };
+    const bool is_back = target_sector < start_sector;
+    const float (*t)[2] = is_back ? back : fwd;
+    const int n = is_back ? 5 : 7;
+    float x = pce_curve_ms(start_sector, target_sector) - pce_curve_ms(start_sector, start_sector);
+    int i = 1;
+    if(x < 0.0f) x = 0.0f;
+    while(i < n - 1 && x > t[i][0]) i++;
+    return t[i - 1][1] + (x - t[i - 1][0]) * (t[i][1] - t[i - 1][1]) / (t[i][0] - t[i - 1][0]);
+}
+
 float PCFX_CDSeekMS(int start_sector, int target_sector)
 {
+    if(PCFX_GetCDMedia() == PCFX_CD_MEDIA_PRESSED)
+        return PCFX_CDSeekMS_Pressed(start_sector, target_sector);
     static int model = -1;
     if(model < 0)
     {

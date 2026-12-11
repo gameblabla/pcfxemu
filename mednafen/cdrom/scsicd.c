@@ -391,9 +391,25 @@ static int32 PCFXReqDelayClocks(uint8 op)
 {
 	static int64 subq_ns = -1;
 	if(subq_ns < 0) { const char *e = getenv("PCFXEMU_SUBQ_BYTE_US"); subq_ns = (e && e[0]) ? (int64)atoi(e) * 1000 : PCFX_SUBQ_BYTE_NS; }
+	/* PCFX_REQ_DELAY_NS comes from CD-R runs of the FE_game lab (CPU PIO 36..44 fields, spread like a burned disc starving the
+	 * drive, not like a fixed handshake).  On a pressed disc it made Queen of Queens' boot reads (CPU PIO, 531 sectors) bus-bound
+	 * at 8.7 ms a sector, 1.8 s long; Mednafen's immediate REQ matched PDG's retail console capture.  READ SUB Q keeps its own
+	 * measured byte time. */
+	if(op != 0xDD && PCFX_GetCDMedia() == PCFX_CD_MEDIA_PRESSED)
+		return 0;
 	return (int32)((int64)System_Clock * (op == 0xDD ? subq_ns : PCFX_REQ_DELAY_NS) / 1000000000);
 }
 #define PCFX_READAHEAD           32
+/* Pressed (retail) discs, PCFX_GetCDMedia(): PDG's console figures and retail fit (pcfx-pdg-mednafen docs, 2026-11):
+ *  * read-ahead 120 sectors (diagnostic disc D5: a read 10 sectors on after 5..30 s idle answers in 6..8 ms);
+ *  * no READ latency on top of the seek table: the table's same-spot row is 0, and a per-READ latency fitted to the
+ *    Queen of Queens load gaps comes out negative (-0.12 s);
+ *  * after the motor stopped, the 26-field lock only: the 7x slow sectors for 370 fields are a burned-disc effect (on
+ *    PDG's D2 the first read after several idle minutes took 26 fields).
+ * TEST UNIT READY and the other commands keep their firmware latency (media-independent). */
+#define PCFX_READAHEAD_PRESSED   120
+static inline bool PCFX_CDR(void) { return PCFX_GetCDMedia() == PCFX_CD_MEDIA_CDR; }
+static inline int64 PCFX_ReadAheadSectors(void) { return PCFX_CDR() ? PCFX_READAHEAD : PCFX_READAHEAD_PRESSED; }
 #define PCFX_BUFFER_SECTOR_DIV   4
 static float PCFXLatencyFields(void)
 {
@@ -806,7 +822,7 @@ static int32 PCFX_SectorClocks(void)
 static int32 PCFX_SpinSectorClocks(void)
 {
 	const int64 slow = PCFX_MSToClocks(PCFX_SPINUP_SLOW_FIELDS * PCFX_FIELD_MS);
-	return monotonic_timestamp - PCFXSpinStart < slow ? (int32)(PCFX_SectorClocks() * PCFX_SPINUP_SLOW) : PCFX_SectorClocks();
+	return PCFX_CDR() && monotonic_timestamp - PCFXSpinStart < slow ? (int32)(PCFX_SectorClocks() * PCFX_SPINUP_SLOW) : PCFX_SectorClocks();
 }
 
 /* TODO : To RESEARCH — the measured READ latency is separate from these
@@ -2615,7 +2631,7 @@ static void DoREADBase(uint32 sa, uint32 sc)
 			if(PCFXRAValid)		/* where the read-ahead got to */
 			{
 				int64 got = (monotonic_timestamp - PCFXRATime) / PCFX_SectorClocks();
-				if(got > PCFX_READAHEAD) got = PCFX_READAHEAD;
+				if(got > PCFX_ReadAheadSectors()) got = PCFX_ReadAheadSectors();
 				if(sa >= PCFXRAStart && sa < PCFXRAStart + (uint32)got)
 				{
 					buffered = true;
@@ -3648,7 +3664,7 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 					{
 						const uint8 op = cd.command_buffer[0];
 						const bool rd = op == 0x08 || op == 0x28 || op == 0xA8;
-						PCFXCmdTimer = PCFX_MSToClocks((rd ? PCFX_READ_LATENCY_FIELDS : PCFXLatencyFields()) * PCFX_FIELD_MS);
+						PCFXCmdTimer = PCFX_MSToClocks((rd ? (PCFX_CDR() ? PCFX_READ_LATENCY_FIELDS : 0.0f) : PCFXLatencyFields()) * PCFX_FIELD_MS);
 					}
 					if(PCFXCmdTimer < 1)
 						PCFXCmdTimer = 1;	/* zero latency: run on the next scheduler step */
