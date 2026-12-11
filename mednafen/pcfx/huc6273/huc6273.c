@@ -70,6 +70,10 @@ enum { FB_W = 256, FB_H = 240, TEX_W = 256, TEX_H = 256 };
 
 // FARL/HuC6273 control bits used by the first-pass renderer.
 enum { TE_CTRL_ICM = 1 << 0, TE_CTRL_NNF = 1 << 1, TE_CTRL_BCE = 1 << 2, TE_CTRL_LTEN = 1 << 5, TE_CTRL_SPEN = 1 << 4, TE_CTRL_RJM = 1 << 9, PE_CTRL_C12M = 1 << 10, PE_CTRL_ZCAT = 1 << 9, PE_CTRL_OLEN = 1 << 8, PE_CTRL_TLEN = 1 << 5, PE_CTRL_TLM = 1 << 4 };
+// PE target register (NEC C6273_5 3.6.9.2): RBSEL bit 0 (Read pixel from the
+// Z buffer when 1), WBEN[1..0] in bits 2..1 (01 display buffer, 10 Z buffer).
+// WBEN gates every display/Z buffer write: primitives, Put image, Fill buffer.
+enum { PE_TGT_RBSEL = 1 << 0, PE_TGT_WBEN_D = 1 << 1, PE_TGT_WBEN_Z = 1 << 2 };
 
 
 static uint16 FIFOControl;
@@ -423,9 +427,13 @@ static void ClearZTo(int32 z)
   ZBuffer[i] = z;
 }
 
+// Z buffer values are NEC's device Z (C6273_2 1.2.3, C6273_3 1.4.3): 16 bits,
+// zd = 65536 x zs + 65535, 0x0000 the farthest and 0xFFFF the nearest.  The
+// same scale is used by polygons, Fill buffer, Put image, Read pixel, the
+// clear Z value register and sprite Z values.
 static void ClearZ(void)
 {
- ClearZTo(-0x7FFFFFFF);
+ ClearZTo(0);
 }
 
 static void ClearAuroraFrameStorage(bool reset_buffer_indices)
@@ -595,7 +603,9 @@ static void ClearDrawBufferForNextFrame(void)
   memset(FrameBuffer[DrawBuffer], 0, sizeof(FrameBuffer[DrawBuffer]));
   memset(FrameValid[DrawBuffer], 0, sizeof(FrameValid[DrawBuffer]));
  }
- ClearZ();
+ // The Z buffer is cleared with the PE clear Z value register (NEC C6273_5
+ // 3.6.9.5).
+ ClearZTo(PE[4]);
 }
 
 static unsigned BufferSwapLockFrames(uint16 frame_control)
@@ -745,11 +755,6 @@ static MDFN_Pixel BGR444ToNativeExpanded8(uint16 c)
  return BGR444ToNative((uint16)((b << 8) | (g << 4) | r));
 }
 
-static inline int32 Fixed115ToInt(uint16 v)
-{
- return (int32)S16(v);
-}
-
 typedef struct Vtx
 {
  // Clip-space position: [x' y' z' W] = Mobj . [x y z 1] (NEC HuC6273 manual
@@ -776,19 +781,26 @@ typedef enum
  CULL_TRANSFORMED_NORMAL,
 } CullMode;
 
-static int TEWin(uint8 addr, int def)
+// TE default colour register (NEC C6273_5 3.6.8.13): only the low 12 bits
+// are valid (software is to write 0 to the upper four; the register does not
+// hold them, see the TE writes).  0 is an ordinary colour; reset loads 0x0FFF.
+static inline uint16 DefaultColor(void)
 {
- uint16 v = TE[addr];
- return v ? (int)S16(v) : def;
+ return TE[90] & 0x0FFF;
+}
+
+static inline int TEWin(uint8 addr)
+{
+ return (int)S16(TE[addr]);
 }
 
 // Window scale (NEC 3.6.8.8): xd = scx * xs + trx, yd = scy * ys + try.
 static void VtxFinishProjection(Vtx* v)
 {
- const int sx_scale = TEWin(75, 128);
- const int sx_trans = TEWin(77, 128);
- const int sy_scale = TEWin(79, -128);
- const int sy_trans = TEWin(81, 128);
+ const int sx_scale = TEWin(75);
+ const int sx_trans = TEWin(77);
+ const int sy_scale = TEWin(79);
+ const int sy_trans = TEWin(81);
  const float w = v->cw;
  const float xs = v->cx / w;
  const float ys = v->cy / w;
@@ -797,7 +809,11 @@ static void VtxFinishProjection(Vtx* v)
  v->fsy = ys * sy_scale + sy_trans;
  v->sx = (int)lrintf(v->fsx);
  v->sy = (int)lrintf(v->fsy);
- v->zi = (int32)lrintf(v->zs * 32768.0f);
+ // Device Z, zd = 65536 x zs + 65535 (NEC C6273_2 1.2.3), 0..65535 for the
+ // Z clip range -1 < zs <= 0 that is rasterised (rounding at zs near -1
+ // would give -1; the Z buffer holds 16 bits).
+ int32 zd = (int32)lrintf(v->zs * 65536.0f) + 65535;
+ v->zi = zd < 0 ? 0 : (zd > 0xFFFF ? 0xFFFF : zd);
 }
 
 static void ProjectVertex(Vtx* out, uint16 xw, uint16 yw, uint16 zw, uint16 color, uint16 u, uint16 v)
@@ -869,8 +885,13 @@ static bool ReadXYZ(const uint16* cmd, size_t count, size_t* pos, Vtx* out, uint
  return true;
 }
 
+// Fill buffer (NEC C6273_5 3.6.10.1): x left, y top, x right, y bottom, then
+// the pixel value and the Z value, each buffer written only when PE target
+// WBEN enables it.
 static void FillRect(int xl, int yt, int xr, int yb, MDFN_Pixel native_color, int32 z_value)
 {
+ const bool write_d = (PE[1] & PE_TGT_WBEN_D) != 0;
+ const bool write_z = (PE[1] & PE_TGT_WBEN_Z) != 0;
  if(xl > xr) huc_swap_int(&xl, &xr);
  if(yt > yb) huc_swap_int(&yt, &yb);
  xl = huc_max_int(0, huc_min_int(FB_W - 1, xl));
@@ -882,9 +903,13 @@ static void FillRect(int xl, int yt, int xr, int yb, MDFN_Pixel native_color, in
   for(int x = xl; x <= xr; x++)
   {
    const int o = y * FB_W + x;
-   FrameBuffer[DrawBuffer][o] = native_color;
-   FrameValid[DrawBuffer][o] = HUC6273_PIX_DRAWN;
-   ZBuffer[o] = z_value;
+   if(write_d)
+   {
+    FrameBuffer[DrawBuffer][o] = native_color;
+    FrameValid[DrawBuffer][o] = HUC6273_PIX_DRAWN;
+   }
+   if(write_z)
+    ZBuffer[o] = z_value;
   }
 }
 
@@ -910,21 +935,6 @@ static uint16 CompressIC(uint16 v, uint16 mask)
    ob++;
   }
  return out & 0x1FF;
-}
-
-static bool FARLDefaultI5C4Word(uint16 pix, uint16 mask)
-{
- return ((mask & 0x0FFF) == 0x0F8F) && (pix & 0x1000);
-}
-
-static uint16 FARLDefaultI5C4Index(uint16 pix)
-{
- // FARL/GMAKER default-colour register values in I5C4 mode are byte-style
- // intensity/colour selectors, not PE-mask-packed 12-bit source pixels.
- // The hardware path resolves those selectors directly to the I5C4 VCE row;
- // compressing them through PE[7] drops the high intensity bit and makes
- // default-coloured HuC6273 meshes too dark and hue-shifted.
- return (uint16)((((pix >> 4) & 0x01F0) | ((pix - 1) & 0x000F)) & 0x01FF);
 }
 
 
@@ -1124,8 +1134,6 @@ static MDFN_Pixel ColorWordToNativeShaded(uint16 pix, float shade)
    // facet lighting by moving along the authored I5C4 intensity ramp, preserving
    // the PC-FXGA palette hue used by Bully Off's vehicle body panels.
    return FXVCE_GetPaletteNative(FARLDefaultI5C4IndexShaded(pix, shade));
-  if(FARLDefaultI5C4Word(pix, mask))
-   return FXVCE_GetPaletteNative(FARLDefaultI5C4Index(pix));
   const float ic_shade = ICMaterialShade(pix, shade);
   return ApplyNeutralPostPaletteShade(FXVCE_GetPaletteNative(CompressIC(ApplyICShade(pix, ic_shade), mask)), ic_shade);
  }
@@ -1296,6 +1304,14 @@ static float ComputeShadeFromNormal(float nx, float ny, float nz, bool textured)
  (void)textured;
  if(!(TE[255] & TE_CTRL_LTEN) || !(TE[255] & TE_CTRL_ICM))
   return 1.0f;
+ // TE control NNF (NEC C6273_5 3.6.8.6, the BCE/NNF tables): a normal that
+ // points in -z (after the normal matrix) is reversed before lighting, so
+ // both sides of a surface are lit.  The stored normal is left as it is; the
+ // line backface test uses the unreversed one.
+ if((TE[255] & TE_CTRL_NNF) && nz < 0.0f)
+ {
+  nx = -nx; ny = -ny; nz = -nz;
+ }
 
  const float ambient = (float)(TE[55] & 0x7FFF) / 32768.0f;
  const float diff1   = (float)(TE[57] & 0x7FFF) / 32768.0f;
@@ -1356,14 +1372,6 @@ static void ApplyFacetNormal(Vtx* v, float shade, float nx, float ny, float nz)
 {
  ApplyFacetNormalEx(v, shade, nx, ny, nz, nx, ny, nz);
  v->src_normal_valid = false;
-}
-
-static uint16 InterpWord(uint16 a, uint16 b, uint16 c, float fa, float fb, float fc)
-{
- int v = (int)lrintf((float)(a & 0x1FFF) * fa + (float)(b & 0x1FFF) * fb + (float)(c & 0x1FFF) * fc);
- if(v < 0) v = 0;
- if(v > 0x1FFF) v = 0x1FFF;
- return (uint16)v;
 }
 
 static MDFN_Pixel ColorWordToNative(uint16 pix)
@@ -1463,7 +1471,7 @@ static bool UseUnpackedICWordTexel(int bank, uint16 pix)
  if(pix & 0x7E00)
   return true;
 
- const uint16 dc = TE[90] ? TE[90] : 0x0FFF;
+ const uint16 dc = DefaultColor();
 
  // FARL object textures that are authored as low-valued I/C material words can
  // also occupy the unpacked plane.  Distinguish that material state from GMAKER
@@ -1626,8 +1634,6 @@ static MDFN_Pixel SpritePixelToNative(uint16 pix, bool direct_c12m_bgr, bool exp
   const uint16 mask = PE[7] ? (PE[7] & 0x0FFF) : 0x0FC7;
   if((pix & 0x0100) && (mask & 0x0FFF) == 0x0F8F)
    return FXVCE_GetPaletteNative(pix & 0x01FF);
-  if(FARLDefaultI5C4Word(pix, mask))
-   return FXVCE_GetPaletteNative(FARLDefaultI5C4Index(pix));
   return FXVCE_GetPaletteNative(CompressIC(pix, mask));
  }
  return FXVCE_GetPaletteNative(pix & 0x1FF);
@@ -1727,8 +1733,10 @@ static void DrawSpriteEntry(int sct_bank, int sct_no)
     continue;
 
    const int o = py * FB_W + px;
+   // NEC C6273_S1 (SCT word 1 bit 13, ZCMP): the pixel is drawn when the
+   // sprite Z is equal to or greater than the Z buffer value.
    if(zcmp && !(PE[3] & PE_CTRL_ZCAT) && FrameValid[DrawBuffer][o] &&
-      z <= ZBuffer[o])
+      z < ZBuffer[o])
     continue;
    FrameBuffer[DrawBuffer][o] = SpritePixelToNative(pix, direct_c12m_bgr, expand_8level_bgr);
    FrameValid[DrawBuffer][o] = HUC6273_PIX_DRAWN;
@@ -1773,13 +1781,12 @@ static void ExecuteSprites(void)
 
 static void GetTEWindowClip(int* clip_l, int* clip_t, int* clip_r, int* clip_b)
 {
+ // NEC C6273_5 3.6.8.7: the clip window is inclusive (left, top, right,
+ // bottom); right < left or bottom < top leaves nothing drawable.
  int l = TE[65] & 0x1FF;
  int t = TE[67] & 0x1FF;
  int r = TE[69] & 0x1FF;
  int b = TE[71] & 0x1FF;
-
- if(r <= l) { l = 0; r = FB_W - 1; }
- if(b <= t) { t = 0; b = FB_H - 1; }
 
  *clip_l = huc_max_int(0, huc_min_int(FB_W - 1, l));
  *clip_r = huc_max_int(0, huc_min_int(FB_W - 1, r));
@@ -1829,9 +1836,9 @@ static Vtx LerpClipVtx(const Vtx* A, const Vtx* B, float t)
  o.u = A->u + (B->u - A->u) * t;
  o.v = A->v + (B->v - A->v) * t;
  o.shade = A->shade + (B->shade - A->shade) * t;
- // I is interpolated (NEC 1.2.9); C stays that of A.  A colour word of 0
- // means "default colour" and is left as it is.
- if(A->color && B->color)
+ // I-C mode: I is interpolated (NEC 1.2.9); C stays that of A.  In index
+ // mode the colour word is a palette index and is kept whole.
+ if(TE[255] & TE_CTRL_ICM)
  {
   const float ia = (float)((A->color >> 6) & 0x3F), ib = (float)((B->color >> 6) & 0x3F);
   const int i = (int)lrintf(ia + (ib - ia) * t);
@@ -1906,10 +1913,13 @@ static void RasterTriangle(const Vtx* pa, const Vtx* pb, const Vtx* pc, bool tex
  if(minx > maxx || miny > maxy)
   return;
 
- const uint16 default_word = TE[90] ? TE[90] : 0x0FFF;
- const uint16 ca = a.color ? a.color : default_word;
- const uint16 cb = b.color ? b.color : default_word;
- const uint16 cc = c.color ? c.color : default_word;
+ // Every primitive decoder fills in each vertex's colour word (the vertex,
+ // facet or default colour, NEC 1.2.9.1); 0 is an ordinary colour.
+ const uint16 ca = a.color;
+ const uint16 cb = b.color;
+ const uint16 cc = c.color;
+ const bool write_d = (PE[1] & PE_TGT_WBEN_D) != 0;
+ const bool write_z = (PE[1] & PE_TGT_WBEN_Z) != 0;
  const float inv_area = 1.0f / (float)area64;
  // Drawing time: Z-compared or texture-mapped pixels are the slow kind.
  uint64* const px_count = (textured || !(PE[3] & PE_CTRL_ZCAT)) ? &CntPxSlow : &CntPxFast;
@@ -2002,7 +2012,9 @@ static void RasterTriangle(const Vtx* pa, const Vtx* pb, const Vtx* pc, bool tex
    }
    else
    {
-    const uint16 base_word = InterpWord(ca, cb, cc, fa, fb, fc);
+    // Index colour mode (NEC 1.2.9.2): the complete colour code of the last
+    // vertex is used for the whole primitive.
+    const uint16 base_word = (uint16)(cc & 0x0FFF);
     if(textured)
     {
      const float pa_ = fa * iwa, pb_ = fb * iwb, pc_ = fc * iwc;
@@ -2016,9 +2028,13 @@ static void RasterTriangle(const Vtx* pa, const Vtx* pb, const Vtx* pc, bool tex
      color = ColorWordToNativeShaded(base_word, shade);
    }
 
-   FrameBuffer[DrawBuffer][o] = color;
-   FrameValid[DrawBuffer][o] = HUC6273_PIX_DRAWN;
-   ZBuffer[o] = zi;
+   if(write_d)
+   {
+    FrameBuffer[DrawBuffer][o] = color;
+    FrameValid[DrawBuffer][o] = HUC6273_PIX_DRAWN;
+   }
+   if(write_z)
+    ZBuffer[o] = zi;
   }
 }
 
@@ -2048,12 +2064,11 @@ static void RasterTriangle(const Vtx* pa, const Vtx* pb, const Vtx* pc, bool tex
 static void DrawCoincidentLine(const Vtx* f, const Vtx* last, const Vtx* p, const Vtx* q, bool textured,
                                int x0_16, int y0_16, int x1_16, int y1_16)
 {
- const uint16 default_word = TE[90] ? TE[90] : 0x0FFF;
- const uint16 cf = f->color ? f->color : default_word;
- const uint16 cl = last->color ? last->color : default_word;
+ const uint16 cf = f->color;
+ const uint16 cl = last->color;
  const bool ic_mode = (TE[255] & TE_CTRL_ICM) && !(PE[3] & PE_CTRL_C12M);
  const float lit_i = (float)((cf >> 6) & 0x3F) * ICMaterialShade(cf, f->shade);
- const uint16 base_word = (uint16)(cl & 0x1FFF);
+ const uint16 base_word = (uint16)(cl & 0x0FFF);
  MDFN_Pixel flat = 0;
 
  // Untextured: one colour for the whole line.  I and the lighting factor come
@@ -2123,9 +2138,13 @@ static void DrawCoincidentLine(const Vtx* f, const Vtx* last, const Vtx* p, cons
     }
     if(draw)
     {
-     FrameBuffer[DrawBuffer][o] = color;
-     FrameValid[DrawBuffer][o] = HUC6273_PIX_DRAWN;
-     ZBuffer[o] = zi;
+     if(PE[1] & PE_TGT_WBEN_D)
+     {
+      FrameBuffer[DrawBuffer][o] = color;
+      FrameValid[DrawBuffer][o] = HUC6273_PIX_DRAWN;
+     }
+     if(PE[1] & PE_TGT_WBEN_Z)
+      ZBuffer[o] = zi;
     }
    }
   }
@@ -2205,27 +2224,109 @@ static void DrawTriangle(Vtx a, Vtx b, Vtx c, bool textured, CullMode cull_mode)
  DrawTriangleEx(a, b, c, textured, cull_mode, 0);
 }
 
-static void DrawLine(int x0, int y0, int x1, int y1, uint16 color)
+// 3D lines (poly line and line list, NEC C6273_5 3.6.4-3.6.5).  They go through
+// the same TE path as triangles: transform, rejection of the whole segment
+// when an end point is outside the logical region (C6273_2 1.2.4.1), Z
+// clipping against zs = 0 and zs = -1 (1.2.4.3), the TE clip window, the Z
+// compare / Z write of the pixel engine (C6273_3 1.6.1) and PE WBEN.
+// Colour (C6273_2 1.2.9.2): in I-C mode I is interpolated between the end
+// points (after lighting) and C is the second (last) vertex's; in index mode
+// the last vertex's colour word is used for the whole line.
+// NEC does not give the line rasterisation rule; this steps one pixel along
+// the major axis between the end points' pixels.
+static void RasterLine3D(const Vtx* p, const Vtx* q)
 {
- MDFN_Pixel native = ColorWordToNative(color ? color : (TE[90] ? TE[90] : 0x0FFF));
- int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
- int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+ int clip_l, clip_t, clip_r, clip_b;
+ GetTEWindowClip(&clip_l, &clip_t, &clip_r, &clip_b);
+ const bool ic_mode = (TE[255] & TE_CTRL_ICM) && !(PE[3] & PE_CTRL_C12M);
+ const bool write_d = (PE[1] & PE_TGT_WBEN_D) != 0;
+ const bool write_z = (PE[1] & PE_TGT_WBEN_Z) != 0;
+ const uint16 cl = q->color;
+ const float lit_p = (float)((p->color >> 6) & 0x3F) * ICMaterialShade(p->color, p->shade);
+ const float lit_q = (float)((cl >> 6) & 0x3F) * ICMaterialShade(cl, q->shade);
+
+ int x = p->sx, y = p->sy;
+ const int x1 = q->sx, y1 = q->sy;
+ const int dx = abs(x1 - x), sx = x < x1 ? 1 : -1;
+ const int dy = -abs(y1 - y), sy = y < y1 ? 1 : -1;
+ const int steps = huc_max_int(dx, -dy);
  int err = dx + dy;
- while(true)
+ for(int k = 0; ; k++)
  {
-  if(x0 >= 0 && x0 < FB_W && y0 >= 0 && y0 < FB_H)
+  if(x >= clip_l && x <= clip_r && y >= clip_t && y <= clip_b)
   {
-   int o = y0 * FB_W + x0;
+   const float t = steps ? (float)k / (float)steps : 0.0f;
+   const int o = y * FB_W + x;
+   // zs is affine in screen space.
+   const int32 zi = (int32)lrintf((float)p->zi + (float)(q->zi - p->zi) * t);
    if(!(PE[3] & PE_CTRL_ZCAT)) CntPxSlow++; else CntPxFast++;
-   FrameBuffer[DrawBuffer][o] = native;
-   FrameValid[DrawBuffer][o] = HUC6273_PIX_DRAWN;
+   if((PE[3] & PE_CTRL_ZCAT) || !FrameValid[DrawBuffer][o] || zi >= ZBuffer[o])
+   {
+    MDFN_Pixel color;
+    if(ic_mode)
+     color = ICLitColorToNative(cl, lit_p + (lit_q - lit_p) * t);
+    else
+     color = ColorWordToNativeShaded((uint16)(cl & 0x0FFF), p->shade + (q->shade - p->shade) * t);
+    if(write_d)
+    {
+     FrameBuffer[DrawBuffer][o] = color;
+     FrameValid[DrawBuffer][o] = HUC6273_PIX_DRAWN;
+    }
+    if(write_z)
+     ZBuffer[o] = zi;
+   }
   }
-  if(x0 == x1 && y0 == y1)
+  if(x == x1 && y == y1)
    break;
-  int e2 = 2 * err;
-  if(e2 >= dy) { err += dy; x0 += sx; }
-  if(e2 <= dx) { err += dx; y0 += sy; }
+  const int e2 = 2 * err;
+  if(e2 >= dy) { err += dy; x += sx; }
+  if(e2 <= dx) { err += dx; y += sy; }
  }
+}
+
+// p is the segment's first vertex and q its second (last) one.
+static void DrawLine3D(Vtx p, Vtx q)
+{
+ if(!VtxInLogicalRegion(&p) || !VtxInLogicalRegion(&q))
+  return;
+ // Backface removal for lines (NEC C6273_5 3.6.8.6, the line table): with
+ // BCE=1 a line whose two vertices both have a -z normal (after the normal
+ // matrix) is not drawn, whatever NNF says.  Lines without normals are kept.
+ if((TE[255] & TE_CTRL_BCE) && p.normal_valid && q.normal_valid && p.nz < 0.0f && q.nz < 0.0f)
+  return;
+ // Z clip against zs <= 0 (-z' >= 0) and zs > -1 (z' + W > 0).
+ for(int plane = 0; plane < 2; plane++)
+ {
+  const float dp = plane ? (p.cz + p.cw) : -p.cz;
+  const float dq = plane ? (q.cz + q.cw) : -q.cz;
+  const bool inp = plane ? (dp > 0.0f) : (dp >= 0.0f);
+  const bool inq = plane ? (dq > 0.0f) : (dq >= 0.0f);
+  if(!inp && !inq)
+   return;
+  if(inp != inq)
+  {
+   const Vtx m = LerpClipVtx(&p, &q, dp / (dp - dq));
+   if(inp)
+   {
+    // The cut end takes the place of q but keeps q's colour word (the last
+    // vertex supplies C / the index).
+    const uint16 qc = q.color;
+    q = m;
+    if(!(TE[255] & TE_CTRL_ICM))
+     q.color = qc;
+    else
+     q.color = (uint16)((qc & ~0x0FC0) | (m.color & 0x0FC0));
+   }
+   else
+   {
+    const uint16 pc = p.color;
+    p = m;
+    if(!(TE[255] & TE_CTRL_ICM))
+     p.color = pc;
+   }
+  }
+ }
+ RasterLine3D(&p, &q);
 }
 
 static void Complete(uint16 bits)
@@ -2269,9 +2370,17 @@ static void DoWriteTE(uint8 option, const uint16* body, size_t n)
   case 8: { const uint8 a[4]  = {75,77,79,81}; for(size_t i=0;i<n && i<4;i++) TE[a[i]] = body[i]; break; }
   case 9: if(n) TE[73] = body[0]; break;
   case 0xA: { const uint8 a[16] = {97,99,101,103,105,107,109,111,113,115,117,119,121,123,125,127}; for(size_t i=0;i<n && i<16;i++) { TE[a[i]] = body[i]; MatrixSrc4[i] = S16(body[i]); } break; }
-  case 0xB: if(n) TE[107] = body[0]; break;
+  case 0xB:
+  {
+   // Source matrix[6] (NEC C6273_5 3.6.8.11): the six Vertex test extrema
+   // X max, Y max, Z max, X min, Y min, Z min, which are source matrix
+   // elements 0..5 ([0][0]..[1][1]).
+   const uint8 a[6] = {97,99,101,103,105,107};
+   for(size_t i = 0; i < n && i < 6; i++) { TE[a[i]] = body[i]; MatrixSrc4[i] = S16(body[i]); }
+   break;
+  }
   case 0xC: { const uint8 a[2]  = {86,88}; for(size_t i=0;i<n && i<2;i++) TE[a[i]] = body[i]; break; }
-  case 0xD: if(n) TE[90] = body[0]; break;
+  case 0xD: if(n) TE[90] = body[0] & 0x0FFF; break;  // 12-bit register (3.6.8.13)
   case 0xF:
    // NEC manual 3.6.8.14: the TE control register (address 255) cannot be
    // written by Write TE register (with address); only option 6 writes it.
@@ -2281,7 +2390,9 @@ static void DoWriteTE(uint8 option, const uint16* body, size_t n)
    for(size_t i = 0; i + 1 < n; i += 2)
    {
     const uint8 addr = body[i] & 0xFF;
-    if(addr != 255)
+    if(addr == 90)
+     TE[addr] = body[i + 1] & 0x0FFF;  // default colour: 12 bits (3.6.8.13)
+    else if(addr != 255)
      TE[addr] = body[i + 1];
    }
    break;
@@ -2301,7 +2412,10 @@ static void DoWritePE(uint8 option, const uint16* body, size_t n)
   // Software normally requests swap/VSync through frame control.  Use the
   // documented SWP bits loosely; hidden-clear is handled by explicit fill/clear
   // commands to avoid erasing still-pending geometry.
-  if(v & 0x0001)
+  // NEC C6273_5 3.6.9.6: SWP (bit 0) swaps; BSL[1..0] (bits 2..1) = 11
+  // means "do not switch buffers", which makes the write a dummy swap.
+  // BSL 00/01 (make buffer 0/1 the front one) are treated as a swap.
+  if((v & 0x0001) && ((v >> 1) & 3) != 3)
    RequestBufferSwap(v);
   else if(SwapPending)
    PELockedUntilFrame = true;
@@ -2337,7 +2451,13 @@ static void DoPutImage(uint8 option, const uint16* body, size_t n)
  }
  else if(option == 0 && n >= 5)
  {
-  size_t p = 5; // z, xl, yt, xr, yb
+  // NEC C6273_5 3.6.6.1: default Z, x left, y top, x right, y bottom, then
+  // pixel data; the default Z is written to the Z buffer over the same
+  // rectangle.  PE target WBEN gates each buffer.
+  const bool write_d = (PE[1] & PE_TGT_WBEN_D) != 0;
+  const bool write_z = (PE[1] & PE_TGT_WBEN_Z) != 0;
+  const int32 z = (int32)body[0];
+  size_t p = 5;
   int xl = S16(body[1]), yt = S16(body[2]), xr = S16(body[3]), yb = S16(body[4]);
   if(xl > xr) huc_swap_int(&xl, &xr);
   if(yt > yb) huc_swap_int(&yt, &yb);
@@ -2346,13 +2466,21 @@ static void DoPutImage(uint8 option, const uint16* body, size_t n)
     if(x >= 0 && x < FB_W && y >= 0 && y < FB_H)
     {
      int o = y * FB_W + x;
-     FrameBuffer[DrawBuffer][o] = ColorWordToNative(body[p]);
-     FrameValid[DrawBuffer][o] = HUC6273_PIX_DRAWN;
+     if(write_d)
+     {
+      FrameBuffer[DrawBuffer][o] = ColorWordToNative(body[p]);
+      FrameValid[DrawBuffer][o] = HUC6273_PIX_DRAWN;
+     }
+     if(write_z)
+      ZBuffer[o] = z;
     }
   CntPxFast += p - 5;
  }
  else if(option == 2 && n >= 4)
  {
+  // NEC C6273_5 3.6.6.3: rectangle, then (pixel, Z) pairs.
+  const bool write_d = (PE[1] & PE_TGT_WBEN_D) != 0;
+  const bool write_z = (PE[1] & PE_TGT_WBEN_Z) != 0;
   size_t p = 4;
   int xl = S16(body[0]), yt = S16(body[1]), xr = S16(body[2]), yb = S16(body[3]);
   if(xl > xr) huc_swap_int(&xl, &xr);
@@ -2362,8 +2490,13 @@ static void DoPutImage(uint8 option, const uint16* body, size_t n)
     if(x >= 0 && x < FB_W && y >= 0 && y < FB_H)
     {
      int o = y * FB_W + x;
-     FrameBuffer[DrawBuffer][o] = ColorWordToNative(body[p]);
-     FrameValid[DrawBuffer][o] = HUC6273_PIX_DRAWN;
+     if(write_d)
+     {
+      FrameBuffer[DrawBuffer][o] = ColorWordToNative(body[p]);
+      FrameValid[DrawBuffer][o] = HUC6273_PIX_DRAWN;
+     }
+     if(write_z)
+      ZBuffer[o] = (int32)body[p + 1];
     }
   CntPxFast += (p - 4) / 2;
  }
@@ -2373,7 +2506,7 @@ static void DoPutImage(uint8 option, const uint16* body, size_t n)
 static void DoTriangleList(uint8 option, const uint16* body, size_t n)
 {
  size_t p = 0;
- const uint16 dc = TE[90] ? TE[90] : 0x0FFF;
+ const uint16 dc = DefaultColor();
 
  if(option == 0) // Vertex color, no normal.
  {
@@ -2504,7 +2637,7 @@ static void DoTriangleStrip(uint8 option, const uint16* body, size_t n)
  Vtx verts[0x400];
  size_t verts_count = 0;
  size_t p = 0;
- const uint16 dc = TE[90] ? TE[90] : 0x0FFF;
+ const uint16 dc = DefaultColor();
 
  if(option == 2 || option == 6 || option == 0xA) // Facet-normal strip.
  {
@@ -2622,29 +2755,61 @@ static void DoTriangleStrip(uint8 option, const uint16* body, size_t n)
  Complete(INT_PESYNC);
 }
 
+// Packet layouts, NEC C6273_5 3.6.4 (poly line) and 3.6.5 (line list):
+//  0 vertex colour:            c x y z
+//  1 vertex colour + normal:   c x y z nx ny nz
+//  2 facet colour + normal:    poly line: x y z, then per segment c x y z nx ny nz;
+//                              line list: per line x y z c x y z nx ny nz
+//  8 default colour:           x y z
+//  9 default colour + normal:  x y z nx ny nz
+//  A default colour + facet:   poly line: x y z, then per segment x y z nx ny nz;
+//                              line list: per line x y z x y z nx ny nz
 static void DoLines(uint8 option, const uint16* body, size_t n, bool list)
 {
- Vtx verts[0x400];
+ if(!(option == 0 || option == 1 || option == 2 || option == 8 || option == 9 || option == 0xA))
+ {
+  Complete(INT_PESYNC);
+  return;
+ }
+ Vtx verts[0x100];
  size_t verts_count = 0;
  size_t p = 0;
- while(p + 3 <= n)
+ const uint16 dc = DefaultColor();
+ const bool facet = (option == 2 || option == 0xA);
+ const bool vnormal = (option == 1 || option == 9);
+ while(p < n && verts_count < sizeof(verts) / sizeof(verts[0]))
  {
-  Vtx v;
-  uint16 c = TE[90] ? TE[90] : 0x0FFF;
-  if(option == 0 && p + 4 <= n)
+  // Does this vertex complete a segment?
+  const bool completes = list ? (verts_count & 1) != 0 : verts_count >= 1;
+  uint16 c = dc;
+  if(option == 0 || option == 1 || (option == 2 && completes))
+  {
+   if(p >= n) break;
    c = body[p++];
-  if(!ReadXYZ(body,n,&p,&v,c,0,0)) break;
-  if(verts_count < sizeof(verts) / sizeof(verts[0])) verts[verts_count++] = v;
+  }
+  Vtx v;
+  if(!ReadXYZ(body, n, &p, &v, c, 0, 0))
+   break;
+  if(vnormal && !ReadVertexNormalShade(body, n, &p, &v, false))
+   break;
+  verts[verts_count++] = v;
+  if(facet && completes)
+  {
+   float sh = 1.0f, nx = 0.0f, ny = 0.0f, nz = 0.0f, snx = 0.0f, sny = 0.0f, snz = 0.0f;
+   if(!ReadNormalShadeEx(body, n, &p, &sh, &nx, &ny, &nz, &snx, &sny, &snz, false))
+    break;
+   Vtx a = verts[verts_count - 2];
+   Vtx b = verts[verts_count - 1];
+   a.color = b.color = c;
+   ApplyFacetNormalEx(&a, sh, nx, ny, nz, snx, sny, snz);
+   ApplyFacetNormalEx(&b, sh, nx, ny, nz, snx, sny, snz);
+   DrawLine3D(a, b);
+  }
  }
- if(list)
+ if(!facet)
  {
-  for(size_t i = 1; i < verts_count; i += 2)
-   DrawLine(verts[i-1].sx, verts[i-1].sy, verts[i].sx, verts[i].sy, verts[i-1].color);
- }
- else
- {
-  for(size_t i = 1; i < verts_count; i++)
-   DrawLine(verts[i-1].sx, verts[i-1].sy, verts[i].sx, verts[i].sy, verts[i-1].color);
+  for(size_t i = 1; i < verts_count; i += (list ? 2 : 1))
+   DrawLine3D(verts[i - 1], verts[i]);
  }
  Complete(INT_PESYNC);
 }
@@ -2654,8 +2819,39 @@ static void DoMisc(uint8 option, const uint16* body, size_t n)
  if(option == 0 && n >= 6)
  {
   // Fill D/Z buffer: xleft, ytop, xright, ybottom, d, z.
-  FillRect(S16(body[0]), S16(body[1]), S16(body[2]), S16(body[3]), ColorWordToNative(body[4]), Fixed115ToInt(body[5]));
+  FillRect(body[0] & 0x1FF, body[1] & 0xFF, body[2] & 0x1FF, body[3] & 0xFF, ColorWordToNative(body[4]), (int32)body[5]);
   Complete(INT_PESYNC);
+  return;
+ }
+
+ if(option == 1)
+ {
+  // Vertex test (NEC C6273_5 3.6.10.2): each vertex (x, y, z, 1.0.15) is
+  // transformed by the object matrix as for drawing, and the largest and
+  // smallest x', y', z' (1.8.7) are kept in source matrix[0..5]:
+  // [0] X max, [1] Y max, [2] Z max, [3] X min, [4] Y min, [5] Z min.  The
+  // program sets their starting values with Write TE register (source
+  // matrix[6]) and reads them through Matrix copy (source to result).
+  // The x', y', z' values are taken as ProjectVertex computes them (rounded,
+  // 1.8.7); NEC does not say whether the TE saturates a value past 16 bits.
+  const uint8 maddr[3][4] = { { 2, 4, 12, 14 }, { 16, 20, 22, 30 }, { 32, 34, 38, 40 } };
+  for(size_t p = 0; p + 3 <= n; p += 3)
+  {
+   const int32 v[3] = { S16(body[p]), S16(body[p + 1]), S16(body[p + 2]) };
+   CntVerts++;
+   for(int r = 0; r < 3; r++)
+   {
+    const int64 acc = (int64)Matrix187Raw(maddr[r][0], r == 0 ? 0x80 : 0) * v[0] +
+                      (int64)Matrix187Raw(maddr[r][1], r == 1 ? 0x80 : 0) * v[1] +
+                      (int64)Matrix187Raw(maddr[r][2], r == 2 ? 0x80 : 0) * v[2] +
+                      (int64)Matrix187Raw(maddr[r][3], 0) * 32768;
+    const int16 c = (int16)(uint16)(uint32)((acc + (1 << 14)) >> 15);
+    if(c > MatrixSrc4[r]) MatrixSrc4[r] = c;
+    if(c < MatrixSrc4[r + 3]) MatrixSrc4[r + 3] = c;
+   }
+  }
+  CopyMatrixToTESource(MatrixSrc4);
+  Complete(INT_TESYNC);
   return;
  }
 
@@ -2777,8 +2973,30 @@ static void ProcessCommand(const uint16* cmd, size_t count)
   case OP_READ_PIXEL:
    if(n >= 2)
    {
-    int x = S16(body[0]), y = S16(body[1]);
-    ReadBack = (x >= 0 && x < FB_W && y >= 0 && y < FB_H && FrameValid[DrawBuffer][y * FB_W + x]) ? FrameBuffer[DrawBuffer][y * FB_W + x] : 0;
+    const int x = body[0] & 0x1FF, y = body[1] & 0xFF;
+    if(option == 1)
+    {
+     // NEC C6273_5 3.6.7.2: a texel of the PE texture select bank.  In
+     // 9-bit mode (C12M=0) the 9-bit texel is unpacked to 12 bits through
+     // the I-C mask (3.6.9.4, C12M).
+     const int bank = PE[0] & (TEX_BANKS - 1);
+     const uint32 o = (uint32)((y & (TEX_H - 1)) * TEX_W + (x & (TEX_W - 1)));
+     const uint16 t9 = TextureUnpackedValid[bank][o] ? (TextureUnpacked[bank][o] & 0x01FF) :
+                       TextureValid[bank][o] ? (Texture[bank][o] & 0x01FF) : 0;
+     ReadBack = (PE[3] & PE_CTRL_C12M) ? t9 : ExpandIC(t9, ICMask());
+    }
+    else if(PE[1] & PE_TGT_RBSEL)
+    {
+     // 3.6.7.1 with PE target RBSEL=1: the Z buffer.
+     ReadBack = (x < FB_W && y < FB_H) ? (uint16)ZBuffer[y * FB_W + x] : 0;
+    }
+    else
+    {
+     // The display buffer.  The emulator keeps display pixels in the
+     // frontend's native format, not as the 16-bit D word, so this is only
+     // an approximation of the stored value.
+     ReadBack = (x < FB_W && y < FB_H && FrameValid[DrawBuffer][y * FB_W + x]) ? (uint16)FrameBuffer[DrawBuffer][y * FB_W + x] : 0;
+    }
    }
    Complete(INT_RBDONE);
    break;
@@ -2843,7 +3061,7 @@ static void ProcessCommandTimed(const uint16* cmd, size_t count)
  const uint64 te_start = HucMax(now, TEFree);
  // Lit vertices: TE control LTEN in I-C mode, on a primitive with normals
  // (vertex normal options 1, 5, 9; facet normal options 2, 6, A).
- const bool lit = (op == OP_TRIANGLE_STRIP || op == OP_TRIANGLE_LIST) &&
+ const bool lit = (op == OP_TRIANGLE_STRIP || op == OP_TRIANGLE_LIST || op == OP_POLY_LINE || op == OP_LINE_LIST) &&
                   (option == 1 || option == 2 || option == 5 || option == 6 || option == 9 || option == 0xA) &&
                   (TE[255] & TE_CTRL_LTEN) && (TE[255] & TE_CTRL_ICM);
  const uint64 te_end = te_start + (CntVerts - v0) * (uint64)(lit ? HUC_CYC_PER_LIT_VERTEX : HUC_CYC_PER_VERTEX);
@@ -3206,8 +3424,20 @@ void HuC6273_Reset(void)
  FrontBuffer = 0;
  DrawBuffer = 0;
  TE[2] = TE[20] = TE[38] = 0x0080; // object matrix identity, 1.8.7
+ // NEC leaves the window scale, window clip and default colour undefined at
+ // reset; start from the documented 256x256 scale (C6273_2 1.2.3), the
+ // 256x240 display as clip window (1.2.4.2) and white.
  TE[75] = 0x0080; TE[77] = 0x0080; TE[79] = 0xFF80; TE[81] = 0x0080;
+ TE[65] = 0; TE[67] = 0; TE[69] = FB_W - 1; TE[71] = FB_H - 1;
  TE[90] = 0x0FFF;
+ // PE reset values (NEC C6273_5 3.6.9): target WBEN=11 RBSEL=0, mask and
+ // clear mask all ones, PE control ZCAT=1 with every other bit 0, clear Z
+ // 0x0000 (the farthest value), frame control SWV=1 BSL=10 SWP=0.
+ PE[1] = PE_TGT_WBEN_D | PE_TGT_WBEN_Z;
+ PE[2] = 0xFFFF;
+ PE[3] = PE_CTRL_ZCAT;
+ PE[5] = 0x000C;
+ PE[10] = 0xFFFF;
  PendingFIFOCountLive = 0;
  LastSpriteSCTAddress = LastSpriteControl = 0;
  LastSpriteValid = false;

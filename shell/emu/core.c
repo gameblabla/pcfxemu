@@ -10,6 +10,10 @@
 #include <limits.h>
 #if !defined(_WIN32) || !defined(PCFX_EXTERNAL_FRONTEND)
 #include <libgen.h>
+#if !defined(_WIN32) && !defined(PCFX_WASM)
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 #endif
 #define _BSD_SOURCE
 #include <sys/time.h>
@@ -1665,6 +1669,85 @@ static FILE* PCFX_PIOFileFromHandle(uint32 handle)
  return PCFXPIOFiles[handle].fp;
 }
 
+#if !defined(_WIN32) && !defined(PCFX_WASM)
+/* GMAKER programs are DOS programs: PIOLIB hands the host the path the game
+ * spelled, and the host's file system ignores case and takes '\\' for '/'.
+ * Bully Off asks for "dat/back/bg1.bin" while its disk (and the zip it ships
+ * in) holds DAT/BACK/BG1.BIN.  Resolve each component of a relative path
+ * against the directory case-insensitively, as the DOS host would, when the
+ * exact spelling isn't there. */
+static FILE* PCFX_PIOOpenCaseless(const char* base, const char* rel, const char* mode)
+{
+ char path[2048];
+ size_t n = 0;
+
+ if(base && base[0])
+ {
+  n = strlen(base);
+  if(n >= sizeof(path) - 1)
+   return NULL;
+  memcpy(path, base, n);
+ }
+ else
+  path[n++] = '.';
+ path[n] = 0;
+
+ const char* p = rel;
+ while(*p)
+ {
+  while(*p == '/' || *p == '\\')
+   p++;
+  if(!*p)
+   break;
+  const char* q = p;
+  while(*q && *q != '/' && *q != '\\')
+   q++;
+  const size_t clen = (size_t)(q - p);
+  if(n + 1 + clen >= sizeof(path))
+   return NULL;
+
+  char comp[256];
+  if(clen >= sizeof(comp))
+   return NULL;
+  memcpy(comp, p, clen);
+  comp[clen] = 0;
+
+  /* Prefer the exact spelling, then the first case-insensitive match. */
+  char cand[2048];
+  snprintf(cand, sizeof(cand), "%s/%s", path, comp);
+  struct stat st;
+  if(stat(cand, &st) != 0)
+  {
+   DIR* dp = opendir(path);
+   bool found = false;
+   if(dp)
+   {
+    struct dirent* de;
+    while((de = readdir(dp)))
+    {
+     if(!strcasecmp(de->d_name, comp))
+     {
+      snprintf(comp, sizeof(comp), "%s", de->d_name);
+      found = true;
+      break;
+     }
+    }
+    closedir(dp);
+   }
+   /* A file opened for writing may not exist yet: keep the game's spelling
+    * for the last component. */
+   if(!found && *q)
+    return NULL;
+  }
+  path[n++] = '/';
+  memcpy(path + n, comp, strlen(comp) + 1);
+  n += strlen(comp);
+  p = q;
+ }
+ return fopen(path, mode);
+}
+#endif
+
 static FILE* PCFX_PIOOpenHostFile(const char* file, const char* mode)
 {
  if(!file || !file[0])
@@ -1672,19 +1755,31 @@ static FILE* PCFX_PIOOpenHostFile(const char* file, const char* mode)
  if(!mode || !mode[0])
   mode = "rb";
 
- FILE* fp = fopen(file, mode);
- if(fp)
-  return fp;
+ const bool absolute = file[0] == '/' || file[0] == '\\' || (isalpha((unsigned char)file[0]) && file[1] == ':');
 
- if(HuEXEBaseDir[0] && file[0] != '/' && !(isalpha((unsigned char)file[0]) && file[1] == ':'))
+ /* The game's directory first: a GMAKER program runs with its own directory
+  * as the DOS current directory, and the frontend's working directory is
+  * unrelated to it. */
+ if(HuEXEBaseDir[0] && !absolute)
  {
   char joined[2048];
   snprintf(joined, sizeof(joined), "%s/%s", HuEXEBaseDir, file);
-  fp = fopen(joined, mode);
+  FILE* fp = fopen(joined, mode);
   if(fp)
    return fp;
+#if !defined(_WIN32) && !defined(PCFX_WASM)
+  fp = PCFX_PIOOpenCaseless(HuEXEBaseDir, file, mode);
+  if(fp)
+   return fp;
+#endif
  }
- return NULL;
+
+ FILE* fp = fopen(file, mode);
+#if !defined(_WIN32) && !defined(PCFX_WASM)
+ if(!fp && !absolute)
+  fp = PCFX_PIOOpenCaseless(NULL, file, mode);
+#endif
+ return fp;
 }
 
 static void PCFX_PIOTrapReturn(uint32 value)
@@ -1817,40 +1912,103 @@ static uint32 HuEXE_ReadBE32(const uint8* p)
  return ((uint32)p[0] << 24) | ((uint32)p[1] << 16) | ((uint32)p[2] << 8) | (uint32)p[3];
 }
 
-static bool HuEXE_FindPublicSymbol(const uint8* data, size_t size, const char* name, uint32* address)
+/* HuEXE public symbol table: the records at sym_off and the NUL-terminated
+ * names at sym_off+sym_size are parallel lists, the n-th record naming the
+ * n-th string.  Records are not fixed-size: the type byte's bit 1 selects the
+ * long form.
+ *   short (A0h/A1h): type, 24-bit big-endian address           -- 4 bytes
+ *   long  (A2h/A3h): type, one flag byte, 32-bit BE address    -- 6 bytes
+ * (bit 0 is the segment class, text/data; it does not change the size.)
+ * GMAKER links the first symbols short and the rest long once addresses pass
+ * what the linker keeps short, so indexing the records as 4-byte words drifts
+ * after the first long one: Bully Off's __start then resolves into the middle
+ * of another routine and its pio_* stubs into random RAM.  SOUND.EX is all
+ * long A2h/A3h records.  Walk the records and names together; stop at the first
+ * unknown type rather than guess at what follows it. */
+typedef bool (*HuEXE_SymbolVisitor)(const char* name, uint32 address, void* ctx);
+
+static void HuEXE_ForEachSymbol(const uint8* data, size_t size, HuEXE_SymbolVisitor visit, void* ctx)
 {
- if(!data || size < 0x40 || !name || !address)
-  return false;
+ if(!data || size < 0x40 || !visit)
+  return;
 
  const uint32 sym_off = HuEXE_ReadBE32(data + 0x14);
  const uint32 sym_size = HuEXE_ReadBE32(data + 0x18);
  const uint32 str_size = HuEXE_ReadBE32(data + 0x1C);
+
+ if(sym_off >= size || sym_size > size - sym_off)
+  return;
  const uint32 str_off = sym_off + sym_size;
+ if(str_off >= size || str_size > size - str_off)
+  return;
 
- if(sym_off >= size || sym_size > size - sym_off || str_off >= size || str_size > size - str_off)
-  return false;
-
- uint32 index = 0;
+ const uint8* rec = data + sym_off;
+ const uint8* const rec_end = rec + sym_size;
  uint32 pos = str_off;
  const uint32 str_end = str_off + str_size;
- while(pos < str_end)
+
+ while(pos < str_end && rec < rec_end)
  {
-  const char* s = (const char*)&data[pos];
+  const uint8 type = rec[0];
+  uint32 address;
+
+  if((type & 0xFC) != 0xA0)
+   return;
+  if(type & 0x02)
+  {
+   if(rec_end - rec < 6)
+    return;
+   address = HuEXE_ReadBE32(rec + 2);
+   rec += 6;
+  }
+  else
+  {
+   if(rec_end - rec < 4)
+    return;
+   address = ((uint32)rec[1] << 16) | ((uint32)rec[2] << 8) | (uint32)rec[3];
+   rec += 4;
+  }
+
+  const char* name = (const char*)&data[pos];
   uint32 len = 0;
   while(pos + len < str_end && data[pos + len])
    len++;
+  if(pos + len >= str_end)   /* unterminated last name */
+   return;
 
-  if(len && !strcmp(s, name) && (uint64)index * 4 + 4 <= sym_size)
-  {
-   const uint32 rec = HuEXE_ReadBE32(data + sym_off + index * 4);
-   *address = rec & 0x00FFFFFF;
-   return true;
-  }
+  if(len && !visit(name, address, ctx))
+   return;
 
   pos += len + 1;
-  index++;
  }
+}
+
+typedef struct
+{
+ const char* name;
+ uint32 address;
+ bool found;
+} HuEXE_SymbolQuery;
+
+static bool HuEXE_FindVisitor(const char* name, uint32 address, void* ctx)
+{
+ HuEXE_SymbolQuery* q = (HuEXE_SymbolQuery*)ctx;
+ if(strcmp(name, q->name))
+  return true;
+ q->address = address;
+ q->found = true;
  return false;
+}
+
+static bool HuEXE_FindPublicSymbol(const uint8* data, size_t size, const char* name, uint32* address)
+{
+ if(!name || !address)
+  return false;
+ HuEXE_SymbolQuery q = { name, 0, false };
+ HuEXE_ForEachSymbol(data, size, HuEXE_FindVisitor, &q);
+ if(q.found)
+  *address = q.address;
+ return q.found;
 }
 
 static bool HuEXE_IsPIOStubSymbol(const char* name)
@@ -1904,41 +2062,21 @@ static void HuEXE_WritePIOTrapStub(uint32 address, uint8 trap_id)
  HuEXE_WriteLE16ToRAM(address + 2, 0x181F);
 }
 
+static bool HuEXE_PatchVisitor(const char* name, uint32 address, void* ctx)
+{
+ (void)ctx;
+ if(HuEXE_IsPIOStubSymbol(name) && address < 0x200000)
+ {
+  const uint8 trap_id = HuEXE_PIOTrapIDForSymbol(name);
+  if(trap_id)
+   HuEXE_WritePIOTrapStub(address, trap_id);
+ }
+ return true;
+}
+
 static void HuEXE_PatchPIOStubs(const uint8* data, size_t size)
 {
- if(!data || size < 0x40)
-  return;
-
- const uint32 sym_off = HuEXE_ReadBE32(data + 0x14);
- const uint32 sym_size = HuEXE_ReadBE32(data + 0x18);
- const uint32 str_size = HuEXE_ReadBE32(data + 0x1C);
- const uint32 str_off = sym_off + sym_size;
-
- if(sym_off >= size || sym_size > size - sym_off || str_off >= size || str_size > size - str_off)
-  return;
-
- uint32 index = 0;
- uint32 pos = str_off;
- const uint32 str_end = str_off + str_size;
- while(pos < str_end)
- {
-  const char* name = (const char*)&data[pos];
-  uint32 len = 0;
-  while(pos + len < str_end && data[pos + len])
-   len++;
-
-  if(len && HuEXE_IsPIOStubSymbol(name) && (uint64)index * 4 + 4 <= sym_size)
-  {
-   const uint32 rec = HuEXE_ReadBE32(data + sym_off + index * 4);
-   const uint32 address = rec & 0x00FFFFFF;
-   const uint8 trap_id = HuEXE_PIOTrapIDForSymbol(name);
-   if(address < 0x200000 && trap_id)
-    HuEXE_WritePIOTrapStub(address, trap_id);
-  }
-
-  pos += len + 1;
-  index++;
- }
+ HuEXE_ForEachSymbol(data, size, HuEXE_PatchVisitor, NULL);
 }
 
 static bool HuEXE_LoadSegments(const uint8* data, size_t size, uint32* start_pc)

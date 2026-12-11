@@ -59,11 +59,15 @@ SRCDIR += ./mednafen/pcfx ./mednafen/pcfx/huc6273 ./mednafen/pcfx/input ./mednaf
 SRCDIR += ./mednafen/hw_cpu/v810 ./mednafen/hw_cpu/v810/fpu-new ./mednafen/video
 SRCDIR += ./pcfx-common/compat
 
+# zlib: CHD decompression and the frontend's .zip archive loading (pcfx_zip.c).
+INCLUDES += -Ideps/zlib-1.2.11
+SRCDIR += ./deps/zlib-1.2.11
+
 ifeq ($(CHD),YES)
-INCLUDES += -Ideps/libchdr/include -Ideps/lzma-19.00/include -Ideps/zlib-1.2.11
+INCLUDES += -Ideps/libchdr/include -Ideps/lzma-19.00/include
 DEFINES64 += -DHAVE_CHD -D_7ZIP_ST
 DEFINES32 += -DHAVE_CHD -D_7ZIP_ST
-SRCDIR += ./deps/libchdr/src ./deps/lzma-19.00/src ./deps/zlib-1.2.11
+SRCDIR += ./deps/libchdr/src ./deps/lzma-19.00/src
 endif
 
 # Gamepad input backend:

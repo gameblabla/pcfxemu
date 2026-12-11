@@ -31,6 +31,7 @@
 #include "sound_output_win32.h"
 #include "resource.h"
 #include "mednafen/cdrom/cdromif.h"
+#include "pcfx_zip.h"
 
 void KING_SetChromaFilter(bool on);
 bool KING_GetChromaFilter(void);
@@ -45,7 +46,7 @@ bool KING_GetChromaFilter(void);
 
 /* Extensions accepted by File > Load and by dropping a file on the window. */
 static const char* const g_media_exts[] = {
-    ".cue", ".ccd", ".toc", ".chd", ".m3u", ".bin", ".iso", ".img", ".ex", ".exe", ".pcfxboot"
+    ".cue", ".ccd", ".toc", ".chd", ".m3u", ".bin", ".iso", ".img", ".ex", ".exe", ".pcfxboot", ".zip"
 };
 
 #if defined(PCFX_WIN32_HAVE_D3D11)
@@ -972,7 +973,7 @@ static HMENU build_menu(void)
     HMENU input = CreatePopupMenu();
     HMENU help = CreatePopupMenu();
 
-    AppendMenuA(file, MF_STRING, ID_FILE_LOAD, "&Load Disc / EXE...\tCtrl+O");
+    AppendMenuA(file, MF_STRING, ID_FILE_LOAD, "&Load Disc / EXE / ZIP...\tCtrl+O");
 #ifdef PCFX_ENABLE_PHYSICAL_CD
     AppendMenuA(file, MF_STRING, ID_FILE_LOAD_PHYSICAL, "Load &Physical CD-ROM");
     AppendMenuA(file, MF_STRING, ID_FILE_SWAP_PHYSICAL, "&Swap to Physical CD-ROM");
@@ -1472,10 +1473,52 @@ static int open_audio_once(HWND hwnd)
     return g_audio_open;
 }
 
+/* A zip archive (PC-FXGA HuEXE programs with their data files, or a disc
+ * image) is unpacked to %TEMP%\PCFXEmu\<archive name>, and the disc image or
+ * executable inside it is loaded from there.  The archive name stays the game
+ * name, so SRAM, save states and per-game settings follow the archive. */
+static int extract_zip_media(HWND hwnd, const char* zip_path, char* media, size_t media_size)
+{
+    char temp[MAX_PATH + 1];
+    DWORD n = GetTempPathA(sizeof(temp), temp);
+    if(!n || n > sizeof(temp))
+        safe_copy(temp, sizeof(temp), g_exe_dir);
+    char root[2048], dest[2048], name[512];
+    join_path(root, sizeof(root), temp, "PCFXEmu");
+    mkdir_one(root);
+    safe_copy(name, sizeof(name), path_basename_win32(zip_path));
+    char* dot = strrchr(name, '.');
+    if(dot && dot != name)
+        *dot = 0;
+    join_path(dest, sizeof(dest), root, name);
+
+    char err[512];
+    HCURSOR old_cursor = SetCursor(LoadCursor(NULL, IDC_WAIT));
+    const int ok = PCFX_ZipExtractMedia(zip_path, dest, media, media_size, err, sizeof(err));
+    SetCursor(old_cursor);
+    if(!ok)
+    {
+        char msg[1024];
+        snprintf(msg, sizeof(msg), "%s\n\n%s", path_basename_win32(zip_path), err);
+        pcfx_message_box(hwnd, msg, "PCFXEmu - Zip archive", MB_ICONERROR | MB_OK);
+    }
+    return ok;
+}
+
 static int load_game_path(HWND hwnd, const char* path)
 {
     if(!path || !path[0])
         return 0;
+
+    const char* archive = NULL;
+    char extracted[4096];
+    if(PCFX_ZipIsArchivePath(path))
+    {
+        if(!extract_zip_media(hwnd, path, extracted, sizeof(extracted)))
+            return 0;
+        archive = path;
+        path = extracted;
+    }
     if(!check_bios_or_message(hwnd, path))
         return 0;
 
@@ -1496,7 +1539,7 @@ static int load_game_path(HWND hwnd, const char* path)
         Emu_Init();
     }
 
-    set_game_name_from_path(path);
+    set_game_name_from_path(archive ? archive : path);
     if(!Load_Game_Memory((char*)path))
     {
         pcfx_message_box(hwnd, "The media could not be loaded. Check the image path or physical CD drive, BIOS mode, and BIOS file.", "PCFXEmu - Load failed", MB_ICONERROR | MB_OK);
@@ -1508,7 +1551,7 @@ static int load_game_path(HWND hwnd, const char* path)
     open_audio_once(hwnd);
     update_audio_mute_state();
     exit_vb = 0;
-    SetWindowTextA(hwnd, CDIF_IsPhysicalPath_C(path) ? "PCFXEmu - Physical CD-ROM" : path_basename_win32(path));
+    SetWindowTextA(hwnd, CDIF_IsPhysicalPath_C(path) ? "PCFXEmu - Physical CD-ROM" : path_basename_win32(archive ? archive : path));
     g_next_frame.QuadPart = 0;
     return 1;
 }
@@ -1581,8 +1624,8 @@ static void handle_drop_files(HWND hwnd, HDROP drop)
         return;
     if(!is_media_path(chosen))
     {
-        pcfx_message_box(hwnd, "Drop a PC-FX disc image (.cue, .ccd, .toc, .chd, .m3u, .bin, .iso, .img) "
-                               "or a PC-FX executable (.ex, .exe, .pcfxboot).",
+        pcfx_message_box(hwnd, "Drop a PC-FX disc image (.cue, .ccd, .toc, .chd, .m3u, .bin, .iso, .img), "
+                               "a PC-FX executable (.ex, .exe, .pcfxboot), or a .zip archive holding one.",
                          "PCFXEmu - Unsupported file", MB_ICONWARNING | MB_OK);
         return;
     }
@@ -1614,7 +1657,7 @@ static void browse_load(HWND hwnd)
     memset(&ofn, 0, sizeof(ofn));
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = "PC-FX / PC-FXGA images\0*.cue;*.ccd;*.toc;*.chd;*.m3u;*.bin;*.iso;*.img;*.ex;*.exe\0All files\0*.*\0";
+    ofn.lpstrFilter = "PC-FX / PC-FXGA images\0*.cue;*.ccd;*.toc;*.chd;*.m3u;*.bin;*.iso;*.img;*.ex;*.exe;*.zip\0Zip archives\0*.zip\0All files\0*.*\0";
     ofn.lpstrFile = path;
     ofn.nMaxFile = sizeof(path);
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
