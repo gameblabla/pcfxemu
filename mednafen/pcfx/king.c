@@ -1454,7 +1454,7 @@ void KING_VCEPaletteWriteAt(const v810_timestamp_t timestamp, v810_timestamp_t l
  const uint32 p = KING_LinePos() + (uint32)(lands > timestamp ? lands - timestamp : 0);
  if(p >= 1024u || vce_ndots >= VCE_MAX_DOTS) return;
  { static int lg = -1; if(lg < 0) { const char *e = getenv("PCFX_PALETTE_DOTS_LOG"); lg = e && *e == '1'; }
-   if(lg) fprintf(stderr, "[PALDOT] line %u x %u entry %03x value %04x\n", (unsigned)fx_vce.raster_counter - 22u, (unsigned)(p / (fx_vce.dot_clock ? 3u : 4u)), (unsigned)fx_vce.palette_rw_offset, (unsigned)V); }
+   if(lg) fprintf(stderr, "[PALDOT] line %u x %u entry %03x value %04x pm %04x ble %04x co0 %04x ccr %04x\n", (unsigned)fx_vce.raster_counter - 22u, (unsigned)(p / (fx_vce.dot_clock ? 3u : 4u)), (unsigned)fx_vce.palette_rw_offset, (unsigned)V, fx_vce.picture_mode, fx_vce.BLE, fx_vce.coefficients[0], fx_vce.CCR); }
  vce_dots[vce_ndots].x = (uint16)(p / (fx_vce.dot_clock ? 3u : 4u));
  vce_dots[vce_ndots].yuv = ((uint32)((V >> 8) & 0xFF) << 16) | ((uint32)(V & 0xF0) << 8) | ((uint32)(V & 0x0F) << 4);
  vce_ndots++;
@@ -5579,9 +5579,53 @@ static void MixLayers(void)
 
     DisplayRect->w = fx_vce.dot_clock ? GetHighDotClockOutputWidth() : 256;
     DisplayRect->x = 0;
-    for(unsigned d = 0; d < vce_ndots; d++)	/* palette writes during this line's picture (KING_VCEPaletteWriteAt) */
-     if(vce_dots[d].x < DisplayRect->w)
-      target[vce_dots[d].x] = YUV888_TO_xxx(vce_dots[d].yuv);
+    /* Palette writes during this line's picture (KING_VCEPaletteWriteAt). The written colour stands in for a palette LOOKUP, so a dot shows only
+     * where a layer's pixel (KING BG, VDC, RAINBOW) is output at that x. The hindmost colour (palette[0], latched once per line, or black with
+     * every HuC6261 layer off) is no per-dot lookup: no dot over it. Programs load palettes behind a blanked screen (FE_game's title -> file
+     * menu -> loading cuts, layers hidden, 0x112.. ramp written mid-picture), and console captures of those cuts are clean black. The dot then
+     * goes through the front cellophane as the pixel it replaces would (a fade to black hides it too). */
+    for(unsigned d = 0; d < vce_ndots; d++)
+    {
+     const unsigned dx = vce_dots[d].x;
+     uint32 king_bg, king_rb, vdc_pix;
+     if(dx >= (unsigned)DisplayRect->w)
+      continue;
+     if(fx_vce.dot_clock)
+     {
+      const unsigned int outw = DisplayRect->w;
+      unsigned int vdc_x = outw == 1024 ? dx / 3u : (dx * GetHighDotClockVDCWidth()) / outw;
+      if(vdc_x > 511) vdc_x = 511;
+      vdc_pix = vdc_linebuffer_yuved[vdc_x];
+      king_bg = outw == 1024 ? (bg_linebuffer + 8)[dx / 4u] : (outw == 256 ? (bg_linebuffer + 8)[dx] : SampleKING256Sharp(bg_linebuffer + 8, dx, outw));
+      king_rb = outw == 1024 ? rainbow_linebuffer[dx / 4u] : (outw == 256 ? rainbow_linebuffer[dx] : SampleKING256Sharp(rainbow_linebuffer, dx, outw));
+     }
+     else
+     {
+      vdc_pix = vdc_linebuffer_yuved[dx];
+      king_bg = (bg_linebuffer + 8)[dx];
+      king_rb = rainbow_linebuffer[dx];
+     }
+     {
+      const uint32 prio_vdc = priority_remap[vdc_pix >> 28], prio_bg = priority_remap[king_bg >> 28], prio_rb = priority_remap[king_rb >> 28];
+      const uint8 *const pm = VCEPrioMap[prio_vdc][prio_bg][prio_rb];
+      if(!((pm[0] != 3 && vdc_pix) || (pm[1] != 3 && king_bg) || (pm[2] != 3 && king_rb)))
+       continue;	/* the hindmost colour here: nothing looked up */
+     }
+     {
+      uint32 dot = vce_dots[d].yuv;
+      if(!fx_vce.dot_clock && (vce_rendercache.BLE & 0xC000) == 0xC000)	/* front cellophane: as DOCELLOSPECIALFRONT */
+      {
+       const uint8 cy = vce_rendercache.coefficient_mul_table_y[(vce_rendercache.coefficients[0] >> 8) & 0xF][(vce_rendercache.CCR >> 8) & 0xFF];
+       const int8 cu = vce_rendercache.coefficient_mul_table_uv[(vce_rendercache.coefficients[0] >> 4) & 0xF][(vce_rendercache.CCR & 0xF0)];
+       const int8 cv = vce_rendercache.coefficient_mul_table_uv[(vce_rendercache.coefficients[0] >> 0) & 0xF][(vce_rendercache.CCR << 4) & 0xF0];
+       const uint8 y = coeff_cache_y_back[0][(dot >> 16) & 0xFF];
+       const int8 u = coeff_cache_u_back[0][(dot >> 8) & 0xFF];
+       const int8 v = coeff_cache_v_back[0][(dot >> 0) & 0xFF];
+       dot = ((RGBDeflower + 384)[cy + y] << 16) | ((RGBDeflower + 384)[cu + u + 128] << 8) | ((RGBDeflower + 384)[cv + v + 128] << 0);
+      }
+      target[dx] = YUV888_TO_xxx(dot);
+     }
+    }
     vce_ndots = 0;
 	#undef YUV888_TO_xxx
 
