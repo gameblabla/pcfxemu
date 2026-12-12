@@ -463,6 +463,9 @@ void V810_Reset()
 	S_REG[PIR]    =  0x00008100;
 
 	S_REG[TKCW]   =  0x000000E0;
+	/* FE_game hwtest4 Page 8 (a) (real PC-FX console capture, 2026-12-12):
+	 * reserved sysreg 30 reads back 0x00000006; all other reserved sysregs read 0. */
+	S_REG[30]     =  0x00000006;
 	Halted = HALT_NONE;
 	ilevel = -1;
 
@@ -706,6 +709,10 @@ static inline uint32 V810_GetSREG(unsigned int which)
 	{
 	 printf("STSR from reserved system register: 0x%02x", which);
         }*/
+
+	/* FE_game hwtest4 Page 8 (a): reserved sysreg 30 reads 0x00000006 on real V810 silicon. */
+	if(which == 30)
+		return 0x00000006;
 
 	ret = S_REG[which];
 

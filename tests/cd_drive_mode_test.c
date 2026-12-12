@@ -396,7 +396,7 @@ int main(void)
 		while(scsi(tur, 6, NULL, 0, NULL, 0, NULL) != 0)
 		{
 			assert(sense_key() == 2);
-			assert(++polls < 30);
+			assert(++polls < 200);	/* pressed-disc TUR takes ~11 ms (hwtest4 Page 8 (c)); ~90 polls over 1 s init */
 		}
 		assert(polls > 0);
 		assert(do_read(600, 1, buf, sizeof(buf), &n) == 0 && n == 2048);
@@ -443,6 +443,61 @@ int main(void)
 		assert(scsi(self_test, 6, NULL, 0, NULL, 0, NULL) == 0);	/* GOOD */
 		assert(scsi(no_test, 6, NULL, 0, NULL, 0, NULL) == 0);
 		puts("ok  SEND DIAGNOSTIC (1Dh) with SELF=1 and SELF=0 ends GOOD (was INVALID COMMAND)");
+	}
+
+	/* ---------- 13. Hardware-measured BSY release hold (149..166 us) and status REQ delay (1110..3185 us) ---------- */
+	{
+		static const uint8_t tur[6] = { 0 };
+		uint8_t cdb[10] = { 0x28, 0, 0, 0, 600 >> 8, 600 & 0xFF, 0, 0, 1, 0 };
+		unsigned ci = 0, got = 0;
+		uint32_t t0, us;
+
+		/* 13a: BSY remains asserted 149..166 us after MESSAGE IN ACK falls (hwtest4 Page 8 (c)). */
+		SCSICD_SetSEL(true); run(8); SCSICD_SetSEL(false);
+		for(unsigned guard = 0; guard < 100000; guard++)
+		{
+			run(100);
+			if(!SCSICD_GetREQ()) continue;
+			const uint32_t ph = cd_bus.signals & PH_MASK;
+			if(ph == SCSICD_CD_mask) { SCSICD_SetDB(ci < 6 ? tur[ci++] : 0); }
+			SCSICD_SetACK(true); run(8); SCSICD_SetACK(false); run(8);
+			if(ph == PH_MASK) break;	/* MESSAGE IN ACK done */
+		}
+		assert(SCSICD_GetBSY());
+		t0 = ts;
+		while(SCSICD_GetBSY() && (ts - t0) < 100000) run(20);
+		assert(!SCSICD_GetBSY());
+		us = (uint32_t)((uint64_t)(ts - t0) * 1000000ULL / 21477273ULL);
+		assert(us >= 145 && us <= 175);
+		puts("ok  BSY holds 149..166 us after MESSAGE IN ACK before BUS FREE (hwtest4 Page 8 (c))");
+
+		/* 13b: Status-phase REQ asserts 1110..3185 us after last DATA IN byte ACK falls. */
+		ci = 0;
+		SCSICD_SetSEL(true); run(8); SCSICD_SetSEL(false);
+		for(unsigned guard = 0; guard < 2000000; guard++)
+		{
+			run(200);
+			if(!SCSICD_GetREQ()) continue;
+			const uint32_t ph = cd_bus.signals & PH_MASK;
+			if(ph == SCSICD_CD_mask) { SCSICD_SetDB(ci < 10 ? cdb[ci++] : 0); }
+			else if(ph == SCSICD_IO_mask) { got++; }
+			SCSICD_SetACK(true); run(8); SCSICD_SetACK(false); run(8);
+			if(got == 2048) break;
+		}
+		assert(got == 2048);
+		assert((cd_bus.signals & PH_MASK) == (SCSICD_IO_mask | SCSICD_CD_mask));
+		assert(!SCSICD_GetREQ());
+		t0 = ts;
+		while(!SCSICD_GetREQ() && (ts - t0) < 200000) run(200);
+		assert(SCSICD_GetREQ());
+		us = (uint32_t)((uint64_t)(ts - t0) * 1000000ULL / 21477273ULL);
+		assert(us >= 1090 && us <= 3220);
+		/* Finish status + message in + bus free */
+		SCSICD_SetACK(true); run(8); SCSICD_SetACK(false); run(8);
+		while(!SCSICD_GetREQ()) run(20);
+		SCSICD_SetACK(true); run(8); SCSICD_SetACK(false); run(8);
+		while(SCSICD_GetBSY()) run(20);
+		puts("ok  status-phase REQ asserts 1110..3185 us after last DATA IN byte ACK (hwtest4 Page 8 (c))");
 	}
 
 	printf("PASS cd_drive_mode_test (%s)\n", dir);

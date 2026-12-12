@@ -446,9 +446,9 @@
 
 	BEGIN_OP(LDSR);		// Loads a Sys Reg with the value in specified PR
              /* FE_game hwtest4 (console 2026-12-12): 'stsr psw; ldsr psw; bne (taken)' 15.0 clk, with a nop before the bne 16.0 (page 3);
-              * a call of 'ldsr r6, chcw; nop; nop; jmp [lp]' with CHCW = 2, 32.8 against 16.8 at 1 clk (page 2).  Other system
-              * registers are not measured and keep 1. */
-             ADDCLOCK((arg1 & 0x1F) == PSW ? 11 : (arg1 & 0x1F) == CHCW ? 17 : 1);
+              * a call of 'ldsr r6, chcw; nop; nop; jmp [lp]' with CHCW = 2, 32.8 against 16.8 at 1 clk (page 2);
+              * Page 8 (b): 'stsr eipc; ldsr eipc' 2.1 clk (1 clk for LDSR), 'stsr adtre; ldsr adtre' 15.9 clk (15 clk for LDSR). */
+             ADDCLOCK((arg1 & 0x1F) == PSW ? 11 : (arg1 & 0x1F) == CHCW ? 17 : (arg1 & 0x1F) == ADDTRE ? 15 : 1);
 
 	     V810_SetSREG(&timestamp, arg1 & 0x1F, P_REG[arg2 & 0x1F]);
 	END_OP();
@@ -725,6 +725,7 @@
 
 	// ST.B
 	BEGIN_OP(ST_B);
+             V810_AGEN_WAIT(arg3);
              ADDCLOCK(1);
              MemWrite8(&timestamp, sign_16(arg2)+P_REG[arg3], P_REG[arg1] & 0xFF);
 
@@ -737,6 +738,7 @@
 
 	// ST.H
 	BEGIN_OP(ST_H);
+             V810_AGEN_WAIT(arg3);
              ADDCLOCK(1);
 
              V810_MISALIGN_CHK(sign_16(arg2)+P_REG[arg3], 2, "st.h");
@@ -751,6 +753,7 @@
 
 	// ST.W
 	BEGIN_OP(ST_W);
+             V810_AGEN_WAIT(arg3);
              ADDCLOCK(1);
   	     tmp2 = (sign_16(arg2)+P_REG[arg3]);
 	     V810_MISALIGN_CHK(tmp2, 4, "st.w");
@@ -968,7 +971,9 @@
              // printf("Div: %08x %08x\n", P_REG[arg1], P_REG[arg2]);
              //}
 
-            ADDCLOCK(38);
+            /* FE_game hwtest4 Page 8 (b) (console 2026-12-12): 'div r15, r13; bne' with 0/1 takes 15.0 clk
+             * (same with a nop before bne: 12 clk zero-dividend early-out + 2 clk flag stall + 1 clk bne). */
+            ADDCLOCK((P_REG[arg1] != 0 && P_REG[arg2] == 0) ? 12 : 38);
             if((uint32)P_REG[arg1] == 0) // Divide by zero!
 	    {
 	     RB_DECPCBY2();
@@ -1002,7 +1007,8 @@
 
 	BEGIN_OP(FPP);
             ADDCLOCK(1);
-	    v810_flag_lat_fpp = arg3 == CMPF_S ? 7 : 2;
+	    /* FE_game hwtest4 Page 8 (b): 'mulf.s (0*0); bne' 13.9 clk, 'mulf.s; nop; bne' 14.0 clk (10 + 3 flag stall + 1). */
+	    v810_flag_lat_fpp = arg3 == CMPF_S ? 7 : arg3 == MULF_S ? 3 : 2;
 	    V810_fpu_subop(&timestamp, arg3, arg1, arg2);
 	    lastop = -1;
 	    CHECK_HALTED();

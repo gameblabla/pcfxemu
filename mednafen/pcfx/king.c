@@ -3707,6 +3707,10 @@ void KING_Write16(const v810_timestamp_t timestamp, uint32 A, uint16 V)
 			   int32 inc_amount = ((int32)((king->KRAMWA & (0x3FF << 18)) << 4)) >> 22; // Convert from 10-bit signed 2's complement
 
 			   KP_CPU_WR(page, king->KRAMWA & 0x3FFFF);
+                           /* Real PC-FX hardware (4 Mbit DRAMs, FE_game hwtest4 Page 4 (b) & Page 8 (b),
+                            * console 2026-12-12): with KRAM_Mode = 0 (1 Mbit DRAM mode), CPU writes to
+                            * KRAM do not fold page 1 onto page 0 and do not land anywhere in the 512K words. */
+                           if(king->KRAM_Mode)
                            {
                             /* the write queue can hand KING a word while the previous one still
                              * waits for its grant: that one lands first, whatever its time */

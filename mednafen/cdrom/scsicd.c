@@ -318,7 +318,8 @@ static bool PCFXUnitAttention;
 static int32 PCFXInitTimer;
 static int64 PCFXIdleClocks;
 static int64 PCFXSpinStart;		/* monotonic time the motor last started */
-static int32 PCFXReqWait;		/* DATA IN: clocks until the drive raises REQ for the next byte (-1: none due) */
+static int32 PCFXReqWait;		/* DATA IN / STATUS: clocks until the drive raises REQ (-1: none due) */
+static int32 PCFXBsyHoldTimer;		/* MESSAGE IN: clocks BSY stays asserted after ACK falls before BUS FREE (-1: none) */
 /* Selection while CD-DA plays: the drive answers SEL (BSY, then the COMMAND phase) only at its next CD-DA sector
  * (1/75 s), so a host that selects it waits 0..13.3 ms.  Not measured on the bus: fitted to FE_game's campfire
  * footage (fe_verify.mkv 2026-12-01), where the game selects the drive with interrupts off a few lines before its floor
@@ -372,10 +373,16 @@ static bool PCFXEccStalled;
  * none.  The delay varies on the console (a fixed one meets the line timer at the same point every read): here it is drawn from
  * PCFX_STATUS_REQ_MIN_NS .. _MAX_NS by a fixed-seed generator, so runs stay repeatable.  PCFXEMU_STATUS_REQ_US=lo,hi overrides (0,0: at once, as
  * before). */
-/* Measured directly on real PC-FX (FE_game hwtest4 page 6 S17, 2026-12-12, pressed Blue Breaker):
- * status phase REQ asserts 329..415 us after the last DATA IN byte ACK falls (PCFXEMU_STATUS_REQ_US=lo,hi overrides). */
-#define PCFX_STATUS_REQ_MIN_NS   330000
-#define PCFX_STATUS_REQ_MAX_NS   415000
+/* Measured directly on real PC-FX with hardware timer tnow() (FE_game hwtest4 Page 8 (c), 2026-12-12,
+ * pressed Blue Breaker): status phase REQ asserts 1110..3185 us (avg 2122 us) after the last DATA IN
+ * byte ACK falls (PCFXEMU_STATUS_REQ_US=lo,hi overrides). */
+#define PCFX_STATUS_REQ_MIN_NS   1110000
+#define PCFX_STATUS_REQ_MAX_NS   3185000
+/* Measured on real PC-FX with hardware timer tnow() (FE_game hwtest4 Page 8 (c), 2026-12-12):
+ * BSY remains asserted 149..166 us (avg 151 us) after MESSAGE IN ACK falls before BUS FREE.
+ * Selecting during this window without waiting for BUS FREE fails (the B08 pitfall). */
+#define PCFX_BSY_FREE_MIN_NS     149000
+#define PCFX_BSY_FREE_MAX_NS     166000
 static uint32 PCFXStatusReqSeed = 0x2545F491u;
 static int32 PCFXStatusReqClocks(void)
 {
@@ -387,6 +394,20 @@ static int32 PCFXStatusReqClocks(void)
 		if(e && e[0] && sscanf(e, "%d,%d", &a, &b) < 2) b = a;
 		lo = (int64)(a < 0 ? 0 : a) * 1000; hi = (int64)(b < a ? a : b) * 1000;
 	}
+	PCFXStatusReqSeed = PCFXStatusReqSeed * 1664525u + 1013904223u;
+	return (int32)((int64)System_Clock * (lo + (int64)((PCFXStatusReqSeed >> 8) % (uint32)(hi - lo + 1))) / 1000000000);
+}
+static int32 PCFXBsyFreeClocks(void)
+{
+	static int64 lo = -1, hi = -1;
+	if(lo < 0)
+	{
+		const char *e = getenv("PCFXEMU_BSY_FREE_US");
+		int a = PCFX_BSY_FREE_MIN_NS / 1000, b = PCFX_BSY_FREE_MAX_NS / 1000;
+		if(e && e[0] && sscanf(e, "%d,%d", &a, &b) < 2) b = a;
+		lo = (int64)(a < 0 ? 0 : a) * 1000; hi = (int64)(b < a ? a : b) * 1000;
+	}
+	if(hi <= 0) return 0;
 	PCFXStatusReqSeed = PCFXStatusReqSeed * 1664525u + 1013904223u;
 	return (int32)((int64)System_Clock * (lo + (int64)((PCFXStatusReqSeed >> 8) % (uint32)(hi - lo + 1))) / 1000000000);
 }
@@ -414,30 +435,38 @@ static int32 PCFXReqDelayClocks(uint8 op)
 static inline bool PCFX_CDR(void) { return PCFX_GetCDMedia() == PCFX_CD_MEDIA_CDR; }
 static inline int64 PCFX_ReadAheadSectors(void) { return PCFX_CDR() ? PCFX_READAHEAD : PCFX_READAHEAD_PRESSED; }
 #define PCFX_BUFFER_SECTOR_DIV   4
+/* Pressed-disc firmware command latency: FE_game hwtest4 Page 8 (c) (console 2026-12-12, pressed Blue Breaker):
+ * TUR 13 ms, 1E 11 ms, 1A 11 ms, 25 13 ms, D9 9..11 ms, DA 9 ms (~11 ms = 0.66 fields).
+ * CD-R keeps PCFX_CMD_LATENCY_FIELDS (7.0 fields from the DIAG5 CD-R lab). */
+#define PCFX_CMD_LATENCY_PRESSED_FIELDS 0.66f
 static float PCFXLatencyFields(void)
 {
-	static float v = -1.0f;
-	if(v < 0.0f) { const char *e = getenv("PCFXEMU_CD_LATENCY"); v = (e && e[0]) ? (float)atof(e) : PCFX_CMD_LATENCY_FIELDS; }
-	return v;
+	const char *e = getenv("PCFXEMU_CD_LATENCY");
+	if(e && e[0])
+		return (float)atof(e);
+	return PCFX_CDR() ? PCFX_CMD_LATENCY_FIELDS : PCFX_CMD_LATENCY_PRESSED_FIELDS;
 }
 static bool PCFXEnvFlag(const char *name)
 {
 	const char *e = getenv(name);
 	return e && e[0] && e[0] != '0';
 }
-/* How long the drive may sit without a READ before its motor stops (the next READ then pays PCFX_SPINUP_LOCK_FIELDS and
- * PCFX_SPINUP_SLOW).  Console bounds: still spinning after 5.1 s (Xenosaga port's VDC phase disc, console video 2026-12-10
- * 20-43-51: 213-sector page loads after 2.8, 3.5, 4.0, 4.5 and 5.1 s idle, every one black for 1.55 .. 1.68 s, the warm
- * time), stopped in the FE_game KRAM lab's cold page-6 run (tests/fe_lab_test.py idles the drive 20 .. 30 s first; any
- * threshold up to 20 s keeps that fit).  The old 1.5 s made a read after 1.5 s idle 7x slow for 6 s, which the console
- * does not do.  The point in between is not measured: PCFXEMU_CD_SPINDOWN_MS overrides. */
-#define PCFX_SPINDOWN_MS 8000.0f
+/* How long the drive may sit without a READ before its motor stops.
+ * Console bounds:
+ *  - Pressed disc (FE_game hwtest4 Page 8 (c), 2026-12-12, Blue Breaker +160K seek bypassing read-ahead):
+ *    still spinning after 6, 10, 15, 20, and 30 s idle (1252..1548 ms, no spin-up penalty); PDG's D2 saw
+ *    spin-down after several idle minutes.
+ *  - Burned CD-R (FE_game KRAM lab, tests/fe_lab_test.py): idles 20..38 s before cold page-6 run.
+ * PCFXEMU_CD_SPINDOWN_MS overrides. */
+#define PCFX_SPINDOWN_MS_CDR     15000.0f
+#define PCFX_SPINDOWN_MS_PRESSED 60000.0f
 static int32 PCFX_MSToClocks(float ms);
 static int64 PCFXSpinDownClocks(void)
 {
-	static int64 v = -1;
-	if(v < 0) { const char *e = getenv("PCFXEMU_CD_SPINDOWN_MS"); v = PCFX_MSToClocks((e && e[0]) ? (float)atof(e) : PCFX_SPINDOWN_MS); }
-	return v;
+	const char *e = getenv("PCFXEMU_CD_SPINDOWN_MS");
+	if(e && e[0])
+		return PCFX_MSToClocks((float)atof(e));
+	return PCFX_MSToClocks(PCFX_CDR() ? PCFX_SPINDOWN_MS_CDR : PCFX_SPINDOWN_MS_PRESSED);
 }
 
 static int64 pce_lastsapsp_timestamp;
@@ -582,6 +611,7 @@ static void VirtualReset(void)
 		PCFXIdleClocks = (int64)1 << 40;	/* motor state unknown after a reset: first read pays the spin-up */
 		PCFXSpinStart = 0;
 		PCFXReqWait = -1;
+		PCFXBsyHoldTimer = -1;
 		PCFXRAValid = false;
 		PCFXBufferedLeft = 0;
 	}
@@ -735,6 +765,7 @@ static void ChangePhase(const unsigned int new_phase)
 	switch(new_phase)
 	{
 	  case PHASE_BUS_FREE:
+			PCFXBsyHoldTimer = -1;
 			SetBSY(false);
 			SetMSG(false);
 			SetCD(false);
@@ -2381,13 +2412,18 @@ static void DoNEC_SAPEP(const uint8 *cdb)
 
  read_sec_end = lba;
 
- /* A console's drive answers a D9 that starts play from a pause about 100 ms after the command, and its audio comes out 64-93 ms after that answer
-  * (FE_game, two console recordings of 2026-12-09: the ADPCM opening loop cut at the answer, CD-DA heard 64 and 93 ms later). */
+ /* FE_game hwtest4 Page 8 (c) (console 2026-12-12, pressed Blue Breaker): D9 after D8 answers in
+  * 11 ms (0 ms gap) / 9 ms (300 ms gap), with audio output starting ~78 ms after the answer.
+  * Keep the +100 ms answer delay only on CD-R where the 2026-12-09 recordings were taken. */
  if(from_pause && PCFX_ShouldDelayCommandSeek())
  {
-  PCFX_DelayStatusAndMessage(STATUS_GOOD, 0x00, PCFX_MSToClocks(100.0f), pcfx_head_pos);
-  PCFXAudioDelay = PCFX_MSToClocks(100.0f + 78.0f);
-  return;
+  if(PCFX_CDR())
+  {
+   PCFX_DelayStatusAndMessage(STATUS_GOOD, 0x00, PCFX_MSToClocks(100.0f), pcfx_head_pos);
+   PCFXAudioDelay = PCFX_MSToClocks(100.0f + 78.0f);
+   return;
+  }
+  PCFXAudioDelay = PCFX_MSToClocks(78.0f);
  }
  SendStatusAndMessage(STATUS_GOOD, 0x00);
 }
@@ -3207,6 +3243,8 @@ static inline void RunPCFXLatency(int32 run_time)
 		PCFXIdleClocks += run_time;
 	if(PCFXReqWait > 0)
 		PCFXReqWait = PCFXReqWait > run_time ? PCFXReqWait - run_time : 0;
+	if(PCFXBsyHoldTimer > 0)
+		PCFXBsyHoldTimer = PCFXBsyHoldTimer > run_time ? PCFXBsyHoldTimer - run_time : 0;
 	if(PCFXInitTimer > 0)
 		PCFXInitTimer -= run_time;
 
@@ -3824,6 +3862,17 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 
 		   if(!REQ_signal && !ACK_signal && cd.message_sent)
 		   {
+			if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+			{
+			 if(PCFXBsyHoldTimer < 0)
+			 {
+			  const int32 w = PCFXBsyFreeClocks();
+			  if(w > 0) { PCFXBsyHoldTimer = w; break; }
+			 }
+			 else if(PCFXBsyHoldTimer > 0)
+			  break;
+			}
+			PCFXBsyHoldTimer = -1;
 			cd.message_sent = false;
 			ChangePhase(PHASE_BUS_FREE);
 		   }
@@ -3843,6 +3892,9 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 
 	if(PCFXReqWait > 0 && PCFXReqWait < next_time)
 		next_time = PCFXReqWait;
+
+	if(PCFXBsyHoldTimer > 0 && PCFXBsyHoldTimer < next_time)
+		next_time = PCFXBsyHoldTimer;
 
 	if(PCFXDeferCCTimer > 0 && PCFXDeferCCTimer < next_time)
 		next_time = PCFXDeferCCTimer;
@@ -4049,6 +4101,7 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 			SFVARN(PCFXInitTimer, "pfx_initt"),
 			SFVARN(PCFXIdleClocks, "pfx_idle"),
 			SFVARN(PCFXEccStalled, "pfx_eccs"),
+			SFVARN(PCFXBsyHoldTimer, "pfx_bsyh"),
 			SFEND
 		};
 		char lname[64];
@@ -4057,6 +4110,7 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 		{
 			/* Clear transient/reset-model state first so older savestates lacking this
 			 * optional section do not inherit boot-time PCFXUnitAttention/PCFXInitTimer. */
+			PCFXBsyHoldTimer = -1;
 			PCFXCmdTimer = 0;
 			PCFXCmdFunc = NULL;
 			PCFXCmdFlags = 0;
