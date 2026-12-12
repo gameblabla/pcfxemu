@@ -132,7 +132,35 @@ int main(void)
  assert(!king->RBAsyncActive && !king->RBAsyncPending);
  assert(rle_starts==0 && rle_ends==0 && rle_runs==0);
  rainbow_enabled=true;
- puts("PASS v20: grant-fed partial RLE tokens, guarded completion, disable gating, and refresh displacement");
+ /* Physical KRAM bank isolation (HuC6272 §1.3 / AnimeFreak FX Vol. 2):
+  * BG0 ROTATE occupying all 8 slots of Bank A (BGCGAddr[0] = 0 -> bit 17 == 0)
+  * must NOT block RAINBOW on Page 0 Bank B (addr = 0x24000 -> bit 17 == 1),
+  * while RAINBOW on Page 0 Bank A (addr = 0x04000 -> bit 17 == 0) IS preempted
+  * by Bank A's active BG fetch. */
+ memset(&test,0,sizeof(test));
+ king->KRAM_Mode=1;
+ king->PageSetting=0x0100; /* BG=page0, RAINBOW=page0 */
+ king->MPROGControl=1;
+ king->priority=0x101c; /* BG0 prio 4, rotate */
+ king->BGCGAddr[0]=0x00; /* Bank A */
+ for(unsigned i=0;i<8;i++) king->MPROGData[i]=0x020; /* BG0 ROTATE */
+ for(unsigned i=8;i<16;i++) king->MPROGData[i]=0x100; /* NOP */
+ HPhase=HPHASE_ACTIVE; HPhaseCounter=1024; fx_vce.in_hblank=0; fx_vce.raster_counter=60;
+ /* Bank B (0x24000) on Page 0: immediate 4-clock grant during active line. */
+ king->RAINBOWKRAMReadPos=0x24000u*2u;
+ king->RBAsyncProducerPos=0x24000u*2u;
+ king->KRAM[0][0x24000]=0xF8FF;
+ KING_RainbowAsyncStart(true,false,400);
+ assert(king->RBAsyncPending && king->RBAsyncGrantAt==404);
+ /* Bank A (0x04000) on Page 0: blocked across the active BG fetch window. */
+ KING_RainbowAsyncCancel();
+ memset(king->KBusSlotSource,0,sizeof(king->KBusSlotSource));
+ king->RAINBOWKRAMReadPos=0x04000u*2u;
+ king->RBAsyncProducerPos=0x04000u*2u;
+ king->KRAM[0][0x04000]=0xF8FF;
+ KING_RainbowAsyncStart(true,false,400);
+ assert(king->RBAsyncPending && king->RBAsyncGrantAt>404);
+ puts("PASS v20: grant-fed partial RLE tokens, guarded completion, disable gating, bank A/B isolation, and refresh displacement");
  return 0;
 }
 

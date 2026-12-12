@@ -981,6 +981,7 @@ static uint32 king_gfx_ts;
 static uint32 kbus_event_ts;
 static void KING_KBusReserve(unsigned bank, unsigned source, uint32 timestamp);
 static uint32 KING_KBusReserveTagged(unsigned bank, unsigned source, uint32 timestamp, unsigned tag);
+static uint32 KING_KBusReserveTaggedBank(unsigned bank, unsigned mbank, unsigned source, uint32 timestamp, unsigned tag);
 static void KING_CommitPendingSCSI(uint32 timestamp);
 static void KING_CommitPendingADPCM(uint32 timestamp);
 static bool KING_QueueSCSIWord(unsigned bank, unsigned address, uint16 value, uint32 timestamp);
@@ -1058,7 +1059,7 @@ uint8 KING_RB_Fetch(void)
  {
   KP_RAINBOW_RD(page,address);
   rainbow_eager_words++;
-  KING_KBusReserve(page,KBUS_RAINBOW,king_gfx_ts);
+  KING_KBusReserveTaggedBank(page,(address>>17)&1u,KBUS_RAINBOW,king_gfx_ts,0);
  }
  king->RAINBOWKRAMReadPos=((king->RAINBOWKRAMReadPos+1)&0x3FFFFu) |
                            (king->RAINBOWKRAMReadPos&0x40000u);
@@ -1759,15 +1760,16 @@ static bool KING_KBusBGAt(unsigned bank, uint32 when, uint32 origin)
 /* v16: grant reservations carry an optional SCSI-word token. If a later
  * higher-priority requester displaces the word, update its completion time;
  * otherwise the earlier deadline would commit data before the bus grant. */
-static uint32 KING_KBusReserveTagged(unsigned bank, unsigned source, uint32 now, unsigned tag)
+static uint32 KING_KBusReserveTaggedBank(unsigned bank, unsigned mbank, unsigned source, uint32 now, unsigned tag)
 {
  bank = KING_KRAMPage(bank);
+ mbank &= 1u;
  const bool blank = HPhase != HPHASE_ACTIVE || fx_vce.in_hblank;
  if(!KING_KBusPriority(source, blank)) return now;
  uint32 candidate = (now + 3u) & ~3u;
  for(unsigned tries=0;tries<KING_KBUS_SLOTS;tries++,candidate+=4u)
  {
-  if(KING_KBusBGAt(bank,candidate,now)) continue;
+  if(KING_KBusBGAt(mbank,candidate,now)) continue;
   const unsigned i = (candidate/4u) & (KING_KBUS_SLOTS-1u);
   const unsigned previous = king->KBusSlotSource[bank][i];
   if(previous && king->KBusSlotTime[bank][i] == candidate)
@@ -1806,6 +1808,14 @@ static uint32 KING_KBusReserveTagged(unsigned bank, unsigned source, uint32 now,
  return UINT32_MAX;
 }
 
+/* v16/v19: preserve page-indexed callers (unit tests & HBlank refresh) while
+ * allowing address-bearing DMA/ADPCM/RAINBOW callers to pass physical KRAM
+ * bank A/B (bit 17 of the 18-bit word address) for BG-fetch arbitration. */
+static uint32 KING_KBusReserveTagged(unsigned bank, unsigned source, uint32 now, unsigned tag)
+{
+ return KING_KBusReserveTaggedBank(bank, bank, source, now, tag);
+}
+
 static void KING_KBusReserve(unsigned bank, unsigned source, uint32 timestamp)
 {
  (void)KING_KBusReserveTagged(bank, source, timestamp, 0);
@@ -1821,7 +1831,7 @@ static bool KING_QueueSCSIWord(unsigned bank, unsigned address, uint16 value, ui
   king->SCSIPendingAddress[n]=address & 0x3FFFFu;
   king->SCSIPendingPage[n]=(uint8)KING_KRAMPage(bank);
   king->SCSIPendingValue[n]=value;
-  const uint32 deadline=KING_KBusReserveTagged(bank,KBUS_SCSI,timestamp,n+1);
+  const uint32 deadline=KING_KBusReserveTaggedBank(bank,(address>>17)&1u,KBUS_SCSI,timestamp,n+1);
   if(deadline==UINT32_MAX)
   {
    king->SCSIPendingValid[n]=0;
@@ -1909,7 +1919,7 @@ static void KING_RainbowAheadSchedule(uint32 timestamp)
   king->RainbowAheadPage[j]=bank;
   king->RainbowAheadStatus[j]=1;
   rainbow_ahead_requests++;
-  const uint32 grant=KING_KBusReserveTagged(bank,KBUS_RAINBOW,timestamp,
+  const uint32 grant=KING_KBusReserveTaggedBank(bank,(king->RainbowAheadAddress[j]>>17)&1u,KBUS_RAINBOW,timestamp,
                                            KING_SCSI_PENDING_MAX+3u+j);
   if(grant==UINT32_MAX) king->RainbowAheadStatus[j]=0;
  }
@@ -2113,7 +2123,7 @@ static void KING_RainbowAsyncRequest(uint32 now)
  const unsigned bank=KING_KRAMPage((king->PageSetting&0x1000u)?1u:0u);
  king->RBAsyncAddress=(king->RBAsyncProducerPos>>1)&0x3ffffu;
  king->RBAsyncPage=(uint8)bank;
- const uint32 deadline=KING_KBusReserveTagged(bank,KBUS_RAINBOW,now,
+ const uint32 deadline=KING_KBusReserveTaggedBank(bank,(king->RBAsyncAddress>>17)&1u,KBUS_RAINBOW,now,
                                              KING_SCSI_PENDING_MAX+6u);
  if(deadline==UINT32_MAX) { king->RBAsyncWaits++; return; }
  king->RBAsyncPending=1;
@@ -3971,7 +3981,7 @@ uint16 KING_GetADPCMHalfWord(int ch)
  const unsigned page=KING_KRAMPage((king->PageSetting & 0x0100)?1u:0u);
  const uint32 address=king->ADPCMPlayAddress[ch]&0x3FFFFu;
  const uint16 result=king->KRAM[page][address];
- KING_KBusReserve(page,KBUS_ADPCM,king_gfx_ts);
+ KING_KBusReserveTaggedBank(page,(address>>17)&1u,KBUS_ADPCM,king_gfx_ts,0);
  KING_AdvanceADPCMAddress(ch);
  return result;
 }
@@ -3990,7 +4000,7 @@ void KING_RequestADPCMHalfWord(int ch)
  king->ADPCMGrantAddress[ch]=address;
  king->ADPCMGrantPage[ch]=(uint8)page;
  king->ADPCMGrantPending[ch]=1;
- const uint32 deadline=KING_KBusReserveTagged(page,KBUS_ADPCM,king_gfx_ts,
+ const uint32 deadline=KING_KBusReserveTaggedBank(page,(address>>17)&1u,KBUS_ADPCM,king_gfx_ts,
                                               KING_SCSI_PENDING_MAX+(unsigned)ch+1u);
  if(deadline==UINT32_MAX)
  {

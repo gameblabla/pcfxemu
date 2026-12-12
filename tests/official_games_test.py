@@ -356,6 +356,58 @@ def main():
                           proc.returncode, eov_count, peak, span, dark, uniq),
                       ok)
 
+        # 4b. AnimeFreak FX Vol. 2: Bank-B RAINBOW vs Bank-A BG0 ROTATE (title & menu)
+        if want('animefreak2') or want('animefreak'):
+            disc = find_disc(
+                os.path.join(GAMES, 'ANIMEFREAKVOL2', 'AnimeFreak FX Vol. 2 (Japan).cue'),
+                os.path.join(GAMES, 'AnimeFreak FX Vol. 2 (Japan).cue'),
+                '/mnt/nfs/PCFX/ANIMEFREAKVOL2/AnimeFreak FX Vol. 2 (Japan).cue',
+            )
+            if not disc:
+                print('SKIP  animefreak2 (missing AnimeFreak FX Vol. 2 (Japan).cue)')
+                skipped += 1
+            else:
+                ran += 1
+                af2_cmd = os.path.join(tmp, 'af2.cmd')
+                with open(af2_cmd, 'w') as fp:
+                    fp.write('1750 START\n1762 NONE\n2100 START\n2112 NONE\n')
+                fifo = os.path.join(tmp, 'af2.y4m')
+                os.mkfifo(fifo)
+                env = os.environ.copy()
+                env['PCFX_RAINBOW_STATS'] = '1'
+                proc = subprocess.Popen(
+                    [EMU, '--bios-dir', BIOS, '--save-dir', os.path.join(tmp, 'af2'),
+                     '--pcfx', '--commands', af2_cmd, '--frames', '2350', '--y4m', fifo, disc],
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                title_black = menu_black = -1
+                frames_seen = 0
+                with open(fifo, 'rb') as fp:
+                    hdr = fp.readline().decode('ascii')
+                    w = int([t[1:] for t in hdr.split() if t.startswith('W')][0])
+                    h = int([t[1:] for t in hdr.split() if t.startswith('H')][0])
+                    fsz = w * h
+                    while fp.readline():
+                        y = fp.read(fsz)
+                        fp.read(fsz * 2)
+                        if len(y) < fsz:
+                            break
+                        if frames_seen == 1950:
+                            title_black = sum(1 for row in range(4, 236)
+                                              if max(y[row * w:row * w + 256]) < 16)
+                        elif frames_seen == 2320:
+                            menu_black = sum(1 for row in range(4, 236)
+                                             if max(y[row * w + 200:row * w + 252]) < 16)
+                        frames_seen += 1
+                err = proc.stderr.read().decode('utf-8', errors='replace')
+                proc.wait(timeout=600)
+                underflows = 0 if 'decoder-underflows=0 ' in err else 1
+                ok = (proc.returncode == 0 and frames_seen == 2350 and
+                      title_black == 0 and menu_black == 0 and underflows == 0)
+                check('animefreak2 title+menu (f2350)',
+                      'rc=%d title_blk=%d menu_blk=%d underflow=%d' % (
+                          proc.returncode, title_black, menu_black, underflows),
+                      ok)
+
         # 5-8. Other official PC-FX / PC-FXGA discs: boot past BIOS to title/menu
         boot_cases = [
             ('miraculum', 'Miraculum - The Last Revelation (Japan).cue',
