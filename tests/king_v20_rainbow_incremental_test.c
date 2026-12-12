@@ -7,6 +7,8 @@ void PCFXIRQ_Assert(int source, bool value) {(void)source;(void)value;}
 void SoundBox_ADPCMReceiveWord(int ch, uint16 value) {(void)ch;(void)value;}
 void SoundBox_SetKINGADPCMControl(uint32 value) {(void)value;}
 static unsigned decodes, bytecount, rle_starts, rle_ends, rle_runs;
+static bool rainbow_enabled = true;
+bool RAINBOW_IsEnabled(void) { return rainbow_enabled; }
 static uint8 rle_image[8192];
 void RAINBOW_RLEBegin(bool first) { (void)first; rle_starts++; }
 void RAINBOW_RLEEmit(unsigned x, unsigned count, uint8 color)
@@ -103,7 +105,34 @@ int main(void)
  }
  assert(!king->RBAsyncActive && rle_ends==1 && king->RBAsyncUnderflows==0);
  KING_RainbowAheadDiscard();
- puts("PASS v20: grant-fed partial RLE tokens, guarded completion and refresh displacement");
+ /* HuC6271 disabled (Control bit 0 == 0): KING must not pull compressed words
+  * from KRAM or emit RLE tokens into the back buffer. */
+ memset(&test,0,sizeof(test));
+ memset(rle_image,0,sizeof(rle_image));
+ decodes=rle_starts=rle_ends=rle_runs=0;
+ rainbow_enabled=false;
+ king->KRAM_Mode=1;
+ HPhase=HPHASE_HBLANK_PART1; HPhaseCounter=256; fx_vce.in_hblank=1;
+ king->RAINBOWKRAMReadPos=0x80;
+ king->RBAsyncProducerPos=0x80;
+ king->KRAM[0][0x40]=0xF0FF;
+ king->KRAM[0][0x41]=0x0400;
+ king->KRAM[0][0x42]=0x2211;
+ KING_RainbowAsyncStart(true,false,300);
+ assert(!king->RBAsyncActive && !king->RBAsyncPending);
+ assert(king->RAINBOWKRAMReadPos==0x80 && king->RBAsyncProducerPos==0x80);
+ assert(decodes==0 && rle_starts==0 && rle_ends==0 && rle_runs==0);
+ assert(rle_image[0]==0);
+ /* Disabling HuC6271 mid-block cancels the in-flight async transfer cleanly. */
+ rainbow_enabled=true;
+ KING_RainbowAsyncStart(true,false,320);
+ assert(king->RBAsyncActive && king->RBAsyncPending);
+ rainbow_enabled=false;
+ KING_RainbowAsyncCommit(king->RBAsyncGrantAt);
+ assert(!king->RBAsyncActive && !king->RBAsyncPending);
+ assert(rle_starts==0 && rle_ends==0 && rle_runs==0);
+ rainbow_enabled=true;
+ puts("PASS v20: grant-fed partial RLE tokens, guarded completion, disable gating, and refresh displacement");
  return 0;
 }
 

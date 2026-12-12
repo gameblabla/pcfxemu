@@ -2092,7 +2092,7 @@ static void KING_RainbowAsyncScan(void)
 
 static void KING_RainbowAsyncRequest(uint32 now)
 {
- if(!king->RBAsyncActive || king->RBAsyncPending ||
+ if(!king->RBAsyncActive || !RAINBOW_IsEnabled() || king->RBAsyncPending ||
     (king->RBAsyncTarget && king->RBAsyncLength>=king->RBAsyncTarget)) return;
  if(king->RBAsyncLength+2>=sizeof(king->RBAsyncStage)) return;
  const unsigned bank=KING_KRAMPage((king->PageSetting&0x1000u)?1u:0u);
@@ -2110,7 +2110,7 @@ static void KING_RainbowAsyncRequest(uint32 now)
  * until all of its stuffed/count bytes are present. */
 static void KING_RainbowAsyncProgressRLE(void)
 {
- if(!king->RBAsyncActive || !king->RBAsyncTarget ||
+ if(!king->RBAsyncActive || !king->RBAsyncTarget || !RAINBOW_IsEnabled() ||
     king->RBAsyncMarker<0xf0 || king->RBAsyncMarker>0xf3) return;
  if(!king->RBAsyncRLEActive)
  {
@@ -2162,6 +2162,7 @@ static void KING_RainbowAsyncFinish(uint32 now)
 {
  int restart=0;
  if(!king->RBAsyncActive || !king->RBAsyncTarget) return;
+ if(!RAINBOW_IsEnabled()) { KING_RainbowAsyncCancel(); return; }
  KING_RainbowAsyncProgressRLE();
  if(king->RBAsyncLength<king->RBAsyncTarget) return;
  if(king->RBAsyncRLEActive)
@@ -2224,6 +2225,9 @@ static void KING_RainbowAsyncFinish(uint32 now)
 static void KING_RainbowAsyncStart(bool first, bool skip, uint32 now)
 {
  if(king->RBAsyncActive) return;
+ /* HuC6271 Control bit 0 enables decoding and -REQR; when disabled, do not
+  * pull compressed words from KRAM or decode into the back buffer. */
+ if(!RAINBOW_IsEnabled()) return;
  king->RBAsyncActive=1;
  king->RBAsyncFirst=(uint8)first;
  king->RBAsyncSkip=(uint8)skip;
@@ -2242,6 +2246,11 @@ static void KING_RainbowAsyncStart(bool first, bool skip, uint32 now)
 
 static void KING_RainbowAsyncCommit(uint32 now)
 {
+ if(king->RBAsyncActive && !RAINBOW_IsEnabled())
+ {
+  KING_RainbowAsyncCancel();
+  return;
+ }
  if(king->RBAsyncPending && king->RBAsyncGrantAt<=now)
  {
   const unsigned bank=king->RBAsyncPage&1u;

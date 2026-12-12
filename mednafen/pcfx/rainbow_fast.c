@@ -673,26 +673,37 @@ void RAINBOW_Fast_SwapBuffers(void)
  RasterReadPos = 0;
 }
 
+bool RAINBOW_Fast_IsEnabled(void)
+{
+ return (Control & 0x01) != 0;
+}
+
 /* RLE tokens are committed as soon as their complete compressed bytes have
  * arrived through K-BUS.  This uses the same output format and buffer as the
  * original block-atomic RLE decoder; no KRAM reads occur in this backend. */
 void RAINBOW_Fast_RLEBegin(bool first)
 {
+ if(!(Control & 0x01))
+  return;
  if(first)
  {
   FirstDecode = true;
   GarbageData = false;
  }
- DecodeFormat[DecodeBufferWhichRead ^ 1] = 0;
 }
 void RAINBOW_Fast_RLEEmit(unsigned x, unsigned count, uint8 color)
 {
+ if(!(Control & 0x01))
+  return;
  if(x>=0x2000u) return;
  if(count>0x2000u-x) count=0x2000u-x;
  memset(DecodeBuffer[DecodeBufferWhichRead ^ 1]+x,color,count);
 }
 void RAINBOW_Fast_RLEEnd(void)
 {
+ if(!(Control & 0x01))
+  return;
+ DecodeFormat[DecodeBufferWhichRead ^ 1] = 0;
 }
 
 void RAINBOW_Fast_DecodeBlock(bool arg_FirstDecode, bool Skip)

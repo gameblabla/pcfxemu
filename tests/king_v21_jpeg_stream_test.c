@@ -84,3 +84,4 @@ void RAINBOW_CompareLuma(const uint8 *luma, const uint8 *valid, uint32 *count, u
 
 void j_rev_dct(int32 *c) { (void)c; }
 bool RAINBOW_IsFastBackend(void) { return false; }
+bool RAINBOW_IsEnabled(void) { return true; }

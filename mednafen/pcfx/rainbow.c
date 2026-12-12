@@ -50,6 +50,11 @@ void RAINBOW_RLEEnd(void)
  else RAINBOW_Accurate_RLEEnd();
 }
 
+bool RAINBOW_IsEnabled(void)
+{
+ return RAINBOW_UsingFastBackend ? RAINBOW_Fast_IsEnabled() : RAINBOW_Accurate_IsEnabled();
+}
+
 void RAINBOW_DecodeBlock(bool arg_FirstDecode, bool Skip)
 {
  if(RAINBOW_UsingFastBackend) RAINBOW_Fast_DecodeBlock(arg_FirstDecode, Skip);
