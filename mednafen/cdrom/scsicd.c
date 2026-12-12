@@ -316,6 +316,8 @@ static int32 PCFXDeferCCTimer;
 static int PCFXDeferKey, PCFXDeferAsc, PCFXDeferAscq;
 static bool PCFXUnitAttention;
 static int32 PCFXInitTimer;
+static int32 PCFXRstHeld;		/* clocks RST has been held true (RESET HOLD TIME, see PCFXRstHoldClocks) */
+static bool PCFXRstDone;		/* the current RST assertion has already reset the drive */
 static int64 PCFXIdleClocks;
 static int64 PCFXSpinStart;		/* monotonic time the motor last started */
 static int32 PCFXReqWait;		/* DATA IN / STATUS: clocks until the drive raises REQ (-1: none due) */
@@ -450,6 +452,21 @@ static bool PCFXEnvFlag(const char *name)
 {
 	const char *e = getenv(name);
 	return e && e[0] && e[0] != '0';
+}
+/* RESET condition (NEC CDR-75/77 SCSI specification 3-3.8; SCSICMD.TXT sense key 6H "RESETコンディション"):
+ * a device creates it by holding RST true for more than 25 us (RESET HOLD TIME), and only then does the drive
+ * execute its HARD RESET (abort commands, default MODE SELECT values, UNIT ATTENTION 29h).  The BIOS's
+ * reset_scsi() holds RST 500 us and libpcfx's eris_scsi_reset() ~0.5 ms; liberis' eris_king_init() writes
+ * REG 01h = 80h then 00h back to back (< 1 us), which real hardware ignores -- the tank3d demo loads its RAINBOW
+ * strip from CD right after it and runs on the console, while a drive that reset would answer that READ with
+ * UNIT ATTENTION and liberis' eris_cd_read_kram() never returns.  PCFXEMU_CD_RST_HOLD_US overrides (0: any edge). */
+#define PCFX_RST_HOLD_US 25.0f
+static int32 PCFX_MSToClocks(float ms);
+static int32 PCFXRstHoldClocks(void)
+{
+	const char *e = getenv("PCFXEMU_CD_RST_HOLD_US");
+	const float us = (e && e[0]) ? (float)atof(e) : PCFX_RST_HOLD_US;
+	return PCFX_MSToClocks(us / 1000.0f);
 }
 /* How long the drive may sit without a READ before its motor stops.
  * Console bounds:
@@ -664,6 +681,8 @@ void SCSICD_Power(scsicd_timestamp_t system_timestamp)
 		CDIF_ReadTOC_C(Cur_CDIF, &toc);
 
 	CurrentPhase = PHASE_BUS_FREE;
+	PCFXRstHeld = 0;
+	PCFXRstDone = false;
 
 	VirtualReset();
 }
@@ -3623,7 +3642,29 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 
 	bool ResetNeeded = false;
 
-	if(RST_signal && !cd.last_RST_signal)
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		/* RESET HOLD TIME: the drive resets once RST has been true for 25 us, not on a shorter glitch. */
+		if(RST_signal || cd.last_RST_signal)
+		{
+			if(RST_signal && !cd.last_RST_signal)
+			{
+				PCFXRstHeld = 0;	/* asserted since the previous run: KING runs us 1 clock after the write */
+				PCFXRstDone = false;
+			}
+			else if(PCFXRstHeld < 0x40000000)
+				PCFXRstHeld += run_time;
+
+			if(!PCFXRstDone && PCFXRstHeld >= PCFXRstHoldClocks())
+			{
+				PCFXRstDone = true;
+				ResetNeeded = true;
+			}
+			else if(!RST_signal && !PCFXRstDone)
+				PCFXCDTRACE("RST pulse of %d clocks ignored (shorter than the RESET HOLD TIME)", (int)PCFXRstHeld);
+		}
+	}
+	else if(RST_signal && !cd.last_RST_signal)
 		ResetNeeded = true;
 
 	cd.last_RST_signal = RST_signal;
@@ -3902,6 +3943,14 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 	if(PCFXAudioDelay > 0 && PCFXAudioDelay < next_time)
 		next_time = PCFXAudioDelay;
 
+	if(RST_signal && !PCFXRstDone && WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		const int32 rst_left = PCFXRstHoldClocks() - PCFXRstHeld;
+		const int32 w = (rst_left > 0) ? rst_left : 1;
+		if(w < next_time)
+			next_time = w;
+	}
+
 	if(cdda.CDDAStatus == CDDASTATUS_PLAYING || cdda.CDDAStatus == CDDASTATUS_SCANNING)
 	{
 		int32 cdda_div_sexytime = (cdda.CDDADiv + (cdda.CDDADivAcc) + ((1 << 20) - 1)) >> 20;
@@ -4102,6 +4151,8 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 			SFVARN(PCFXIdleClocks, "pfx_idle"),
 			SFVARN(PCFXEccStalled, "pfx_eccs"),
 			SFVARN(PCFXBsyHoldTimer, "pfx_bsyh"),
+			SFVARN(PCFXRstHeld, "pfx_rsth"),
+			SFVARN(PCFXRstDone, "pfx_rstd"),
 			SFEND
 		};
 		char lname[64];
@@ -4120,6 +4171,9 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 			PCFXUnitAttention = false;
 			PCFXInitTimer = 0;
 			PCFXEccStalled = false;
+			/* older states reset on the RST edge: an RST already held there has done its reset */
+			PCFXRstHeld = 0;
+			PCFXRstDone = true;
 		}
 		MDFNSS_StateAction(sm, load, data_only, LatRegs, lname, true);
 		if(load && PCFXCmdTimer > 0)

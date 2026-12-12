@@ -253,10 +253,18 @@ static void load(const char *cue)
 	assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) == 0);
 }
 
+/* RST held for `clocks` (21.477 MHz).  The BIOS's reset_scsi() holds it 500 us; the drive executes its HARD
+ * RESET only once RST has been true for the 25 us RESET HOLD TIME (NEC CDR-75/77 spec 3-3.8). */
+static void pulse_rst(unsigned clocks)
+{
+	SCSICD_SetRST(true); run(1); run(clocks); SCSICD_SetRST(false); run(64);
+}
+#define RST_BIOS_CLOCKS 10739u		/* 500 us */
+
 static void reset_bus(void)
 {
 	uint8_t tur[6] = { 0 };
-	SCSICD_SetRST(true); run(64); SCSICD_SetRST(false); run(64);
+	pulse_rst(RST_BIOS_CLOCKS);
 	/* real drive (firmware 01F9h + DIAG5): UNIT ATTENTION on the first command, then ~1 s of
 	 * DRIVE NOT READY on TEST UNIT READY / READ TOC and END OF VOLUME on address-bearing commands;
 	 * poll TEST UNIT READY until the drive becomes ready (as retail games do). */
@@ -389,7 +397,16 @@ int main(void)
 		 * READ(10) -> ILLEGAL REQUEST / END OF VOLUME (5), TEST UNIT READY -> NOT READY (2),
 		 * and once TUR turns GOOD, READ(10) succeeds on the first try without resetting again. */
 		uint8_t tur[6] = { 0 };
-		SCSICD_SetRST(true); run(64); SCSICD_SetRST(false); run(64);
+		/* liberis eris_king_init(): REG 01h = 80h then 00h back to back (8 clocks measured in pcfx-headless).
+		 * Shorter than the RESET HOLD TIME, so no reset: the mode survives and no UNIT ATTENTION is
+		 * reported (the tank3d demo reads its RAINBOW strip right after it and runs on the console). */
+		pulse_rst(8);
+		assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) == 0);
+		assert(read_capacity_bl() == 2336);
+		pulse_rst(400);			/* ~19 us: still a glitch */
+		assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) == 0);
+		puts("ok  RST shorter than the 25 us RESET HOLD TIME is ignored");
+		pulse_rst(RST_BIOS_CLOCKS);
 		assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) != 0 && sense_key() == 6);
 		assert(do_read(600, 1, buf, sizeof(buf), &n) != 0 && sense_key() == 5);
 		int polls = 0;
