@@ -49,8 +49,33 @@ int main(void)
  assert(vce_read(0x03) == 0x1234);
  assert(vce_read(0x03) == 0x5678);
 
- /* R02 is write-only (documentation): open bus. */
- assert(vce_read(0x02) == 0xFFFF);
+ /* R02 (CPW) is write-only: real console reads 0x0000 before and after writes of 5555/AAAA (hwtest4 REGS(a), 2026-12-12). */
+ assert(vce_read(0x02) == 0x0000);
+
+ /* Status bit 14 (O/E) follows field length: 1 in 262-line fields, 0 in 263-line fields across all 4 scan modes (hwtest4 REGS(b)). */
+ fx_vce.active_picture_mode = 0; fx_vce.odd_field = false; assert((FXVCE_Read16(0) & 0x4000u) == 0x0000u); /* 263p */
+ fx_vce.active_picture_mode = 1; fx_vce.odd_field = false; assert((FXVCE_Read16(0) & 0x4000u) == 0x4000u); /* 262p */
+ fx_vce.active_picture_mode = 2; fx_vce.odd_field = false; assert((FXVCE_Read16(0) & 0x4000u) == 0x4000u); /* 480i 262-line field */
+ fx_vce.active_picture_mode = 2; fx_vce.odd_field = true;  assert((FXVCE_Read16(0) & 0x4000u) == 0x0000u); /* 480i 263-line field */
+ fx_vce.active_picture_mode = 3; fx_vce.odd_field = false; assert((FXVCE_Read16(0) & 0x4000u) == 0x4000u); /* 480i+half 262-line field */
+ fx_vce.active_picture_mode = 3; fx_vce.odd_field = true;  assert((FXVCE_Read16(0) & 0x4000u) == 0x0000u); /* 480i+half 263-line field */
+
+ /* Mode 3 half-dot shift: shifted lines shift right +0.5 dot with black left half-dot; unshifted lines mask leftmost 0.5 dot. */
+ {
+  MDFN_Pixel line[8];
+  const MDFN_Pixel W = MAKECOLOR(200, 200, 200, 255), B = MAKECOLOR(0, 0, 0, 255);
+  for(int i = 0; i < 8; i++) line[i] = (i == 0 || i == 4) ? W : B;
+  VCE_ApplyHalfDotShift(line, 8, false, false); /* unshifted: only pixel 0 halved */
+  assert(((line[0] >> RED_SHIFT) & 255) == 100);
+  assert(((line[4] >> RED_SHIFT) & 255) == 200);
+  assert(((line[5] >> RED_SHIFT) & 255) == 0);
+  for(int i = 0; i < 8; i++) line[i] = (i == 0 || i == 4) ? W : B;
+  VCE_ApplyHalfDotShift(line, 8, false, true);  /* shifted +0.5 right: pixel 0 -> 100/100 at 0/1, pixel 4 -> 100/100 at 4/5 */
+  assert(((line[0] >> RED_SHIFT) & 255) == 100);
+  assert(((line[1] >> RED_SHIFT) & 255) == 100);
+  assert(((line[4] >> RED_SHIFT) & 255) == 100);
+  assert(((line[5] >> RED_SHIFT) & 255) == 100);
+ }
 
  puts("PASS vce_readback_test");
  return 0;

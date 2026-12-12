@@ -12,8 +12,8 @@ typedef int32 v810_timestamp_t;
 #define V810_FAST_MAP_PSIZE (1 << V810_FAST_MAP_SHIFT)
 #define V810_FAST_MAP_TRAMPOLINE_SIZE 1024
 
-enum { ECODE_TRAP_BASE = 0xFFA0, ECODE_INVALID_OP = 0xFF90, ECODE_ZERO_DIV = 0xFF80, ECODE_FIV = 0xFF70, ECODE_FZD = 0xFF68, ECODE_FOV = 0xFF64, ECODE_FRO = 0xFF60 };
-enum { INVALID_OP_HANDLER_ADDR = 0xFFFFFF90, ZERO_DIV_HANDLER_ADDR = 0xFFFFFF80, FPU_HANDLER_ADDR = 0xFFFFFF60, TRAP_HANDLER_BASE = 0xFFFFFFA0 };
+enum { ECODE_ADDR_TRAP = 0xFFC0, ECODE_TRAP_BASE = 0xFFA0, ECODE_INVALID_OP = 0xFF90, ECODE_ZERO_DIV = 0xFF80, ECODE_FIV = 0xFF70, ECODE_FZD = 0xFF68, ECODE_FOV = 0xFF64, ECODE_FRO = 0xFF60 };
+enum { ADDR_TRAP_HANDLER_ADDR = 0xFFFFFFC0, INVALID_OP_HANDLER_ADDR = 0xFFFFFF90, ZERO_DIV_HANDLER_ADDR = 0xFFFFFF80, FPU_HANDLER_ADDR = 0xFFFFFF60, TRAP_HANDLER_BASE = 0xFFFFFFA0 };
 
 #define EIPC 0
 #define EIPSW 1
@@ -107,7 +107,15 @@ void V810_SetMemWriteHandlers(void MDFN_FASTCALL (*write8)(v810_timestamp_t *, u
 void V810_SetIOReadHandlers(uint8 MDFN_FASTCALL (*read8)(v810_timestamp_t *, uint32), uint16 MDFN_FASTCALL (*read16)(v810_timestamp_t *, uint32), uint32 MDFN_FASTCALL (*read32)(v810_timestamp_t *, uint32));
 void V810_SetIOWriteHandlers(void MDFN_FASTCALL (*write8)(v810_timestamp_t *, uint32, uint8), void MDFN_FASTCALL (*write16)(v810_timestamp_t *, uint32, uint16), void MDFN_FASTCALL (*write32)(v810_timestamp_t *, uint32, uint32));
 uint8 *V810_SetFastMap(uint32 addresses[], uint32 length, unsigned int num_addresses);
-static inline void V810_ResetTS(v810_timestamp_t new_base_timestamp) { next_event_ts -= (v810_timestamp - new_base_timestamp); v810_timestamp = new_base_timestamp; }
+/* when the last flag writer's flags, and the last two written registers, are ready (v810_cpu.c, V810_FLAG_STALL / V810_AGEN_WAIT) */
+extern v810_timestamp_t v810_flags_ready, v810_wready_ts[2];
+static inline void V810_ResetTS(v810_timestamp_t new_base_timestamp)
+{
+ const v810_timestamp_t d = v810_timestamp - new_base_timestamp;
+ next_event_ts -= d;
+ v810_flags_ready -= d; v810_wready_ts[0] -= d; v810_wready_ts[1] -= d;
+ v810_timestamp = new_base_timestamp;
+}
 static inline void V810_SetEventNT(v810_timestamp_t timestamp) { next_event_ts = timestamp; }
 static inline v810_timestamp_t V810_GetEventNT(void) { return next_event_ts; }
 v810_timestamp_t V810_Run(int32 MDFN_FASTCALL (*event_handler)(const v810_timestamp_t timestamp));

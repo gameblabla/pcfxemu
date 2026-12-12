@@ -283,6 +283,14 @@ static void MDFN_FASTCALL mem_whword(v810_timestamp_t *timestamp, uint32 A, uint
    ExBackupRAM[(A & 0xFFFF) >> 1] = (uint8)V;
   }
  }
+ else if(A >= 0xA4000000 && A <= 0xABFFFFFF)
+ {
+  /* a write into a VDC's read window changes nothing (FE_game hwtest4 page 1 (c), console: 0/128 words landed) but
+     takes as long as a read through it (MOVBSU ->0xA4000000 3180..3210 clk, <-0xA4000000 3180..3195): time only */
+  BUSHOLD_R
+  KBUS_R
+  (*timestamp) += KING_IOBusRead(*timestamp, A);
+ }
  else if(A >= 0xB0000000 && A <= 0xB3FFFFFF)
  {
   BUSHOLD_W
@@ -343,6 +351,11 @@ static void MDFN_FASTCALL mem_wword(v810_timestamp_t *timestamp, uint32 A, uint3
  else if(A <= 0x00FFFFFF)
  {
   RAMLPCHECK_W;
+ }
+ else if(A >= 0xA4000000 && A <= 0xABFFFFFF) // Read only: timed as two reads (see mem_whword)
+ {
+  mem_whword(timestamp, A, V);
+  mem_whword(timestamp, A | 2, V >> 16);
  }
  else if(A >= 0xA0000000 && A <= 0xAFFFFFFF) // Read only
  {

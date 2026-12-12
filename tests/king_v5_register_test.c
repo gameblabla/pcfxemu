@@ -43,7 +43,7 @@ int main(void)
  write_vce(2, 0xB26B);
  write_vce(1, 0x1FE);
  select_vce(2);
- assert(FXVCE_Read16(4) == 0xFFFF); /* unspecified bus sentinel */
+ assert(FXVCE_Read16(4) == 0x0000); /* write-only CPW reads 0000 on real hardware (hwtest4 REGS(a)) */
  assert(fx_vce.palette_rw_offset == 0x1FE);
  select_vce(3);
  assert(FXVCE_Read16(4) == 0xA15A);

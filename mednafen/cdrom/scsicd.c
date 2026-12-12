@@ -372,8 +372,10 @@ static bool PCFXEccStalled;
  * none.  The delay varies on the console (a fixed one meets the line timer at the same point every read): here it is drawn from
  * PCFX_STATUS_REQ_MIN_NS .. _MAX_NS by a fixed-seed generator, so runs stay repeatable.  PCFXEMU_STATUS_REQ_US=lo,hi overrides (0,0: at once, as
  * before). */
-#define PCFX_STATUS_REQ_MIN_NS   20000
-#define PCFX_STATUS_REQ_MAX_NS   100000
+/* Measured directly on real PC-FX (FE_game hwtest4 page 6 S17, 2026-12-12, pressed Blue Breaker):
+ * status phase REQ asserts 329..415 us after the last DATA IN byte ACK falls (PCFXEMU_STATUS_REQ_US=lo,hi overrides). */
+#define PCFX_STATUS_REQ_MIN_NS   330000
+#define PCFX_STATUS_REQ_MAX_NS   415000
 static uint32 PCFXStatusReqSeed = 0x2545F491u;
 static int32 PCFXStatusReqClocks(void)
 {
@@ -2645,12 +2647,17 @@ static void DoREADBase(uint32 sa, uint32 sc)
 				PCFXRAValid = false;
 			}
 			PCFXEccStalled = false;
-			if(!PCFXEnvFlag("PCFXEMU_CD_NO_SPINUP") && PCFXIdleClocks > PCFXSpinDownClocks())	/* the motor idled and stopped */
+			/* A read served wholly from the drive's read-ahead buffer answers immediately without spinning up
+			 * the disc (FE_game hwtest4 S15, console 2026-12-12: after 2/6/9/12 s idle, LBA+1 answered in
+			 * 30..34 ms with 1st byte in 6..7 ms; also diagnostic disc D5: 6..8 ms after 5..30 s idle). */
+			if(!(buffered && SectorCount <= (uint32)PCFXBufferedLeft) &&
+			   !PCFXEnvFlag("PCFXEMU_CD_NO_SPINUP") && PCFXIdleClocks > PCFXSpinDownClocks())	/* the motor idled and stopped */
 			{
 				PCFXSpinStart = monotonic_timestamp;
 				land += PCFX_MSToClocks(PCFX_SPINUP_LOCK_FIELDS * PCFX_FIELD_MS);
 			}
-			PCFXIdleClocks = 0;
+			if(!(buffered && SectorCount <= (uint32)PCFXBufferedLeft))
+				PCFXIdleClocks = 0;
 		}
 		CDReadTimer = PCFX_SectorClocks();
 		if(buffered)

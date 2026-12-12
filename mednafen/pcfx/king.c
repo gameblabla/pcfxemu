@@ -1370,7 +1370,13 @@ uint16 FXVCE_Read16(uint32 A)
 	uint16 fullret = 0;
 
 	fullret |= fx_vce.AR;
-	fullret |= fx_vce.odd_field ? 0x4000 : 0x0000;
+	/* bit 14 is set in a 262-line field and clear in a 263-line one, in every scan mode: FE_game hwtest4 page 4 (b) (console
+	   2026-12-12): 263 lines 00000000, 262 lines 11111111, 480i and 480i+half set exactly in their 262-line fields */
+	{
+	 const unsigned mode_ = fx_vce.active_picture_mode & 3u;
+	 const unsigned lines_ = (mode_ & 2u) ? (fx_vce.odd_field ? 263u : 262u) : ((mode_ & 1u) ? 262u : 263u);
+	 fullret |= lines_ == 262u ? 0x4000 : 0x0000;
+	}
         fullret |= fx_vce.raster_counter << 5;
 
 	if(fx_vce.in_hblank || fx_vce.raster_counter < 22 || fx_vce.raster_counter == 262) 
@@ -1407,6 +1413,7 @@ uint16 FXVCE_Read16(uint32 A)
     {
      case 0x00: return(fx_vce.picture_mode);
      case 0x01: return(fx_vce.palette_rw_offset);
+     case 0x02: return 0;	/* write-only: reads 0000, before and after writes of 5555 / AAAA (FE_game hwtest4 page 4 (a), console 2026-12-12) */
      case 0x04: return(fx_vce.palette_offset[0]);
      case 0x05: return(fx_vce.palette_offset[1]);
      case 0x06: return(fx_vce.palette_offset[2]);
@@ -3131,6 +3138,26 @@ static void iobus_fit_init(void)
 #define IOBUS_WRITE_CLK          (iobus_fit_w < 0 ? (iobus_fit_init(), iobus_fit_w) : iobus_fit_w)     /* see KING_IOBusWrite */
 #define IOBUS_ISSUE_CLK          (iobus_fit_w < 0 ? (iobus_fit_init(), iobus_fit_i) : iobus_fit_i)
 #define VDC_VRAM_WRITE_CLK       18    /* a VDC VRAM data write (VWR) while the VDC fetches for the picture: FE_game hardware test T6 */
+/* A VDC VRAM data access with the VDC not fetching (no background or sprites, or outside the picture) is slow too.  FE_game
+ * hwtest4 page 1 (c) (console capture hw_test/test1-6.mkv, 2026-12-12), VDC 0 with CR = 0, 128 halfwords at VRAM 0x7000:
+ * 'st.h ->0xB4000000' 2100..2115 clk (16.5 a write), MOVBSU into 0xB4000000 2115..2130, MOVBSU from 0xA4000000 3180..3195
+ * (24.9 a read); the plain 6-clk I/O cycle gave 930 / 885 / 1035. (16 and 4+17 here: 2085..2100 / 2130 / 3150)  The windows 0xA4/0xA8 (read) and 0xB4/0xB8 (write) are
+ * the VDCs' data ports, so they share the timing of out.h / in.h 0x404 / 0x504 with register 2 selected.
+ * PCFXEMU_FIT_VDCW / PCFXEMU_FIT_VDCR set the write cycle / the read's extra clk (0 turns the read part off). */
+static int vdc_fit_w = -1, vdc_fit_r = 0;
+static void vdc_fit_init(void)
+{
+ const char *e = getenv("PCFXEMU_FIT_VDCW"); vdc_fit_w = (e && *e) ? atoi(e) : 16;
+ e = getenv("PCFXEMU_FIT_VDCR"); vdc_fit_r = (e && *e) ? atoi(e) : 17;
+}
+/* the VDC (0, 1) whose data port A is, or -1: the I/O ports 0x404 / 0x504 and the memory windows 0xA4/0xB4, 0xA8/0xB8 */
+static int KING_VDCDataPort(uint32 A)
+{
+ if(A >= 0x400 && A <= 0x5FF) return (A & 0x4) ? (int)((A >> 8) & 1u) : -1;
+ if(A >= 0xA4000000 && A <= 0xABFFFFFF) return A >= 0xA8000000;
+ if(A >= 0xB4000000 && A <= 0xBBFFFFFF) return A >= 0xB8000000;
+ return -1;
+}
 
 /* Clocks since the active picture of the current line started (0..1364), and since the raster counter last changed. */
 /* Does a scroll / affine write whose bus cycle ends `delta` clocks from now reach KING before this line's latch?  The
@@ -3291,8 +3318,14 @@ uint32 KING_IOBusWrite(const v810_timestamp_t timestamp, uint32 A)
  start = KING_IOHold(timestamp, start);
  king->IOBusPrevUntil = king->IOBusBusyUntil;
  king->IOBusBusyUntil = start + IOBUS_WRITE_CLK + king->SysWaitStates;
- if(A >= 0x400 && A <= 0x5FF && (A & 0x4) && VDC_VRAMWriteSlotted(fx_vdc_chips[(A >> 8) & 1u]))
-  king->IOBusBusyUntil = start + VDC_VRAM_WRITE_CLK + king->SysWaitStates;
+ {
+  const int vc = KING_VDCDataPort(A);
+  if(vc >= 0 && VDC_VRAMDataSelected(fx_vdc_chips[vc]))
+  {
+   if(vdc_fit_w < 0) vdc_fit_init();
+   king->IOBusBusyUntil = start + (VDC_VRAMWriteSlotted(fx_vdc_chips[vc]) ? VDC_VRAM_WRITE_CLK : vdc_fit_w) + king->SysWaitStates;
+  }
+ }
  king->IOWriteLands = king->IOBusBusyUntil;
  king->IOSinceKRAMWrite = 1;
  KING_IOWriteIssued = timestamp + wait + IOBUS_ISSUE_CLK;
@@ -3321,7 +3354,15 @@ uint32 KING_IOBusRead(const v810_timestamp_t timestamp, uint32 A)
  if(v810kt_on) { v810kt_side.kind = KT_KBUSR; v810kt_side.wait = (uint32)(start - timestamp); v810kt_side.start = (uint32)(start - timestamp);
    v810kt_side.hold = (uint32)(start - kt_s0); }
 #endif
- const uint32 cost = (uint32)(start - timestamp) + (uint32)(iobus_fit_w < 0 ? (iobus_fit_init(), iobus_fit_r) : iobus_fit_r) + king->SysWaitStates;
+ uint32 cost = (uint32)(start - timestamp) + (uint32)(iobus_fit_w < 0 ? (iobus_fit_init(), iobus_fit_r) : iobus_fit_r) + king->SysWaitStates;
+ {
+  const int vc = KING_VDCDataPort(A);
+  if(vc >= 0 && VDC_VRAMDataSelected(fx_vdc_chips[vc]))
+  {
+   if(vdc_fit_w < 0) vdc_fit_init();
+   cost += (uint32)vdc_fit_r;
+  }
+ }
  king->IOBusPrevUntil = king->IOBusBusyUntil = timestamp + cost;
  king->IOSinceKRAMWrite = 1;
  return cost;
@@ -4383,6 +4424,15 @@ static void DrawBG(uint32 *target, int n)
  int bat_cycle = -1, bat_sub_cycle = -1;
  bool cg_late[8] = { false }, cg_sub_late[8] = { false };
 
+ /* CG fetches this plane's microprogram makes per basic cycle (main / sub screen), in slot order.  The console
+  * performs every one, also past the number its colour mode needs (HuC6272 manual 3.6.7: 256 colours take 4, at
+  * offsets 0-3; with more, or repeated offsets, "the display is not correct"): fetch i reads the cell's CG word at
+  * its offset and ORs it into latch i mod (words per cell).  Measured: FE_game hwtest4 DOT page on a console
+  * (capture 2026-12-12, hw_test/DOT_test_WITH_graphics.mkv), a 256-colour BG0 with CG_0..CG_7: every dot shows its
+  * index OR the index 8 dots to its right (the row's last cell takes the next KRAM row's first), luma correlation
+  * with the capture 0.86 against 0.58 for the plain picture.  Within the manual's rules this is the old behaviour. */
+ int cg_fetches = 0, cg_sub_fetches = 0;
+
  if(king->MPROGControl & 0x1)
  {
   int remap_thing = 0;
@@ -4428,6 +4478,9 @@ static void DrawBG(uint32 *target, int n)
     remap_sub_thing++;
    }
   }
+
+  cg_fetches = remap_thing;
+  cg_sub_fetches = remap_sub_thing;
 
   int bat_fetches = 0, bat_sub_fetches = 0;
   for(uint_fast8_t x = 0; x < 8; x++)
@@ -4645,6 +4698,7 @@ static void DrawBG(uint32 *target, int n)
                            uint16 bat = 0;                      	\
                            uint16 pbn MDFN_NOWARN_UNUSED = 0;           \
   		  	   const uint16 *cgptr[2];			\
+			   uint32 cgo[2];					\
 			   uint16 cg[cg_needed];			\
 									\
                            if(bgmode & 0x8)                     	\
@@ -4659,16 +4713,16 @@ static void DrawBG(uint32 *target, int n)
 			    pbn = bat >> 12;				\
 			   bat &= 0xFFF;				\
 									\
-                           cgptr[0] = &cg_base[(cg_offset + (bat_x * cg_needed) + sexy_y_pos)	\
-				& 0x1FFFF];      						\
-		           cgptr[1] = &cg_base[(cg_offset + (bat * 8 * cg_needed) + ysmall * cg_needed) \
-				& 0x1FFFF];							\
-													\
-		           for(int cow = 0; cow < cg_needed; cow++)					\
+                           cgo[0] = cg_offset + (bat_x * cg_needed) + sexy_y_pos;			\
+		           cgo[1] = cg_offset + (bat * 8 * cg_needed) + ysmall * cg_needed;		\
+		           cgptr[1] = &cg_base[cgo[1] & 0x1FFFF];					\
+											\
+		           for(int cow = 0; cow < cg_needed; cow++) cg[cow] = 0;			\
+		           for(int f = 0; f < cg_fetches; f++)	/* see cg_fetches */		\
 		           {										\
-		            const uint16 *src_ = cgptr[cg_ofbat[cow]];					\
-		            if(cg_late[cow] && prev_bat_cg) src_ = prev_bat_cg;				\
-		            cg[cow] = src_[cg_remap[cow]] & cg_mask[cow];				\
+		            const uint16 w = (cg_late[f] && prev_bat_cg) ? prev_bat_cg[cg_remap[f]]	\
+		                           : cg_base[(cgo[cg_ofbat[f]] + cg_remap[f]) & 0x1FFFF];	\
+		            cg[f & (cg_needed - 1)] |= w & cg_mask[f];					\
 		           }										\
 		           prev_bat_cg = cgptr[1];							\
 													\
@@ -4680,6 +4734,7 @@ static void DrawBG(uint32 *target, int n)
                            uint16 bat = 0;                              \
                            uint16 pbn MDFN_NOWARN_UNUSED = 0;           \
                            const uint16 *cgptr[2];                      \
+                           uint32 cgo[2];					\
                            uint16 cg[cg_needed];                        \
                                                                         \
                            if(bgmode & 0x8)                             \
@@ -4694,16 +4749,16 @@ static void DrawBG(uint32 *target, int n)
                             pbn = bat >> 12;                            \
                            bat &= 0xFFF;                                \
                                                                         \
-                           cgptr[0] = &cg_sub_base[(cg_sub_offset + ((bat_x & bat_sub_width_mask) * cg_needed) + sexy_y_sub_pos)   \
-                                & 0x1FFFF];                                                 \
-                           cgptr[1] = &cg_sub_base[(cg_sub_offset + (bat * 8 * cg_needed) + ysmall * cg_needed) \
-                                & 0x1FFFF];                                                 \
+                           cgo[0] = cg_sub_offset + ((bat_x & bat_sub_width_mask) * cg_needed) + sexy_y_sub_pos; \
+                           cgo[1] = cg_sub_offset + (bat * 8 * cg_needed) + ysmall * cg_needed;        \
+                           cgptr[1] = &cg_sub_base[cgo[1] & 0x1FFFF];                                   \
                                                                                                         \
-                           for(int cow = 0; cow < cg_needed; cow++)                                     \
+                           for(int cow = 0; cow < cg_needed; cow++) cg[cow] = 0;                        \
+                           for(int f = 0; f < cg_sub_fetches; f++)	/* see cg_fetches */          \
                            {                                                                            \
-                            const uint16 *src_ = cgptr[cg_sub_ofbat[cow]];                              \
-                            if(cg_sub_late[cow] && prev_bat_cg) src_ = prev_bat_cg;                     \
-                            cg[cow] = src_[cg_sub_remap[cow]] & cg_sub_mask[cow];                       \
+                            const uint16 w = (cg_sub_late[f] && prev_bat_cg) ? prev_bat_cg[cg_sub_remap[f]] \
+                                           : cg_sub_base[(cgo[cg_sub_ofbat[f]] + cg_sub_remap[f]) & 0x1FFFF]; \
+                            cg[f & (cg_needed - 1)] |= w & cg_sub_mask[f];                              \
                            }                                                                            \
                            prev_bat_cg = cgptr[1];                                                      \
                                                                                                         \
@@ -5364,18 +5419,50 @@ static void VCE_ChromaLowpass(MDFN_Pixel *line, unsigned width)
 }
 #endif
 
-static void VCE_ApplyHalfDotShift(MDFN_Pixel *line, unsigned width, bool high_clock)
+static inline MDFN_Pixel VCE_HalfBlackPixel(MDFN_Pixel p)
+{
+#if defined(MDFN_PIXEL_FORMAT_RGB565)
+ return (p & 0xF7DEu) >> 1;
+#elif defined(MDFN_PIXEL_FORMAT_RGB555)
+ return (p & 0x7BDEu) >> 1;
+#else
+ return MAKECOLOR(((p >> RED_SHIFT) & 255) / 2,
+                  ((p >> GREEN_SHIFT) & 255) / 2,
+                  ((p >> BLUE_SHIFT) & 255) / 2, 255);
+#endif
+}
+
+/* HuC6261 R00 DCC = 3 ("interlace + 1/2-dot shift", C6261 §2.6.3):
+ * Measured on a real PC-FX (FE_game hwtest4 DOT page, 4K 60fps capture hw_test/test1-6.mkv 2026-12-12,
+ * Band 5 cross-correlation across 4 fields & Band 6 edges):
+ *  - Alternating scanlines within each field shift +0.5 dot to the right, with opposite parity between
+ *    the two fields: shift_line = (((raster - 22) ^ odd_field) & 1) == 0.
+ *  - Every scanline's leftmost 0.5 dot is masked (active left edge moves +0.5 dot right on both shifted
+ *    and unshifted lines), and shifted lines clip their rightmost 0.5 dot -> 255.5 visible dots. */
+static void VCE_ApplyHalfDotShift(MDFN_Pixel *line, unsigned width, bool high_clock, bool shift_line)
 {
  if(width < 2) return;
+ if(!shift_line)
+ {
+  if(high_clock)
+  {
+   line[0] = MAKECOLOR(0, 0, 0, 255);
+   line[1] = VCE_HalfBlackPixel(line[1]);
+  }
+  else
+   line[0] = VCE_HalfBlackPixel(line[0]);
+  return;
+ }
  /* 7MHz: +1.5 mixer samples; 5MHz: +0.5 pixel sample.
-    Sample the original line at x - shift, moving content to the right. */
+    Sample the original line at x - shift with black on the masked left edge [0, shift).
+    Content past the right edge [width, width + shift) is naturally clipped. */
  const unsigned whole = high_clock ? 1 : 0;
- const MDFN_Pixel left = line[0];
+ const MDFN_Pixel black = MAKECOLOR(0, 0, 0, 255);
  MDFN_Pixel scratch[1024];
  for(unsigned x = 0; x < width; x++)
  {
-   MDFN_Pixel a = x > whole ? line[x - whole - 1] : left;
-   MDFN_Pixel b = x >= whole ? line[x - whole] : left;
+   MDFN_Pixel a = x > whole ? line[x - whole - 1] : black;
+   MDFN_Pixel b = x >= whole ? line[x - whole] : black;
    /* RGB channel-wise average; MAKECOLOR respects active output format. */
 #if defined(MDFN_PIXEL_FORMAT_RGB565)
    unsigned ar = ((a >> 11)&31), ag = ((a >> 5)&63), ab=(a&31);
@@ -5392,21 +5479,6 @@ static void VCE_ApplyHalfDotShift(MDFN_Pixel *line, unsigned width, bool high_cl
 #endif
    scratch[x] = shifted;
  }
- /* Hardware masks half of the rightmost nominal 5MHz dot. In the 7MHz
-    1024-tick representation this is one complete tick and half another.
-    The digital approximation integrates the half-covered end sample. */
- const unsigned edge = high_clock ? width-2 : width-1;
- MDFN_Pixel p = scratch[edge];
-#if defined(MDFN_PIXEL_FORMAT_RGB565)
- scratch[edge] = (p & 0xF7DEu) >> 1;
-#elif defined(MDFN_PIXEL_FORMAT_RGB555)
- scratch[edge] = (p & 0x7BDEu) >> 1;
-#else
- scratch[edge] = MAKECOLOR(((p>>RED_SHIFT)&255)/2,
-                           ((p>>GREEN_SHIFT)&255)/2,
-                           ((p>>BLUE_SHIFT)&255)/2, 255);
-#endif
- if(high_clock) scratch[width-1] = MAKECOLOR(0, 0, 0, 255);
  memcpy(line, scratch, width * sizeof(*line));
 }
 
@@ -5746,10 +5818,13 @@ static void MixLayers(void)
     }
 #endif
 
-    /* Apply documented mode-3 displacement AFTER HuC6273 priority and
+    /* Apply mode-3 half-dot displacement AFTER HuC6273 priority and
        TETSU colour compositing, so any replacement VDC layer shifts too. */
-    if((vce_rendercache.picture_mode & 3u) == 3u && !fx_vce.odd_field)
-     VCE_ApplyHalfDotShift(target, DisplayRect->w, fx_vce.dot_clock);
+    if((vce_rendercache.picture_mode & 3u) == 3u)
+    {
+     const bool shift_line = ((((fx_vce.raster_counter - 22u) ^ (fx_vce.odd_field ? 1u : 0u)) & 1u) == 0u);
+     VCE_ApplyHalfDotShift(target, DisplayRect->w, fx_vce.dot_clock, shift_line);
+    }
 
 #ifndef YUV_YCBCR
     if(KING_GetChromaFilter())

@@ -191,9 +191,11 @@ static inline void V810_RecalcIPendingCache(void)
 void V810_CacheClear(uint32 start, uint32 count)
 {
 	//printf("Cache clear: %08x %08x\n", start, count);
-	for(uint32_t i = 0; i < count && (i + start) < 128; i++)
+	/* the range wraps past entry 127 to entry 0: FE_game hwtest4 page 2 C5 (console 2026-12-12), CEN 126 CEC 4 cleared
+	   entry 0 (a patched line there ran its new code) */
+	for(uint32_t i = 0; i < count && i < 128; i++)
 	{
-		memset(&Cache[i + start], 0, sizeof(V810_CacheEntry_t));
+		memset(&Cache[(i + start) & 0x7F], 0, sizeof(V810_CacheEntry_t));
 	}
 }
 
@@ -236,8 +238,8 @@ static inline uint32 V810_CacheOpMemLoad(v810_timestamp_t *timestamp, uint32 A)
 
 /* Dump and restore take a fixed time on the console (FE_game hwtest page 12, 2026-12-01: K3 dump 1847.3, K4 restore 831.0 clk
  * per LDSR, the LDSR 7): 1840 and 824 clk, whatever the memory does.  The memory accesses still run for their side effects. */
-#define V810_DUMP_CLK    1840
-#define V810_RESTORE_CLK 824
+#define V810_DUMP_CLK    1824	/* 1840 - 16: the LDSR to CHCW itself now costs 17 (v810_oploop.inc) */
+#define V810_RESTORE_CLK 808
 void V810_CacheDump(v810_timestamp_t *timestamp, const uint32 SA)
 {
  const v810_timestamp_t t0 = *timestamp;
@@ -286,7 +288,23 @@ void V810_CacheRestore(v810_timestamp_t *timestamp, const uint32 SA)
  * omits this (it counts the cache-hit, no-conflict optimum). Register-register data
  * dependencies do NOT stall (also confirmed); only flag use and load/store address
  * generation do. */
-static int v810_flagset;   /* did the immediately-preceding instruction write PSW flags? */
+static int v810_flagset;   /* did the immediately-preceding instruction write PSW flags? (kept for the savestate; see below) */
+/* Flag and register readiness, fitted to FE_game hwtest4 page 3 (console capture hw_test/test1-6.mkv, 2026-12-12; clk per
+ * copy, cache on, console / the old '+2 right after a flag writer' model):
+ *   cmp;bne 3.9/3.9  cmp;nop;bne 3.9/2.9  cmp;mov;bne 4.0/2.9  cmp;nop;nop;bne 3.9/3.9  cmp;nnn;bne 5.0/4.9  cmp;nop;be 6.0/5.0
+ *   cmp;stsr psw 3.1/4.0  cmp;setf 2.1/1.9  shl;bne 5.0/4.0  mul;bne 17.0/16.0  cmpf.s;bne 15.0/10.0  cmpf.s;nop;bne 15.0/9.0
+ *   caxi;bne 21.2/29.0  caxi;nop;bne 22.2/28.0  stsr psw;ldsr psw;bne 15.0/7.0  ...;ldsr psw;nop;bne 16.0/6.0
+ *   add 0,r22;ld.w 0[r22] 7.1/3.9  ld.w 0[r20],r13;ld.w 0[r13] 8.3/4.1  ld;add (the loaded register) 4.1/3.9
+ * So a flag writer's flags are ready a fixed time after it ends (not only one instruction later): 2 clk for the ALU, 3 for
+ * the shifts and MUL/MULU, 7 for CMPF.S (with its 7 clk; the console cannot tell 10 + 4 apart), 0 for CAXI and LDSR.  A
+ * Bcond waits for them, STSR PSW 1 clk less, SETF not at all.  A load's base register is ready 3 clk after an instruction
+ * that wrote it ends, 4 after a load.  Not measured, left as before: DIV/DIVU and the other FPU ops (2), the stores'
+ * and I/O instructions' base registers (no wait). */
+v810_timestamp_t v810_flags_ready, v810_wready_ts[2];
+static int v810_wready_reg[2] = { -1, -1 };
+static int v810_wreg = -1;                /* the register the instruction in progress wrote (V810_SetPREG), -1 none */
+static int v810_flag_lat_fpp = 2;         /* the FPU sub-op in progress: CMPF.S 7 */
+static uint8 op_flag_lat[256];            /* 1 + clk from a flag writer's end to its flags being ready, 0 if it writes none */
 static const uint8 op_writes_flags[256] = {
   0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 1, 1,
   1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -364,18 +382,23 @@ static inline uint32 V810_RDCACHE(v810_timestamp_t *timestamp, uint32 addr)
  v810_prof_cache(Cache[CI].tag == (addr >> 10) ? V810_PROF_MISS_SUB : V810_PROF_MISS_TAG, addr);
  v810p_ram_ifetch = 1;
 #endif
- /* line fill: the missed word first, then the other one (same DRAM page, so one page change at most) */
+ /* line fill from the missed word to the end of the block: a miss on the first word fills both, a miss on the second only
+  * that one.  FE_game hwtest4 page 2 (console 2026-12-12): a function entered at an entry's second word left that tag with
+  * only valid bit 23 (0080005F), one entered at the first word both (00C0005F). */
+ const bool same_tag = Cache[CI].tag == (addr >> 10);
  Cache[CI].tag = addr >> 10;
  (*timestamp) += V810_REFILL;
  v810_ifetch_flag = 1;
  Cache[CI].data[SBI] = V810_FILLWORD(timestamp, addr & ~0x3);
- Cache[CI].data[SBI ^ 1] = V810_FILLWORD(timestamp, (addr & ~0x7) | ((SBI ^ 1) << 2));
+ if(!SBI)
+  Cache[CI].data[1] = V810_FILLWORD(timestamp, (addr & ~0x7) | 4);
  v810_ifetch_flag = 0;
 #ifdef V810_PROFILE
  v810p_ram_ifetch = 0;
  v810kt_ic += (uint32)(*timestamp - kt_t0);
 #endif
- Cache[CI].data_valid[0] = Cache[CI].data_valid[1] = TRUE;
+ Cache[CI].data_valid[1] = TRUE;
+ Cache[CI].data_valid[0] = SBI ? (same_tag && Cache[CI].data_valid[0]) : TRUE;
  return(Cache[CI].data[SBI]);
 }
 
@@ -445,6 +468,16 @@ void V810_Reset()
 
 	lastop = 0;
 	v810_flagset = 0;
+	v810_flags_ready = v810_wready_ts[0] = v810_wready_ts[1] = 0;
+	v810_wready_reg[0] = v810_wready_reg[1] = v810_wreg = -1;
+	for(int i = 0; i < 256; i++)
+	{
+	 const unsigned o = (i >> 1) & 0x3F;
+	 int lat = op_writes_flags[i] ? 2 : -1;
+	 if(lat >= 0 && (o == 0x04 || o == 0x05 || o == 0x07 || o == 0x14 || o == 0x15 || o == 0x17 || o == 0x08 || o == 0x0A)) lat = 3;	/* shifts, MUL, MULU */
+	 if(lat >= 0 && (o == 0x3A || o == 0x1C)) lat = 0;	/* CAXI, LDSR */
+	 op_flag_lat[i] = (uint8)(lat + 1);
+	}
 	v810_bt2 = 0;
 	v810_unc_word = ~0u;
 
@@ -594,7 +627,7 @@ static inline void V810_SetSZ(uint32 value)
 }
 
 
-#define V810_SetPREG(n, val) { P_REG[n] = val; }
+#define V810_SetPREG(n, val) { P_REG[n] = val; v810_wreg = (n); }
 
 static inline void V810_SetSREG(v810_timestamp_t *timestamp, unsigned int which, uint32 value)
 {
@@ -651,8 +684,8 @@ static inline void V810_SetSREG(v810_timestamp_t *timestamp, unsigned int which,
 #endif
                             /* FE_game hwtest page 12 (console 2026-12-01): clearing 1 entry costs 36 clk over the LDSR, all
                              * 128 cost 295 (K2 43.1, K1 309.2 clk per LDSR; the LDSR itself 7, 13 for a clear-all) */
-                            { uint32 n = (value >> 8) & 0xFFF, st = (value >> 20) & 0xFFF; n = st >= 128 ? 0 : (n > 128 - st ? 128 - st : n);
-                              (*timestamp) += 34 + (n * 204 + 50) / 100; }
+                            { uint32 n = (value >> 8) & 0xFFF; n = n > 128 ? 128 : n;
+                              (*timestamp) += 18 + (n * 204 + 50) / 100; }	/* 34 - 16: see V810_DUMP_CLK */
                             break;
 
               	 case 0x10: V810_CacheDump(timestamp, value & ~0xFF);
@@ -954,7 +987,13 @@ static inline void V810_BSTR_WWORD(v810_timestamp_t *timestamp, uint32 A, uint32
  }
 }
 
-#define DO_BSTR(op) { 						\
+/* `whole`: the operation does not use the destination's old bits (MOVBSU, NOTBSU), so a destination word that the transfer
+ * fills completely is written without being read first.  NEC V810 manual table 5-13: every transfer type costs 6 clk a
+ * middle word on a 32-bit bus (12 on a 16-bit one), one source read and one destination write; only the end words are read
+ * back (FXGABOAD 2.9: an unaligned write reads and restores up to 3 extra bytes).  FE_game hwtest4 page 1, console capture
+ * 2026-12-12: MOVBSU 1K words 12.2 clk a word aligned and 12.2 misaligned (pcfxemu with the read: 12.0 / 14.0); MOVBSU into
+ * the read-only window 0xA4000000 as slow as reading it (3180..3210 vs 3180..3195 clk), not twice as slow. */
+#define DO_BSTR(op, whole) { 					\
                 while(len)					\
                 {						\
                  if(!have_src_cache)                            \
@@ -966,7 +1005,10 @@ static inline void V810_BSTR_WWORD(v810_timestamp_t *timestamp, uint32 A, uint32
 		 if(!have_dst_cache)				\
 		 {						\
 		  have_dst_cache = TRUE;			\
-                  dst_cache = V810_BSTR_RWORD(timestamp, dst);       \
+		  if((whole) && !dstoff && len >= 32)		\
+		   dst_cache = 0;				\
+		  else						\
+                   dst_cache = V810_BSTR_RWORD(timestamp, dst);      \
                  }                                              \
 								\
 		 op;						\
@@ -1010,30 +1052,31 @@ static inline bool V810_Do_BSTR_Search(v810_timestamp_t *timestamp, const int in
 		 src_cache = V810_BSTR_RWORD(timestamp, src);
 		}
 
-		if(((src_cache >> srcoff) & 1) == bit_test)
-		{
-		 found = true;
+		/* Console (FE_game hwtest4 page 1 (b), capture 2026-12-12 hw_test/test1-6.mkv): the found bit counts as searched
+		 * and r30 / r27 are left on the bit after it in the search direction.  Upward from word 0 bit 3, length 200, a 1 at
+		 * bit 77: r27 14, r28 125, r29 74; downward from word 2 bit 20, length 80, the same bit: r27 12, r28 72, r29 7.
+		 * The NEC V810 manual's text ("the bit address 1 bit before the 1 found") conflicts with that; its r28 ("subtracting
+		 * the number of bits searched") agrees.  The word changes after bit 31 going up and after bit 0 going down. */
+		const bool hit = ((src_cache >> srcoff) & 1) == bit_test;
 
-		 /* Fix the bit offset and word address to "1 bit before" it was found */
-		 srcoff -= inc_mul * 1;
-		 if(srcoff & 0x20)		/* Handles 0x1F->0x20(0x00) and 0x00->0xFFFF... */
-		 {
-		  src -= inc_mul * 4;
-		  srcoff &= 0x1F;
-		 }
-		 break;
-		}
+		if(hit)
+		 found = true;
+		else
+		 bits_skipped++;
+
 	        srcoff = (srcoff + inc_mul * 1) & 0x1F;
-		bits_skipped++;
 	        len--;
 
-	        if(!srcoff)
+	        if(srcoff == (inc_mul > 0 ? 0u : 0x1Fu))
 		{
 	         have_src_cache = FALSE;
 		 src += inc_mul * 4;
-		 if((*timestamp) >= next_event_ts)
+		 if(!found && (*timestamp) >= next_event_ts)
 		  break;
 		}
+
+		if(found)
+		 break;
 	}
 
         P_REG[27] = srcoff;
@@ -1078,21 +1121,21 @@ bool V810_bstr_subop(v810_timestamp_t *timestamp, int sub_op, int arg1)
 
 	switch(sub_op)
 	{
-	 case ORBSU: DO_BSTR(BSTR_OP_OR); break;
+	 case ORBSU: DO_BSTR(BSTR_OP_OR, 0); break;
 
-	 case ANDBSU: DO_BSTR(BSTR_OP_AND); break;
+	 case ANDBSU: DO_BSTR(BSTR_OP_AND, 0); break;
 
-	 case XORBSU: DO_BSTR(BSTR_OP_XOR); break;
+	 case XORBSU: DO_BSTR(BSTR_OP_XOR, 0); break;
 
-	 case MOVBSU: DO_BSTR(BSTR_OP_MOV); break;
+	 case MOVBSU: DO_BSTR(BSTR_OP_MOV, 1); break;
 
-	 case ORNBSU: DO_BSTR(BSTR_OP_ORN); break;
+	 case ORNBSU: DO_BSTR(BSTR_OP_ORN, 0); break;
 
-	 case ANDNBSU: DO_BSTR(BSTR_OP_ANDN); break;
+	 case ANDNBSU: DO_BSTR(BSTR_OP_ANDN, 0); break;
 
-	 case XORNBSU: DO_BSTR(BSTR_OP_XORN); break;
+	 case XORNBSU: DO_BSTR(BSTR_OP_XORN, 0); break;
 
-	 case NOTBSU: DO_BSTR(BSTR_OP_NOT); break;
+	 case NOTBSU: DO_BSTR(BSTR_OP_NOT, 1); break;
 	}
 
         P_REG[26] = dstoff; 

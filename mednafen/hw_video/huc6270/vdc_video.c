@@ -1832,3 +1832,9 @@ bool VDC_VRAMWriteSlotted(VDC *vdc)
 {
  return (select & 0x1F) == 0x02 && VPhase == VPHASE_VDW && !burst_mode;
 }
+
+/* Is the data port on the VRAM data register (2: VWR on a write, VRR on a read)? */
+bool VDC_VRAMDataSelected(VDC *vdc)
+{
+ return (select & 0x1F) == 0x02;
+}

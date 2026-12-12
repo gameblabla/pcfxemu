@@ -47,12 +47,31 @@
     /* Flag-use pipeline stall: +2 cycles when this (flag-reading) instruction
      * immediately follows a flag-writing one. See v810_cpu.c op_writes_flags[]. */
     #ifdef V810_PROFILE
-    #define KT_FLAG_STALL() { v810kt_flag += 2; }
+    #define KT_FLAG_STALL(n) { v810kt_flag += (n); }
     #else
-    #define KT_FLAG_STALL()
+    #define KT_FLAG_STALL(n)
     #endif
-    #define V810_FLAG_STALL()   { if(v810_flagset) { ADDCLOCK(2); V810_PROF_FLAGSTALL(1); KT_FLAG_STALL() } else { V810_PROF_FLAGSTALL(0); } }
-    #define V810_FLAG_TRACK()   { v810_flagset = op_writes_flags[opcode & 0xFF]; }
+    /* a flag reader waits until the flags are ready, `early` clk before that for STSR PSW (see op_flag_lat in v810_cpu.c) */
+    #define V810_FLAG_WAIT(early) { const int32 st_ = (int32)(v810_flags_ready - (early) - timestamp); \
+                                   if(st_ > 0) { ADDCLOCK(st_); V810_PROF_FLAGSTALL(1); KT_FLAG_STALL(st_) } else { V810_PROF_FLAGSTALL(0); } }
+    #define V810_FLAG_STALL()   V810_FLAG_WAIT(0)
+    /* the end of an instruction: when its flags and the register it wrote are ready */
+    #define V810_FLAG_TRACK()   { const uint8 fl_ = op_flag_lat[opcode & 0xFF];						\
+                                  v810_flagset = fl_ != 0;									\
+                                  if(fl_) v810_flags_ready = timestamp_rl + ((opcode >> 1) == 0x3E ? v810_flag_lat_fpp : fl_ - 1); \
+                                  if(v810_wreg > 0)										\
+                                  {												\
+                                   const unsigned o_ = (opcode >> 1) & 0x3F;							\
+                                   v810_wready_reg[1] = v810_wready_reg[0]; v810_wready_ts[1] = v810_wready_ts[0];		\
+                                   v810_wready_reg[0] = v810_wreg;								\
+                                   v810_wready_ts[0] = timestamp_rl + ((o_ == 0x30 || o_ == 0x31 || o_ == 0x33) ? 4 : 3);	\
+                                  }												\
+                                  v810_wreg = -1; }
+    /* a load's address generation waits for its base register */
+    #define V810_AGEN_WAIT(b)   { int32 aw_ = 0;										\
+                                  if(v810_wready_reg[0] == (int)(b)) aw_ = (int32)(v810_wready_ts[0] - timestamp);		\
+                                  else if(v810_wready_reg[1] == (int)(b)) aw_ = (int32)(v810_wready_ts[1] - timestamp);	\
+                                  if(aw_ > 0) ADDCLOCK(aw_); }
 
     #define CHECK_HALTED();	{ if(Halted && timestamp < next_event_ts) { timestamp = next_event_ts; } }
 
@@ -88,6 +107,19 @@
         P_REG[0] = 0; //Zero the Zero Reg!!!
 
 	RB_CPUHOOK(RB_GETPC());
+
+	/* Address trap (V810 manual: ADTRE, PSW.AE): with AE set, the instruction that starts at ADTRE raises exception
+	 * FFC0 (handler 0xFFFFFFC0) before it runs; EIPC = its address, EIPSW keeps AE, the handler runs with AE clear.
+	 * An address inside a 32-bit instruction never matches.  Console: FE_game hwtest4 page 1 (a) (capture 2026-12-12,
+	 * hw_test/test1.png): 16-bit 1st / 2nd and 32-bit targets trap once with ECR FFC0, EIPC offset 0, EIPSW.AE 1,
+	 * handler PSW.AE 0; mid-instruction 0 traps. */
+	if(__builtin_expect((S_REG[PSW] & PSW_AE) != 0, 0) && !in_bstr && RB_GETPC() == S_REG[ADDTRE])
+	{
+	 Exception(ADDR_TRAP_HANDLER_ADDR, ECODE_ADDR_TRAP);
+	 v810_flagset = 0;
+	 if(Halted) timestamp_rl = next_event_ts;
+	 continue;
+	}
 
 	{
 	 //printf("%08x\n", RB_GETPC());
@@ -413,14 +445,17 @@
 	END_OP();
 
 	BEGIN_OP(LDSR);		// Loads a Sys Reg with the value in specified PR
-             ADDCLOCK(1);	// ?
+             /* FE_game hwtest4 (console 2026-12-12): 'stsr psw; ldsr psw; bne (taken)' 15.0 clk, with a nop before the bne 16.0 (page 3);
+              * a call of 'ldsr r6, chcw; nop; nop; jmp [lp]' with CHCW = 2, 32.8 against 16.8 at 1 clk (page 2).  Other system
+              * registers are not measured and keep 1. */
+             ADDCLOCK((arg1 & 0x1F) == PSW ? 11 : (arg1 & 0x1F) == CHCW ? 17 : 1);
 
 	     V810_SetSREG(&timestamp, arg1 & 0x1F, P_REG[arg2 & 0x1F]);
 	END_OP();
 
 	BEGIN_OP(STSR);		// Loads a PR with the value in specified Sys Reg
+             if((arg1 & 0x1F) == PSW) V810_FLAG_WAIT(1);	// reading PSW flags (1 clk later than a Bcond: 'cmp; stsr psw' 3.1)
              ADDCLOCK(1);	// ?
-             if((arg1 & 0x1F) == PSW) V810_FLAG_STALL();	// reading PSW flags
              P_REG[arg2 & 0x1F] = GetSREG(arg1 & 0x1F);
 	END_OP();
 
@@ -593,6 +628,7 @@
 
 	// LD.B
 	BEGIN_OP(LD_B);
+			V810_AGEN_WAIT(arg2);
 		        ADDCLOCK(1);
 			tmp2 = (sign_16(arg1)+P_REG[arg2])&0xFFFFFFFF;
 
@@ -616,6 +652,7 @@
 
 	// LD.H
 	BEGIN_OP(LD_H);
+			V810_AGEN_WAIT(arg2);
                         ADDCLOCK(1);
 			tmp2 = (sign_16(arg1)+P_REG[arg2]);
 			V810_MISALIGN_CHK(tmp2, 2, "ld.h");
@@ -639,6 +676,7 @@
 
 	// LD.W
 	BEGIN_OP(LD_W);
+			V810_AGEN_WAIT(arg2);
                         ADDCLOCK(1);
 
                         tmp2 = (sign_16(arg1)+P_REG[arg2]);
@@ -690,7 +728,7 @@
              ADDCLOCK(1);
              MemWrite8(&timestamp, sign_16(arg2)+P_REG[arg3], P_REG[arg1] & 0xFF);
 
-             if(lastop == LASTOP_ST_B)
+             if(lastop >= LASTOP_ST_B && lastop <= LASTOP_ST_W)	/* any store, not only the same width: see ST_W */
 	     {
 	      ADDCLOCK(1);
 	     }
@@ -704,7 +742,7 @@
              V810_MISALIGN_CHK(sign_16(arg2)+P_REG[arg3], 2, "st.h");
              MemWrite16(&timestamp, (sign_16(arg2)+P_REG[arg3])&0xFFFFFFFE, P_REG[arg1] & 0xFFFF);
 
-             if(lastop == LASTOP_ST_H)
+             if(lastop >= LASTOP_ST_B && lastop <= LASTOP_ST_W)	/* any store, not only the same width: see ST_W */
 	     {
 	      ADDCLOCK(1);
 	     }
@@ -722,7 +760,9 @@
 	     {
 	      MemWrite32(&timestamp, tmp2, P_REG[arg1]);
 
-              if(lastop == LASTOP_ST_W)
+              /* a store right after a store costs 2 whatever the widths (V810 UM table 5-11 note 3 says 'the same instruction'):
+               * FE_game hwtest4 page 3 (console 2026-12-12) 'st.b; st.h' and 'st.h; st.w' 4.0 clk a pair, like 'st.w; st.w' */
+              if(lastop >= LASTOP_ST_B && lastop <= LASTOP_ST_W)
 	      {
 	       ADDCLOCK(1);
 	      }
@@ -962,6 +1002,7 @@
 
 	BEGIN_OP(FPP);
             ADDCLOCK(1);
+	    v810_flag_lat_fpp = arg3 == CMPF_S ? 7 : 2;
 	    V810_fpu_subop(&timestamp, arg3, arg1, arg2);
 	    lastop = -1;
 	    CHECK_HALTED();
@@ -971,6 +1012,13 @@
 	    if(!in_bstr)
 	    {
              ADDCLOCK(1);
+	     /* The fixed start-up cost the per-word model below lacks: V810 manual tables 5-12 / 5-13 (32-bit bus) give
+	      * 3N + 35 for an upward search, 26..43 for a downward one ending in its first word, 6N + 30..36 for the
+	      * arithmetic ops; the per-word part (3 / about 12 clk from RAM) already matches the console.  Console: FE_game
+	      * hwtest4 page 1 (b) (capture 2026-12-12, two runs, 15-clk timer): searches 45-75 clk, 150-bit logic ops
+	      * 105-150 clk, against 15-30 and 75-90 without this; 1K-word MOVBSU 12.2 clk/word, SCH1BSU 3.1 (unchanged). */
+	     if(arg2 < 0x4) ADDCLOCK(35)
+	     else if(arg2 >= 0x8 && arg2 < 0x10) ADDCLOCK(30)
 	    }
 
             if(V810_bstr_subop(&timestamp, arg2, arg1))
@@ -1018,7 +1066,7 @@
 
 	    // Lock bus(N/A)
 
-            ADDCLOCK(26);
+            ADDCLOCK(20);	/* FE_game hwtest4 page 3 (console 2026-12-12): 'caxi 64[r20], r13; nop; bne' 22.2 clk, cache off 31.4 */
 
 	    {
 	     uint32 addr, tmp, compare_temp;
