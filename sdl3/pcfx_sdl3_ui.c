@@ -1171,8 +1171,10 @@ static const void* filtered_video_pixels(struct App* app, const void* pix,
     {
         if(app->processed_field_serial != app->emulated_field_serial)
         {
-            pcfx_interlace_present(&app->interlace_state, app->interlace_buf, pix,
-                (size_t)pitch * (size_t)bytes_per_pixel, EMU_H,
+            unsigned active_w = (app->display_w > 0 && app->display_w <= pitch)
+                ? (unsigned)app->display_w : (unsigned)pitch;
+            pcfx_interlace_present_width(&app->interlace_state, app->interlace_buf, pix,
+                (size_t)pitch * (size_t)bytes_per_pixel, active_w, EMU_H,
                 (unsigned)bytes_per_pixel, pcfx_headless_video_last_field_row(),
                 pcfx_headless_video_last_field_is_odd(), app->interlace_mode);
             app->processed_field_serial = app->emulated_field_serial;
@@ -1182,6 +1184,25 @@ static const void* filtered_video_pixels(struct App* app, const void* pix,
     pcfx_interlace_reset(&app->interlace_state);
     app->processed_field_serial = UINT64_MAX;
     return pix;
+}
+
+/* Advance 480i temporal history once per emulated field so frame catch-up
+   (e.g. during CD loads) never skips a field and desynchronizes parity. */
+static void step_interlace_field(struct App* app)
+{
+    int w = 0, h = 0, pitch = 0, fmt = 0, bpp = 0;
+    const void* pix;
+    if(!pcfx_headless_video_is_interlaced())
+    {
+        pcfx_interlace_reset(&app->interlace_state);
+        app->processed_field_serial = UINT64_MAX;
+        return;
+    }
+    pix = pcfx_headless_get_pixels(app->emu, &w, &h, &pitch, &fmt, &bpp);
+    (void)w;
+    (void)fmt;
+    update_display_rect(app);
+    filtered_video_pixels(app, pix, pitch, h, bpp);
 }
 
 static void save_screenshot(struct App* app)
@@ -3042,6 +3063,7 @@ int main(int argc, char** argv)
                 }
                 app.next_frame_ms += 1000.0 / PCFX_FPS;
                 app.emulated_field_serial++;
+                step_interlace_field(&app);
                 ran++;
             }
             if(ran == 4 && t > app.next_frame_ms + 500.0)

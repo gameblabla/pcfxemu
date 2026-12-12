@@ -23,19 +23,15 @@ int pcfx_interlace_init(PCFXInterlaceState *s, size_t pitch, unsigned h)
     n = pitch * h;
     s->previous[0] = malloc(n);
     s->previous[1] = malloc(n);
-    s->pair_pending = calloc(1,n);
-    s->pair_complete = calloc(1,n);
+    s->pair_pending = calloc(1, n);
+    s->pair_complete = calloc(1, n);
     s->older[0] = malloc(n);
     s->older[1] = malloc(n);
     /* EDI scratch: 12 unpacked, edge-padded rows of up to pitch/2 pixels
        (RGB565 worst case), 4 samples each, plus two motion rows. */
     s->edi_rows = malloc(((pitch / 2u + 32u) * 4u * 12u + (pitch / 2u) * 2u) * sizeof(int16_t));
-    /* Field-match tiles: at least 16 samples wide (RGB565 worst case), 8 rows. */
-    s->match_cols = (unsigned)((pitch / 2u) / 16u + 1u);
-    s->match_rows = h / 8u + 1u;
-    s->match_map = malloc((size_t)s->match_cols * s->match_rows);
     if(!s->previous[0] || !s->previous[1] || !s->pair_pending || !s->pair_complete ||
-       !s->older[0] || !s->older[1] || !s->edi_rows || !s->match_map) {
+       !s->older[0] || !s->older[1] || !s->edi_rows) {
         pcfx_interlace_destroy(s);
         return 0;
     }
@@ -46,7 +42,13 @@ int pcfx_interlace_init(PCFXInterlaceState *s, size_t pitch, unsigned h)
 
 void pcfx_interlace_reset(PCFXInterlaceState *s)
 {
-    if(s) { s->seen_mask = 0; s->older_mask = 0; s->pair_mask = 0; s->pair_valid = 0; }
+    if(s) {
+        s->seen_mask = 0;
+        s->older_mask = 0;
+        s->pair_mask = 0;
+        s->pair_valid = 0;
+        s->last_width = 0;
+    }
 }
 
 void pcfx_interlace_destroy(PCFXInterlaceState *s)
@@ -59,7 +61,6 @@ void pcfx_interlace_destroy(PCFXInterlaceState *s)
     free(s->older[0]);
     free(s->older[1]);
     free(s->edi_rows);
-    free(s->match_map);
     memset(s, 0, sizeof(*s));
 }
 
@@ -77,228 +78,240 @@ void pcfx_bob_field(void *dst, const void *src, size_t pitch,
        line every field.) */
     for(unsigned y = 0; y < h; ++y) {
         unsigned source = (y & 1u) == parity ? y : (y ? y - 1u : 1u);
-        memcpy(d + (size_t)y*pitch, s + (size_t)source*pitch, pitch);
+        memcpy(d + (size_t)y * pitch, s + (size_t)source * pitch, pitch);
     }
 }
 
-/* ---- Field matching ----
-   The PC-FX shows many pictures that are not field-rendered: a game draws one
-   240-line picture and the console scans it out in both fields (HuC6273 3D,
-   KING/VDC layers updated once per frame), and the picture may change on
-   either field.  Such a picture is complete once both fields carry it, and
-   the right output is a weave of two fields of the SAME picture, never an
-   interpolation.  Judging motion only by same-parity differences (as YADIF
-   does) takes the field where a new picture has reached one parity but not
-   yet the other for motion: those areas went soft (EDI) or half-resolution
-   (bob) for one field on every picture change, and N-nyuu's moving 3D
-   figures shimmered.
-
-   The newest field N (rows `parity`), the field before it B (the other rows,
-   already in the framebuffer) and the field before B with N's parity, P
-   (history), give two candidate pairs, as field-matching IVTC does:
-     next pair (N + B): the framebuffer as it is;
-     prev pair (B + P): the picture as it was one field ago.
-   One pair is chosen for the whole output, so a picture is never assembled
-   from two moments: the next pair, unless clearly fewer tiles comb in the
-   previous one (N is then the first field of a new picture: B + P is shown
-   one field longer, until the new picture is complete).  Field-rendered
-   motion combs in both pairs alike and keeps the next pair, with no field of
-   latency.  Per tile:
-     MATCH_STATIC: nothing changed (N = P and B = the field before it): weave,
-                   keeping fine 480-line detail that a comb test would flag;
-     MATCH_WEAVE:  the chosen pair weaves without combing: weave it;
-     MATCH_INTERP: it combs: real motion between fields.  With the next pair
-                   the mode interpolates from N (EDI, bob); with the previous
-                   pair the missing rows are interpolated from B. */
-enum { MATCH_STATIC = 0, MATCH_WEAVE = 1, MATCH_INTERP = 2 };
-
-#define MATCH_TILE_ROWS 8u    /* output rows per tile: 4 of each parity */
-#define MATCH_COMB_T    36    /* luma (R + 2G + B, 0..1020) beyond both neighbours */
-#define MATCH_FADE_T    6     /* luma, a whole row's mean offset from its neighbours (fades) */
-
-static inline int px_luma(const uint8_t *p, unsigned bpp)
+static void bob_field_rows(uint8_t *d, const uint8_t *s, size_t pitch,
+                           size_t row_bytes, unsigned h, unsigned parity)
 {
-    if(bpp == 4) return p[0] + 2 * p[1] + p[2];
-    {
-        const unsigned v = (unsigned)p[0] | ((unsigned)p[1] << 8);
-        const unsigned r = (v >> 11) & 31u, g = (v >> 5) & 63u, b = v & 31u;
-        return (int)(((r << 3) | (r >> 2)) + 2u * ((g << 2) | (g >> 4)) + ((b << 3) | (b >> 2)));
+    for(unsigned y = 0; y < h; ++y) {
+        unsigned source = (y & 1u) == parity ? y : (y ? y - 1u : 1u);
+        memcpy(d + (size_t)y * pitch, s + (size_t)source * pitch, row_bytes);
     }
 }
 
-/* Would weaving `cand`'s rows (the other parity) with `base`'s rows of
-   parity q comb in this tile?  Yes when any pixel sticks out beyond both
-   vertical neighbours in the same direction, or when every q row of the tile
-   is offset the same way from its neighbours on average (two fields of a
-   fade: too gentle for the per-pixel test).  Only offsets beyond both
-   neighbours count, so the staircase a weave of a field-repeated picture
-   makes of a gradient (each row equal to one neighbour) is not combing. */
-static int tile_combs(const uint8_t *cand, const uint8_t *base, size_t pitch, unsigned h,
-                      unsigned bpp, unsigned q, unsigned x0, unsigned x1, unsigned y0, unsigned y1)
+static void copy_rows(uint8_t *d, const uint8_t *s, size_t pitch,
+                      size_t row_bytes, unsigned h)
 {
-    int sign_all = 0, rows = 0;
-    for(unsigned y = y0 + ((y0 & 1u) != q); y < y1; y += 2u) {
-        const unsigned ya = y ? y - 1u : y + 1u;
-        const unsigned yb = y + 1u < h ? y + 1u : y - 1u;
-        const uint8_t *o = base + (size_t)y * pitch;
-        const uint8_t *a = cand + (size_t)ya * pitch;
-        const uint8_t *b = cand + (size_t)yb * pitch;
-        long sum = 0;
-        for(unsigned x = x0; x < x1; ++x) {
-            const size_t i = (size_t)x * bpp;
-            const int lo = px_luma(o + i, bpp);
-            const int da = lo - px_luma(a + i, bpp);
-            const int db = lo - px_luma(b + i, bpp);
-            if((da > MATCH_COMB_T && db > MATCH_COMB_T) || (da < -MATCH_COMB_T && db < -MATCH_COMB_T))
-                return 1;
-            /* Beyond both neighbours by the smaller step; a line-doubled
-               gradient equals one neighbour and adds nothing. */
-            if(da > 0 && db > 0) sum += da < db ? da : db;
-            else if(da < 0 && db < 0) sum += da > db ? da : db;
-        }
-        {
-            const long lim = (long)MATCH_FADE_T * (long)(x1 - x0);
-            const int sg = sum > lim ? 1 : (sum < -lim ? -1 : 0);
-            if(!rows) sign_all = sg;
-            else if(sg != sign_all) sign_all = 0;
-            ++rows;
-        }
+    if(row_bytes == pitch) {
+        memcpy(d, s, pitch * h);
+        return;
     }
-    return rows >= 2 && sign_all != 0;
+    for(unsigned y = 0; y < h; ++y)
+        memcpy(d + (size_t)y * pitch, s + (size_t)y * pitch, row_bytes);
 }
 
-static int rows_equal(const uint8_t *a, const uint8_t *b, size_t pitch, unsigned bpp,
-                      unsigned parity, unsigned x0, unsigned x1, unsigned y0, unsigned y1)
+static void copy_field_pair(uint8_t *d, const uint8_t *parity_src, const uint8_t *other_src,
+                            size_t pitch, size_t row_bytes, unsigned h, unsigned parity)
 {
-    for(unsigned y = y0 + ((y0 & 1u) != parity); y < y1; y += 2u)
-        if(memcmp(a + (size_t)y * pitch + (size_t)x0 * bpp, b + (size_t)y * pitch + (size_t)x0 * bpp,
-                  (size_t)(x1 - x0) * bpp))
-            return 0;
-    return 1;
+    for(unsigned y = 0; y < h; ++y) {
+        const uint8_t *from = ((y & 1u) == parity) ? parity_src : other_src;
+        memcpy(d + (size_t)y * pitch, from + (size_t)y * pitch, row_bytes);
+    }
 }
 
-static unsigned match_tile_width(unsigned w)
+/* Replicate the last active pixel by one sample when active_width < stride so
+   linear texture filtering at the right display edge never samples stale data. */
+static void guard_right_edge(uint8_t *d, size_t pitch, unsigned w, unsigned max_w,
+                             unsigned h, unsigned bpp)
 {
-    /* 16 console dots: 1024-clock output has 4 samples per 256-mode dot. */
-    return w >= 768u ? 64u : (w >= 448u ? 32u : 16u);
+    if(w >= max_w || w == 0u) return;
+    const size_t src_off = (size_t)(w - 1u) * bpp;
+    const size_t dst_off = (size_t)w * bpp;
+    for(unsigned y = 0; y < h; ++y) {
+        uint8_t *row = d + (size_t)y * pitch;
+        memcpy(row + dst_off, row + src_off, bpp);
+    }
 }
 
-/* Tile flags while matching: bit 0 static, bit 1 next pair combs, bit 2 prev pair combs. */
-static void field_match(PCFXInterlaceState *st, const uint8_t *s, size_t pitch, unsigned h,
-                        unsigned bpp, unsigned parity)
+/* ---- Pixel helpers ---- */
+
+static inline int edi_abs(int v) { return v < 0 ? -v : v; }
+static inline int edi_max3(int a, int b, int c) { int m = a > b ? a : b; return m > c ? m : c; }
+static inline int edi_min3(int a, int b, int c) { int m = a < b ? a : b; return m < c ? m : c; }
+
+/* Exact RGB equality ignoring the high alpha byte on 32bpp pixels. */
+static inline int px_rgb_eq(const uint8_t *a, const uint8_t *b, unsigned bpp)
 {
-    const unsigned w = (unsigned)(pitch / bpp);
-    const unsigned tw = match_tile_width(w);
+    if(bpp == 4)
+        return a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+    return a[0] == b[0] && a[1] == b[1];
+}
+
+/* Largest single-channel RGB delta (0..255). */
+static inline int px_max_diff(const uint8_t *a, const uint8_t *b, unsigned bpp)
+{
+    if(bpp == 4) {
+        int d0 = edi_abs((int)a[0] - (int)b[0]);
+        int d1 = edi_abs((int)a[1] - (int)b[1]);
+        int d2 = edi_abs((int)a[2] - (int)b[2]);
+        return edi_max3(d0, d1, d2);
+    } else {
+        const unsigned va = (unsigned)a[0] | ((unsigned)a[1] << 8);
+        const unsigned vb = (unsigned)b[0] | ((unsigned)b[1] << 8);
+        const int ra = (int)(((va >> 11) & 31u) * 255u / 31u);
+        const int ga = (int)(((va >> 5) & 63u) * 255u / 63u);
+        const int ba = (int)((va & 31u) * 255u / 31u);
+        const int rb = (int)(((vb >> 11) & 31u) * 255u / 31u);
+        const int gb = (int)(((vb >> 5) & 63u) * 255u / 63u);
+        const int bb = (int)((vb & 31u) * 255u / 31u);
+        return edi_max3(edi_abs(ra - rb), edi_abs(ga - gb), edi_abs(ba - bb));
+    }
+}
+
+/* ---- Field-pair classification ----
+   Distinguishes three cases without ever overwriting per-pixel EDI on real
+   480i motion or linearly blurring detailed 480i tiles:
+     FC_STATIC:    the entire active frame is identical to history -> exact weave;
+     FC_PROG_PREV: changed pixels form a verified 240-line field-repeated pair
+                   in B + P (P[2L+p] == B[2L+q]) while N holds a new picture
+                   (e.g. N-nyuu's 3D layer on its first updated field) -> weave
+                   B + P intact;
+     FC_PROG_NEXT: changed pixels form a verified 240-line field-repeated pair
+                   in N + B (N[2L+p] == B[2L+q]) -> weave N + B intact;
+     FC_MOTION:    true 480i / 60fps field-rendered motion, fades, scrolls, or
+                   transitions -> run per-pixel EDI (or motion-adaptive bob)
+                   on N with no coarse tile weave overrides.
+   Also flags scene_cut when N is a blanked solid field or >= 80% of N jumped
+   sharply from P, so stale 1-line features from an old screen cannot ghost. */
+enum {
+    FC_STATIC = 0,
+    FC_PROG_PREV = 1,
+    FC_PROG_NEXT = 2,
+    FC_MOTION = 3
+};
+
+typedef struct FieldClass {
+    int kind;
+    int scene_cut;
+} FieldClass;
+
+static FieldClass classify_field_pair(const PCFXInterlaceState *st, const uint8_t *s,
+                                      size_t pitch, unsigned w, unsigned h,
+                                      unsigned bpp, unsigned parity)
+{
     const unsigned q = parity ^ 1u;
     const int have_p = !!(st->seen_mask & (1u << parity));
-    const int have_static = have_p && (st->older_mask & (1u << q));
-    const uint8_t *prev = st->previous[parity];   /* P: rows `parity` */
-    const uint8_t *older = st->older[q];           /* the field before B, rows q */
-    unsigned comb_next = 0, comb_prev = 0, ty = 0;
-    for(unsigned y0 = 0; y0 < h && ty < st->match_rows; y0 += MATCH_TILE_ROWS, ++ty) {
-        const unsigned y1 = y0 + MATCH_TILE_ROWS < h ? y0 + MATCH_TILE_ROWS : h;
-        unsigned tx = 0;
-        for(unsigned x0 = 0; x0 < w && tx < st->match_cols; x0 += tw, ++tx) {
-            const unsigned x1 = x0 + tw < w ? x0 + tw : w;
-            uint8_t f = 0;
-            if(have_static && rows_equal(s, prev, pitch, bpp, parity, x0, x1, y0, y1) &&
-               rows_equal(s, older, pitch, bpp, q, x0, x1, y0, y1))
-                f = 1;
-            else {
-                if(tile_combs(s, s, pitch, h, bpp, q, x0, x1, y0, y1)) { f |= 2; ++comb_next; }
-                if(!have_p || tile_combs(prev, s, pitch, h, bpp, q, x0, x1, y0, y1)) { f |= 4; ++comb_prev; }
+    const int have_q = !!(st->seen_mask & (1u << q));
+    const int have_older = !!(st->older_mask & (1u << q));
+    FieldClass res = { FC_MOTION, 0 };
+
+    /* Opposite parity has never been drawn since reset or width change: rows q
+       in the framebuffer are uninitialized/blank and must never be woven. */
+    if(!have_q) {
+        res.scene_cut = 1;
+        return res;
+    }
+
+    const size_t row_bytes = (size_t)w * bpp;
+    const uint8_t *prev = st->previous[parity];
+    const uint8_t *older = st->older[q];
+    const uint8_t *first_n_px = s + (size_t)parity * pitch;
+    uint64_t changed = 0, match_next = 0, match_prev = 0, n_diff_p = 0;
+    int n_uniform = 1;
+
+    for(unsigned line = 0; line < h / 2u; ++line) {
+        const unsigned rp = 2u * line + parity;
+        const unsigned rq = 2u * line + q;
+        const uint8_t *rn = s + (size_t)rp * pitch;
+        const uint8_t *rb = s + (size_t)rq * pitch;
+        const uint8_t *rprev = prev + (size_t)rp * pitch;
+        const uint8_t *rold = older + (size_t)rq * pitch;
+
+        const int row_n_eq_p = have_p && !memcmp(rn, rprev, row_bytes);
+        const int row_b_eq_o = have_older && !memcmp(rb, rold, row_bytes);
+
+        if(row_n_eq_p && row_b_eq_o) {
+            if(n_uniform) {
+                for(unsigned x = 0; x < w; ++x) {
+                    if(!px_rgb_eq(rn + (size_t)x * bpp, first_n_px, bpp)) {
+                        n_uniform = 0;
+                        break;
+                    }
+                }
             }
-            st->match_map[(size_t)ty * st->match_cols + tx] = f;
+            continue;
+        }
+
+        for(unsigned x = 0; x < w; ++x) {
+            const size_t off = (size_t)x * bpp;
+            const uint8_t *pn = rn + off;
+            const uint8_t *pb = rb + off;
+            if(n_uniform && !px_rgb_eq(pn, first_n_px, bpp))
+                n_uniform = 0;
+            const int n_eq_p = row_n_eq_p || (have_p && px_rgb_eq(pn, rprev + off, bpp));
+            const int b_eq_o = row_b_eq_o || (have_older && px_rgb_eq(pb, rold + off, bpp));
+            if(have_p && !n_eq_p && px_max_diff(pn, rprev + off, bpp) >= 32)
+                ++n_diff_p;
+            if(n_eq_p && b_eq_o)
+                continue;
+            ++changed;
+            if(px_rgb_eq(pn, pb, bpp))
+                ++match_next;
+            if(have_p && px_rgb_eq(rprev + off, pb, bpp))
+                ++match_prev;
         }
     }
-    st->match_use_prev = have_p && comb_next > 0 && 2u * comb_prev < comb_next;
+
+    if(have_p && have_older && changed == 0) {
+        res.kind = FC_STATIC;
+        return res;
+    }
+
+    /* Blanked / solid-colour newest field (e.g. screen cut to black during
+       loading/transitions): if B already matches, weave; otherwise treat as
+       a scene cut so stale 1-line strokes from the old screen cannot ghost. */
+    if(n_uniform) {
+        if(changed > 0 && match_next == changed)
+            res.kind = FC_PROG_NEXT;
+        else
+            res.scene_cut = 1;
+        return res;
+    }
+
+    /* Verified 240-line field-repeated pair in B + P (previous picture intact)
+       while N holds the first field of a new picture. Never fires on 60fps
+       motion (at most ~80% match) or true 480i motion. */
+    if(have_p && changed > 0 &&
+       match_prev * 32u >= changed * 31u &&
+       match_next * 10u < changed * 9u) {
+        res.kind = FC_PROG_PREV;
+        return res;
+    }
+
+    /* Verified 240-line field-repeated pair in N + B (new picture complete). */
+    if(changed > 0 && match_next * 32u >= changed * 31u) {
+        res.kind = FC_PROG_NEXT;
+        return res;
+    }
+
+    /* Whole-screen cut (>= 80% of N jumped by >= 32/255): do not weave any
+       pixels from the stale opposite field B. */
     {
-        const uint8_t comb_bit = st->match_use_prev ? 4 : 2;
-        const size_t n = (size_t)st->match_rows * st->match_cols;
-        for(size_t i = 0; i < n; ++i) {
-            const uint8_t f = st->match_map[i];
-            st->match_map[i] = (f & 1) ? MATCH_STATIC : ((f & comb_bit) ? MATCH_INTERP : MATCH_WEAVE);
-        }
+        const uint64_t total_px = (uint64_t)w * (uint64_t)(h / 2u);
+        if(have_p && total_px > 0 && n_diff_p * 5u >= total_px * 4u)
+            res.scene_cut = 1;
     }
-}
-
-/* Rows of parity p in [y0, y1) from B (rows of the other parity), linear. */
-static void interp_from_base(uint8_t *d, const uint8_t *s, size_t pitch, unsigned h, unsigned bpp,
-                             unsigned p, unsigned x0, unsigned x1, unsigned y0, unsigned y1)
-{
-    for(unsigned y = y0 + ((y0 & 1u) != p); y < y1; y += 2u) {
-        const unsigned ya = y ? y - 1u : y + 1u;
-        const unsigned yb = y + 1u < h ? y + 1u : y - 1u;
-        const uint8_t *a = s + (size_t)ya * pitch, *b = s + (size_t)yb * pitch;
-        uint8_t *out = d + (size_t)y * pitch;
-        for(unsigned x = x0; x < x1; ++x) {
-            const size_t i = (size_t)x * bpp;
-            if(bpp == 4) {
-                out[i] = (uint8_t)((a[i] + b[i] + 1) >> 1);
-                out[i + 1] = (uint8_t)((a[i + 1] + b[i + 1] + 1) >> 1);
-                out[i + 2] = (uint8_t)((a[i + 2] + b[i + 2] + 1) >> 1);
-                out[i + 3] = a[i + 3];
-            } else {
-                const unsigned va = (unsigned)a[i] | ((unsigned)a[i + 1] << 8);
-                const unsigned vb = (unsigned)b[i] | ((unsigned)b[i + 1] << 8);
-                const unsigned r = (((va >> 11) & 31u) + ((vb >> 11) & 31u) + 1u) >> 1;
-                const unsigned g = (((va >> 5) & 63u) + ((vb >> 5) & 63u) + 1u) >> 1;
-                const unsigned bl = ((va & 31u) + (vb & 31u) + 1u) >> 1;
-                const unsigned v = (r << 11) | (g << 5) | bl;
-                out[i] = (uint8_t)v;
-                out[i + 1] = (uint8_t)(v >> 8);
-            }
-        }
-    }
-}
-
-/* Put the field-match result into d over what the mode drew from N. */
-static void apply_field_match(const PCFXInterlaceState *st, uint8_t *d, const uint8_t *s,
-                              size_t pitch, unsigned h, unsigned bpp, unsigned parity)
-{
-    const unsigned w = (unsigned)(pitch / bpp);
-    const unsigned tw = match_tile_width(w);
-    const unsigned use_prev = st->match_use_prev;
-    unsigned ty = 0;
-    for(unsigned y0 = 0; y0 < h && ty < st->match_rows; y0 += MATCH_TILE_ROWS, ++ty) {
-        const unsigned y1 = y0 + MATCH_TILE_ROWS < h ? y0 + MATCH_TILE_ROWS : h;
-        unsigned tx = 0;
-        for(unsigned x0 = 0; x0 < w && tx < st->match_cols; x0 += tw, ++tx) {
-            const unsigned x1 = x0 + tw < w ? x0 + tw : w;
-            const size_t off = (size_t)x0 * bpp, len = (size_t)(x1 - x0) * bpp;
-            const uint8_t m = st->match_map[(size_t)ty * st->match_cols + tx];
-            if(m == MATCH_INTERP && !use_prev)
-                continue;                       /* the mode's interpolation from N */
-            for(unsigned y = y0; y < y1; ++y) {
-                const uint8_t *from = s;
-                if((y & 1u) == parity && use_prev && m == MATCH_WEAVE)
-                    from = st->previous[parity];
-                if((y & 1u) == parity && use_prev && m == MATCH_INTERP)
-                    continue;
-                memcpy(d + (size_t)y * pitch + off, from + (size_t)y * pitch + off, len);
-            }
-            if(m == MATCH_INTERP)
-                interp_from_base(d, s, pitch, h, bpp, parity, x0, x1, y0, y1);
-        }
-    }
+    return res;
 }
 
 /* ---- Motion-adaptive edge-directed deinterlacer (EDI) ----
-   YADIF-style, rearranged so it adds no field of latency. For each row the
+   YADIF-style, arranged so it adds no field of latency. For each row the
    newest field does not cover:
      - temporal candidate d: the opposite field already in the framebuffer
        (the field before the newest one), i.e. what weave would show;
      - motion: the newest field against the previous field of the same parity
-       on the rows above and below, and d against the opposite field before it;
-     - spatial candidate: edge-directed (ELA) interpolation between the newest
-       field's rows above and below, the direction chosen on all three color
-       channels together so edges do not fringe;
-     - the result is the spatial candidate clamped to d +/- motion (per channel).
+       on the rows above and below, and d against the opposite field before it,
+       across all three RGB channels;
+     - spatial candidate: symmetric, all-channel edge-directed (ELA)
+       interpolation between the newest field's rows above and below;
+     - the result is the spatial candidate clamped to d +/- motion (per channel),
+       with YADIF's vertical-detail check.
    Static pixels therefore weave to the full 480-line picture, moving pixels
-   become a clean interpolation that sits at the newest field's own height
-   (no bob bounce), and intermediate cases blend smoothly instead of switching
-   per block. YADIF's vertical-detail check keeps thin static lines that only
-   exist in the opposite field. */
+   become a clean edge-directed interpolation that sits at the newest field's
+   own height (no bob bounce), and fades keep fine 480-line detail without
+   Venetian-blind striping. */
 #define EDI_PAD 16   /* replicated edge samples each side: >= max search offset + tap spacing */
 
 typedef struct EDIRowCache {
@@ -309,7 +322,7 @@ typedef struct EDIRowCache {
 } EDIRowCache;
 
 /* Returns a pointer to pixel 0 of an unpacked row; pixels -PAD..w-1+PAD are valid,
-   4 int16 each (three channels as stored, then a luma-like weight for ELA). */
+   4 int16 each (three channels as stored, then a luma-like weight). */
 static const int16_t *edi_row(EDIRowCache *c, const uint8_t *base, size_t pitch,
                               unsigned row, int w, unsigned bpp)
 {
@@ -341,29 +354,36 @@ static const int16_t *edi_row(EDIRowCache *c, const uint8_t *base, size_t pitch,
     return res;
 }
 
-static inline int edi_abs(int v) { return v < 0 ? -v : v; }
-static inline int edi_max3(int a, int b, int c) { int m = a > b ? a : b; return m > c ? m : c; }
-static inline int edi_min3(int a, int b, int c) { int m = a < b ? a : b; return m < c ? m : c; }
+/* Weighted all-channel RGB difference: catches both luma edges and equiluminant
+   chroma edges (byte 1 is green in RGB565 and all 32bpp RGB(A)/XRGB/ARGB formats). */
+static inline int edi_px_diff(const int16_t *a, const int16_t *b)
+{
+    return edi_abs(a[0] - b[0]) + 2 * edi_abs(a[1] - b[1]) + edi_abs(a[2] - b[2]);
+}
 
-/* ELA direction score on luma, three taps `s` samples apart. */
+/* ELA direction score on all three RGB channels, three taps `s` samples apart. */
 static inline int edi_score(const int16_t *c, const int16_t *e, int x, int j, int s)
 {
-    const int16_t *pc = c + (x + j) * 4 + 3, *pe = e + (x - j) * 4 + 3;
+    const int16_t *pc = c + (x + j) * 4, *pe = e + (x - j) * 4;
     const int o = s * 4;
-    return edi_abs(pc[-o] - pe[-o]) + edi_abs(pc[0] - pe[0]) + edi_abs(pc[o] - pe[o]);
+    return edi_px_diff(pc - o, pe - o) + edi_px_diff(pc, pe) + edi_px_diff(pc + o, pe + o);
 }
 
 static void edi_present(PCFXInterlaceState *state, uint8_t *d, const uint8_t *s,
-                        size_t pitch, unsigned h, unsigned bpp, unsigned parity)
+                        size_t pitch, unsigned active_w, unsigned h,
+                        unsigned bpp, unsigned parity, int scene_cut)
 {
-    const int w = (int)(pitch / bpp);
-    const int hist_ok = (state->seen_mask & (1u << parity)) &&
+    const int w = (int)active_w;
+    const size_t row_bytes = (size_t)active_w * bpp;
+    const int hist_ok = !scene_cut &&
+                        (state->seen_mask & (1u << parity)) &&
                         (state->older_mask & (1u << (parity ^ 1u)));
     const uint8_t *prev = state->previous[parity];
     const uint8_t *older = state->older[parity ^ 1u];
-    /* Search granularity follows the output dot width: 256/341-dot modes use
-       single samples, 1024-clock mixed output (4 samples per 256-dot pixel)
-       scales the edge search so it still spans about two source dots. */
+    /* Search granularity follows the active dot width: 256/341-dot modes use
+       single samples (so 45-degree diagonals j = +/-1 are found and motion
+       widens by one real dot), 512 uses 2, and 1024-clock mixed output
+       scales the search to span about two source dots. */
     const int step = w >= 768 ? 4 : (w >= 448 ? 2 : 1);
     const int gran = step > 1 ? step / 2 : 1;
     const int maxoff = 2 * step;
@@ -377,7 +397,7 @@ static void edi_present(PCFXInterlaceState *state, uint8_t *d, const uint8_t *s,
 
     /* Rows of the newest field are copied as they are. */
     for(unsigned y = parity; y < h; y += 2u)
-        memcpy(d + (size_t)y * pitch, s + (size_t)y * pitch, pitch);
+        memcpy(d + (size_t)y * pitch, s + (size_t)y * pitch, row_bytes);
 
     for(unsigned y = parity ^ 1u; y < h; y += 2u) {
         const unsigned yc = y ? y - 1u : y + 1u;          /* newest field, above */
@@ -392,12 +412,12 @@ static void edi_present(PCFXInterlaceState *state, uint8_t *d, const uint8_t *s,
            and the opposite field unchanged on this row and its neighbours.
            Then weave is the exact 480-line picture. */
         if(hist_ok &&
-           !memcmp(s + (size_t)yc * pitch, prev + (size_t)yc * pitch, pitch) &&
-           !memcmp(s + (size_t)ye * pitch, prev + (size_t)ye * pitch, pitch) &&
-           !memcmp(s + (size_t)y * pitch, older + (size_t)y * pitch, pitch) &&
-           !memcmp(s + (size_t)yb * pitch, older + (size_t)yb * pitch, pitch) &&
-           !memcmp(s + (size_t)yf * pitch, older + (size_t)yf * pitch, pitch)) {
-            memcpy(out, s + (size_t)y * pitch, pitch);
+           !memcmp(s + (size_t)yc * pitch, prev + (size_t)yc * pitch, row_bytes) &&
+           !memcmp(s + (size_t)ye * pitch, prev + (size_t)ye * pitch, row_bytes) &&
+           !memcmp(s + (size_t)y * pitch, older + (size_t)y * pitch, row_bytes) &&
+           !memcmp(s + (size_t)yb * pitch, older + (size_t)yb * pitch, row_bytes) &&
+           !memcmp(s + (size_t)yf * pitch, older + (size_t)yf * pitch, row_bytes)) {
+            memcpy(out, s + (size_t)y * pitch, row_bytes);
             continue;
         }
 
@@ -449,30 +469,45 @@ static void edi_present(PCFXInterlaceState *state, uint8_t *d, const uint8_t *s,
                 /* Static pixel: weave exactly. */
                 v[0] = D[i]; v[1] = D[i + 1]; v[2] = D[i + 2];
             } else {
-                /* Edge-directed spatial candidate, YADIF's monotonic search. */
+                /* Symmetric edge-directed spatial candidate. If directly above
+                   and below already agree closely, stay vertical to avoid
+                   pulling diagonal speckles from unrelated pixel-art detail. */
                 int best_j = 0;
-                int best = edi_score(C, E, x, 0, step) - 1;
-                for(int j = -gran; j >= -maxoff; j -= gran) {
-                    int sc = edi_score(C, E, x, j, step);
-                    if(sc >= best) break;
-                    best = sc; best_j = j;
-                }
-                if(best_j == 0) {
-                    int best_n = best;
-                    for(int j = gran; j <= maxoff; j += gran) {
-                        int sc = edi_score(C, E, x, j, step);
-                        if(sc >= best_n) break;
-                        best_n = sc; best_j = j;
+                if(edi_px_diff(C + i, E + i) > 8) {
+                    int best = edi_score(C, E, x, 0, step);
+                    const int sc_neg = edi_score(C, E, x, -gran, step);
+                    const int sc_pos = edi_score(C, E, x, gran, step);
+                    if(sc_neg < best - 1 && sc_neg <= sc_pos) {
+                        best = sc_neg;
+                        best_j = -gran;
+                        for(int j = -2 * gran; j >= -maxoff; j -= gran) {
+                            const int sc = edi_score(C, E, x, j, step);
+                            if(sc >= best - 1) break;
+                            best = sc;
+                            best_j = j;
+                        }
+                    } else if(sc_pos < best - 1) {
+                        best = sc_pos;
+                        best_j = gran;
+                        for(int j = 2 * gran; j <= maxoff; j += gran) {
+                            const int sc = edi_score(C, E, x, j, step);
+                            if(sc >= best - 1) break;
+                            best = sc;
+                            best_j = j;
+                        }
                     }
                 }
-                const int16_t *pc = C + (x + best_j) * 4, *pe = E + (x - best_j) * 4;
+                const int16_t *p_c = C + (x + best_j) * 4;
+                const int16_t *p_e = E + (x - best_j) * 4;
                 for(int k = 0; k < 3; ++k) {
-                    int sp = (pc[k] + pe[k] + 1) >> 1;
+                    int sp = (p_c[k] + p_e[k] + 1) >> 1;
                     const int dv = D[i + k];
                     int df = mv;
                     if(hist_ok) {
-                        /* YADIF's vertical-detail check: a value in the opposite
-                           field that is a local extreme there too is real detail. */
+                        /* YADIF's vertical-detail check: widens the clamp when
+                           d sticks out in the same direction as its field
+                           neighbours (motion combing) while preserving thin
+                           1-line detail during gentle fades. */
                         const int cv = C[i + k], ev = E[i + k], bv = B[i + k], fv = F[i + k];
                         int mx = edi_max3(dv - ev, dv - cv, (bv - cv) < (fv - ev) ? (bv - cv) : (fv - ev));
                         int mn = edi_min3(dv - ev, dv - cv, (bv - cv) > (fv - ev) ? (bv - cv) : (fv - ev));
@@ -497,9 +532,59 @@ static void edi_present(PCFXInterlaceState *state, uint8_t *d, const uint8_t *s,
     }
 }
 
-void pcfx_interlace_present(PCFXInterlaceState *state, void *dst, const void *src,
-                            size_t pitch, unsigned h, unsigned bpp,
-                            int row, int odd, PCFXInterlaceMode mode)
+/* Motion-adaptive block weave/bob for real 480i motion: weaves static tiles
+   and bobs tiles with temporal change across RGB in either parity. */
+static void adaptive_present(const PCFXInterlaceState *state, uint8_t *d, const uint8_t *s,
+                             size_t pitch, unsigned w, unsigned h,
+                             unsigned bpp, unsigned parity, int scene_cut)
+{
+    const unsigned q = parity ^ 1u;
+    const size_t row_bytes = (size_t)w * bpp;
+    const int hist_ok = !scene_cut &&
+                        (state->seen_mask & (1u << parity)) &&
+                        (state->older_mask & (1u << q));
+    if(!hist_ok) {
+        bob_field_rows(d, s, pitch, row_bytes, h, parity);
+        return;
+    }
+
+    const uint8_t *prev = state->previous[parity];
+    const uint8_t *older = state->older[q];
+    const unsigned tw = w >= 768u ? 32u : (w >= 448u ? 16u : 8u);
+    const unsigned th = 8u; /* 4 lines of each parity */
+
+    copy_rows(d, s, pitch, row_bytes, h);
+    for(unsigned y0 = 0; y0 < h; y0 += th) {
+        const unsigned y1 = y0 + th < h ? y0 + th : h;
+        for(unsigned x0 = 0; x0 < w; x0 += tw) {
+            const unsigned x1 = x0 + tw < w ? x0 + tw : w;
+            int moving = 0;
+            for(unsigned y = y0; y < y1 && !moving; ++y) {
+                const uint8_t *cur_r = s + (size_t)y * pitch;
+                const uint8_t *ref_r = (((y & 1u) == parity) ? prev : older) + (size_t)y * pitch;
+                for(unsigned x = x0; x < x1; ++x) {
+                    const size_t off = (size_t)x * bpp;
+                    if(px_max_diff(cur_r + off, ref_r + off, bpp) >= 8) {
+                        moving = 1;
+                        break;
+                    }
+                }
+            }
+            if(moving) {
+                const size_t off = (size_t)x0 * bpp;
+                const size_t len = (size_t)(x1 - x0) * bpp;
+                for(unsigned y = y0 + ((y0 & 1u) != q); y < y1; y += 2u) {
+                    const unsigned src_y = y ? y - 1u : 1u;
+                    memcpy(d + (size_t)y * pitch + off, s + (size_t)src_y * pitch + off, len);
+                }
+            }
+        }
+    }
+}
+
+void pcfx_interlace_present_width(PCFXInterlaceState *state, void *dst, const void *src,
+                                  size_t pitch, unsigned active_width, unsigned h,
+                                  unsigned bpp, int row, int odd, PCFXInterlaceMode mode)
 {
     const uint8_t *s = src;
     uint8_t *d = dst;
@@ -508,53 +593,81 @@ void pcfx_interlace_present(PCFXInterlaceState *state, void *dst, const void *sr
        (bpp != 2 && bpp != 4) || pitch % bpp || pitch != state->pitch_bytes ||
        h != state->height) return;
 
+    const unsigned max_w = (unsigned)(pitch / bpp);
+    const unsigned w = (active_width > 0u && active_width <= max_w) ? active_width : max_w;
+    const size_t row_bytes = (size_t)w * bpp;
+
+    /* Horizontal clock-domain or presentation-width change (e.g. 1024 <-> 341 <-> 256):
+       discard old-width history so different horizontal scales are never compared or woven. */
+    if(state->last_width != w) {
+        state->seen_mask = 0;
+        state->older_mask = 0;
+        state->pair_mask = 0;
+        state->pair_valid = 0;
+        state->last_width = w;
+    }
+
     if(mode == PCFX_INTERLACE_PAIR_LOCK) {
         /* A pair is an odd field (the first in time, C6261 2.6) and the even
            field after it: the PC-FX paired-player changes source pictures on
            odd fields. Never combine an old even field with a new odd field;
            publish only after the even field completes the pair. */
         if(odd) {
-            for(unsigned y=parity;y<h;y+=2u)
-                memcpy(state->pair_pending+(size_t)y*pitch,s+(size_t)y*pitch,pitch);
+            for(unsigned y = parity; y < h; y += 2u)
+                memcpy(state->pair_pending + (size_t)y * pitch, s + (size_t)y * pitch, row_bytes);
             state->pair_mask = 1u;
         } else if(state->pair_mask == 1u) {
-            for(unsigned y=parity;y<h;y+=2u)
-                memcpy(state->pair_pending+(size_t)y*pitch,s+(size_t)y*pitch,pitch);
-            memcpy(state->pair_complete,state->pair_pending,pitch*h);
-            state->pair_valid=1u;
-            state->pair_mask=0u;
+            for(unsigned y = parity; y < h; y += 2u)
+                memcpy(state->pair_pending + (size_t)y * pitch, s + (size_t)y * pitch, row_bytes);
+            copy_rows(state->pair_complete, state->pair_pending, pitch, row_bytes, h);
+            state->pair_valid = 1u;
+            state->pair_mask = 0u;
         }
         /* When pairing is not yet ready, hold the last *complete* pair.
            Before the first pair, bob rather than display black odd rows. */
-        if(state->pair_valid) memcpy(d,state->pair_complete,pitch*h);
-        else pcfx_bob_field(d,s,pitch,h,row);
+        if(state->pair_valid) copy_rows(d, state->pair_complete, pitch, row_bytes, h);
+        else bob_field_rows(d, s, pitch, row_bytes, h, parity);
     }
     else if(mode == PCFX_INTERLACE_EDI) {
-        field_match(state, s, pitch, h, bpp, parity);
-        edi_present(state, d, s, pitch, h, bpp, parity);
-        apply_field_match(state, d, s, pitch, h, bpp, parity);
+        const FieldClass fc = classify_field_pair(state, s, pitch, w, h, bpp, parity);
+        if(fc.kind == FC_STATIC || fc.kind == FC_PROG_NEXT)
+            copy_rows(d, s, pitch, row_bytes, h);
+        else if(fc.kind == FC_PROG_PREV)
+            copy_field_pair(d, state->previous[parity], s, pitch, row_bytes, h, parity);
+        else
+            edi_present(state, d, s, pitch, w, h, bpp, parity, fc.scene_cut);
     }
-    else if(mode == PCFX_INTERLACE_WEAVE) memcpy(d, s, pitch*h);
-    else if(mode == PCFX_INTERLACE_BOB) pcfx_bob_field(d, s, pitch, h, row);
+    else if(mode == PCFX_INTERLACE_WEAVE) {
+        copy_rows(d, s, pitch, row_bytes, h);
+    }
+    else if(mode == PCFX_INTERLACE_BOB) {
+        bob_field_rows(d, s, pitch, row_bytes, h, parity);
+    }
     else if(mode == PCFX_INTERLACE_RAW) {
-        for(unsigned y=0; y<h; ++y) {
-            uint8_t *out = d + (size_t)y*pitch;
-            if((y & 1u) == parity) memcpy(out, s + (size_t)y*pitch, pitch);
+        for(unsigned y = 0; y < h; ++y) {
+            uint8_t *out = d + (size_t)y * pitch;
+            if((y & 1u) == parity) memcpy(out, s + (size_t)y * pitch, row_bytes);
             else {
-                memset(out, 0, pitch);
+                memset(out, 0, row_bytes);
                 /* Opaque black scanline. SDL3 may otherwise blend an
                    alpha-zero RGBA row with the window clear color. */
-                if(bpp == 4) for(unsigned x=3; x<pitch; x+=4) out[x]=255;
+                if(bpp == 4) for(size_t x = 3; x < row_bytes; x += 4) out[x] = 255;
             }
         }
     } else {
-        /* Motion-adaptive: field-matched weave (see field_match()); tiles in
-           real motion between fields are bobbed from the newest field, from
-           the line above as pcfx_bob_field does, so they keep its height. */
-        field_match(state, s, pitch, h, bpp, parity);
-        pcfx_bob_field(d, s, pitch, h, row);
-        apply_field_match(state, d, s, pitch, h, bpp, parity);
+        /* Motion-adaptive: field-matched weave for 240-line field-repeated
+           content; tile motion-adaptive bob for real 480i field motion. */
+        const FieldClass fc = classify_field_pair(state, s, pitch, w, h, bpp, parity);
+        if(fc.kind == FC_STATIC || fc.kind == FC_PROG_NEXT)
+            copy_rows(d, s, pitch, row_bytes, h);
+        else if(fc.kind == FC_PROG_PREV)
+            copy_field_pair(d, state->previous[parity], s, pitch, row_bytes, h, parity);
+        else
+            adaptive_present(state, d, s, pitch, w, h, bpp, parity, fc.scene_cut);
     }
+
+    guard_right_edge(d, pitch, w, max_w, h, bpp);
+
     /* Never read the opposite parity into the temporal history: that field
        may come from a different source picture. A repeated UI draw should
        not call this function again; it would erase motion history.
@@ -566,8 +679,17 @@ void pcfx_interlace_present(PCFXInterlaceState *state, void *dst, const void *sr
         if(state->seen_mask & (1u << parity)) state->older_mask |= 1u << parity;
         else state->older_mask &= ~(1u << parity);
     }
-    for(unsigned y=parity; y<h; y+=2u)
-        memcpy(state->previous[parity] + (size_t)y*pitch,
-               s + (size_t)y*pitch, pitch);
+    for(unsigned y = parity; y < h; y += 2u)
+        memcpy(state->previous[parity] + (size_t)y * pitch,
+               s + (size_t)y * pitch, row_bytes);
     state->seen_mask |= 1u << parity;
+}
+
+void pcfx_interlace_present(PCFXInterlaceState *state, void *dst, const void *src,
+                            size_t pitch, unsigned h, unsigned bpp,
+                            int row, int odd, PCFXInterlaceMode mode)
+{
+    if(!bpp) return;
+    pcfx_interlace_present_width(state, dst, src, pitch, (unsigned)(pitch / bpp),
+                                 h, bpp, row, odd, mode);
 }

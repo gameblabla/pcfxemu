@@ -272,6 +272,8 @@ static void interlace_reset_history(void)
 static void interlace_process_field(void)
 {
     int w = 0, h = 0, p = 0, fmt = 0, bpp = 0;
+    int rx = 0, ry = 0, rw = 0, rh = 0;
+    unsigned active_w;
     const uint8_t *fb = emu ? (const uint8_t*)pcfx_headless_get_pixels(emu, &w, &h, &p, &fmt, &bpp) : NULL;
     if(!fb || !pcfx_headless_video_is_interlaced() || h != (int)DEINT_H || p != (int)DEINT_W ||
        (bpp != 4 && bpp != 2))
@@ -291,8 +293,10 @@ static void interlace_process_field(void)
         interlace_active = 0;
         return;
     }
-    pcfx_interlace_present(&interlace_state, deint_fb, fb, (size_t)p * (size_t)bpp, DEINT_H,
-        (unsigned)bpp, pcfx_headless_video_last_field_row(),
+    pcfx_headless_get_display_rect(emu, &rx, &ry, &rw, &rh);
+    active_w = (rw > 0 && rw <= p) ? (unsigned)rw : (unsigned)p;
+    pcfx_interlace_present_width(&interlace_state, deint_fb, fb, (size_t)p * (size_t)bpp,
+        active_w, DEINT_H, (unsigned)bpp, pcfx_headless_video_last_field_row(),
         pcfx_headless_video_last_field_is_odd(), (PCFXInterlaceMode)interlace_mode);
     interlace_active = 1;
 }

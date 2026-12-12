@@ -27,9 +27,7 @@ typedef struct PCFXInterlaceState {
     uint8_t *older[2];            /* the field of each parity before previous[] */
     unsigned older_mask;
     int16_t *edi_rows;            /* EDI scratch: unpacked RGB rows */
-    uint8_t *match_map;           /* field-match decision per tile */
-    unsigned match_cols, match_rows;
-    unsigned match_use_prev;      /* this output shows the previous pair (B + P) */
+    unsigned last_width;          /* active pixel width of history; resets history on change */
 } PCFXInterlaceState;
 
 const char *pcfx_interlace_mode_name(PCFXInterlaceMode mode);
@@ -40,10 +38,19 @@ void pcfx_interlace_destroy(PCFXInterlaceState *state);
 /* dst must not alias src; pitch must include horizontal padding. Supports RGB565
    and 32-bit RGB(A), with alpha in the high byte of the native pixel. The
    state must be updated exactly ONCE per newly emulated field, never per UI
-   redraw; pcfx_interlace_present() saves the newest field for comparisons.
+   redraw; pcfx_interlace_present_width() saves the newest field for comparisons.
+   active_width: active pixels at the start of each row (1..pitch_bytes/bpp);
+   changing active_width resets temporal history so different horizontal clock
+   domains (256/341/1024) are never compared or woven together.
    row: the framebuffer rows the newest field's lines are on (0 even, 1 odd:
    pcfx_headless_video_last_field_row()); odd: it is the odd field (TETSU SR
    bit 14), the first of a pair in time. */
+void pcfx_interlace_present_width(PCFXInterlaceState *state, void *dst, const void *src,
+                                  size_t pitch_bytes, unsigned active_width, unsigned height,
+                                  unsigned bytes_per_pixel, int row, int odd,
+                                  PCFXInterlaceMode mode);
+
+/* Convenience wrapper when the entire row (pitch_bytes / bytes_per_pixel) is active. */
 void pcfx_interlace_present(PCFXInterlaceState *state, void *dst, const void *src,
                             size_t pitch_bytes, unsigned height, unsigned bytes_per_pixel,
                             int row, int odd, PCFXInterlaceMode mode);

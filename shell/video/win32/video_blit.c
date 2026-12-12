@@ -1501,10 +1501,10 @@ void PCFX_Win32_ApplyField(void)
         }
         g_interlace_ready = 1;
     }
-    pcfx_interlace_present(&g_interlace, g_output_framebuffer, g_framebuffer,
-                            pitch, PCFX_WIN32_FB_HEIGHT, sizeof(MDFN_Pixel),
-                            pcfx_headless_video_last_field_row(), g_last_odd,
-                            (PCFXInterlaceMode)g_interlace_mode);
+    pcfx_interlace_present_width(&g_interlace, g_output_framebuffer, g_framebuffer,
+                                 pitch, (unsigned)current_source_width(), PCFX_WIN32_FB_HEIGHT,
+                                 sizeof(MDFN_Pixel), pcfx_headless_video_last_field_row(),
+                                 g_last_odd, (PCFXInterlaceMode)g_interlace_mode);
 }
 
 void PCFX_Win32_SetInterlaceMode(int mode)
