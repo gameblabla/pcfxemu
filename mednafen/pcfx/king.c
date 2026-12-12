@@ -2831,7 +2831,7 @@ static uint16 KING_Read16_impl(const v810_timestamp_t timestamp, uint32 A)
 			   ret = king->bgmode & 0xFFFF;
 			   break;
 
-		case 0x61: ret = king->KRAM_Mode;
+		case 0x61: ret = msh ? 0 : king->KRAM_Mode;
 			   break;
 
 		//case 0x40: break; 	// Super Power League FX reads this, but I think it's write-only.
@@ -3607,31 +3607,37 @@ void KING_Write16(const v810_timestamp_t timestamp, uint32 A, uint16 V)
 		case 0x07: if(king->Reg01 & 0x80)
                             break;
 
-			   KINGDBG("Start DMA initiator receive: %04x\n", V);
-
-			   if(king->Reg02 & 0x2)
+			   if(!msh)
 			   {
-			    king->DMACountBounded = (king->DMATransferSize != 0);
-			    king->dma_receive_active = TRUE;
-			    king->dma_send_active = FALSE;
-			    //StartKingMagic();
-			    king->dma_cycle_counter = KING_MAGIC_INTERVAL;
+			    KINGDBG("Start DMA initiator receive: %04x\n", V);
 
-			    CDXFERDBG("t=%u DMA arm: dest=%05x page=%d size=%u words (%s) timer_hot=%d\n",
-			              (unsigned)timestamp,
-			              king->DMATransferAddr, king->PageSetting & 1,
-			              king->DMATransferSize >> 1,
-			              king->DMACountBounded ? "count-bounded" : "phase-driven/count-0",
-			              (int)king_pio_timer_irq_hot());
+			    if(king->Reg02 & 0x2)
+			    {
+			     king->DMACountBounded = (king->DMATransferSize != 0);
+			     king->dma_receive_active = TRUE;
+			     king->dma_send_active = FALSE;
+			     //StartKingMagic();
+			     king->dma_cycle_counter = KING_MAGIC_INTERVAL;
+
+			     CDXFERDBG("t=%u DMA arm: dest=%05x page=%d size=%u words (%s) timer_hot=%d\n",
+			               (unsigned)timestamp,
+			               king->DMATransferAddr, king->PageSetting & 1,
+			               king->DMATransferSize >> 1,
+			               king->DMACountBounded ? "count-bounded" : "phase-driven/count-0",
+			               (int)king_pio_timer_irq_hot());
+			    }
 			   }
 			   break;
 
 		case 0x08: // Sub-channel control
-			   KINGDBG("Sub-channel control: %02x\n", V);
+			   if(!msh)
+			   {
+			    KINGDBG("Sub-channel control: %02x\n", V);
 
-			   king->SubChannelControl = V & 0x3;
-			   king->SubChannelInterrupt = FALSE;
-			   RedoKINGIRQCheck();
+			    king->SubChannelControl = V & 0x3;
+			    king->SubChannelInterrupt = FALSE;
+			    RedoKINGIRQCheck();
+			   }
 			   break;
 
                 case 0x09: REGSETHW(king->DMATransferAddr, V, msh); king->DMATransferAddr &= 0x3FFFF; break;
@@ -3840,7 +3846,10 @@ void KING_Write16(const v810_timestamp_t timestamp, uint32 A, uint16 V)
 		case 0x5E: REGSETHW(king->ADPCMIntermediateAddress[1], V, msh); king->ADPCMIntermediateAddress[1] &= 0xFFF; break;
 
  
-		case 0x61: if(king->KRAM_Mode != (V & 1))
+		/* HuC6272 C6272_1 §2.3.2 / §2.3.5(49): REG 0x61 (KRAM mode) has only D0 (MOD)
+		 * in the low halfword; upper-halfword writes (e.g. from 32-bit out.w 1, 0x604)
+		 * must not overwrite KRAM_Mode back to 0 (1M DRAM mode). */
+		case 0x61: if(!msh && king->KRAM_Mode != (V & 1))
 			   {
 			    KINGDBG("KRAM Mode Change To: %02x\n", V & 1);
 			    king->KRAM_Mode = V & 0x1;

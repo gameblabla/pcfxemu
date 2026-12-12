@@ -6,6 +6,11 @@ Verifies real commercial discs boot past the BIOS and stay clear of known regres
                                 SCSI recovery (no END OF VOLUME reset loop) and non-black dialogue scene.
   * Team Innocent            -- cold boot to FILE SELECT; plus optional slot1 (RAINBOW Control bit 0
                                 blanking) and slot0 (single-frame dark monitor flash on A press).
+  * Battle Heat              -- cold boot into anime intro; checks 0 16px RAINBOW strip glitches,
+                                0 RAINBOW decoder underflows, and clean ADPCM audio (KING reg 0x61
+                                32-bit write KRAM_Mode preservation).
+  * AnimeFreak FX Vol. 6     -- cold boot into intro FMV + title screen; checks post-reset SCSI
+                                recovery (no END OF VOLUME loop) and live intro FMV playback.
   * Miraculum                -- cold boot to title screen.
   * AJW Queen of Queens      -- cold boot + START to mode select menu.
   * N-nyuu (PC-FXGA)         -- cold boot (--pcfxga --auto-run) to title screen.
@@ -17,11 +22,13 @@ the full retail library.
 Usage: tests/run_official_games_test.sh [filter...]
 Env:   PCFXEMU, PCFX_BIOS_DIR, PCFX_GAMES_DIR, PCFX_STATES_DIR
 """
+import math
 import os
 import struct
 import subprocess
 import sys
 import tempfile
+import wave
 import zlib
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
@@ -112,6 +119,13 @@ def write_periodic_cmds(path, button, start, stop, step, hold=12):
 def find_state(filename):
     for base in (STATES, os.path.join(ROOT, 'savessaves')):
         p = os.path.join(base, filename)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def find_disc(*candidates):
+    for p in candidates:
         if os.path.exists(p):
             return p
     return None
@@ -218,7 +232,131 @@ def main():
                     print('SKIP  teaminnocent_slot0 (missing state)')
                     skipped += 1
 
-        # 3-6. Other official PC-FX / PC-FXGA discs: boot past BIOS to title/menu
+        # 3. Battle Heat: anime intro FMV + ADPCM audio (KING reg 0x61 32-bit write regression)
+        if want('battleheat'):
+            disc = find_disc(
+                os.path.join(GAMES, 'BattleHeat', 'Battle Heat (Japan).cue'),
+                os.path.join(GAMES, 'Battle Heat (Japan).cue'),
+                os.path.join(ROOT, 'BattleHeat', 'Battle Heat (Japan).cue'),
+            )
+            if not disc:
+                print('SKIP  battleheat (missing Battle Heat (Japan).cue)')
+                skipped += 1
+            else:
+                ran += 1
+                fifo = os.path.join(tmp, 'battleheat.y4m')
+                wav = os.path.join(tmp, 'battleheat.wav')
+                os.mkfifo(fifo)
+                env = os.environ.copy()
+                env['PCFX_RAINBOW_STATS'] = '1'
+                proc = subprocess.Popen(
+                    [EMU, '--bios-dir', BIOS, '--save-dir', os.path.join(tmp, 'battleheat'),
+                     '--pcfx', '--frames', '2600', '--y4m', fifo, '--wav', wav, disc],
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                strip_glitches = 0
+                frames_seen = 0
+                with open(fifo, 'rb') as fp:
+                    hdr = fp.readline().decode('ascii')
+                    w = int([t[1:] for t in hdr.split() if t.startswith('W')][0])
+                    h = int([t[1:] for t in hdr.split() if t.startswith('H')][0])
+                    fsz = w * h
+                    while fp.readline():
+                        y = fp.read(fsz)
+                        fp.read(fsz * 2)
+                        if len(y) < fsz:
+                            break
+                        if frames_seen >= 1550:
+                            max_spike = 0.0
+                            for row in range(58, 187, 16):
+                                rm2 = y[(row - 2) * w:(row - 2) * w + 256]
+                                rm1 = y[(row - 1) * w:(row - 1) * w + 256]
+                                r0 = y[row * w:row * w + 256]
+                                rp1 = y[(row + 1) * w:(row + 1) * w + 256]
+                                d_seam = sum(abs(a - b) for a, b in zip(rm1, r0)) / 256.0
+                                d_prev = sum(abs(a - b) for a, b in zip(rm2, rm1)) / 256.0
+                                d_next = sum(abs(a - b) for a, b in zip(r0, rp1)) / 256.0
+                                sp = d_seam - max(d_prev, d_next)
+                                if sp > max_spike:
+                                    max_spike = sp
+                            if max_spike > 20.0:
+                                strip_glitches += 1
+                        frames_seen += 1
+                err = proc.stderr.read().decode('utf-8', errors='replace')
+                proc.wait(timeout=600)
+                underflows = 0 if 'decoder-underflows=0 ' in err else 1
+                sil_frames = loud_frames = 0
+                with wave.open(wav, 'rb') as wf:
+                    sr = wf.getframerate()
+                    nch = wf.getnchannels()
+                    spf = int(round(sr / 60.0))
+                    wf.setpos(1650 * spf)
+                    for _ in range(1650, 2600):
+                        raw = wf.readframes(spf)
+                        if len(raw) < spf * nch * 2:
+                            break
+                        s = struct.unpack('<%dh' % (len(raw) // 2), raw)
+                        rms = math.sqrt(sum(v * v for v in s) / len(s))
+                        if rms < 5.0:
+                            sil_frames += 1
+                        elif rms > 5500.0:
+                            loud_frames += 1
+                ok = (proc.returncode == 0 and frames_seen == 2600 and
+                      strip_glitches == 0 and underflows == 0 and
+                      sil_frames == 0 and loud_frames == 0)
+                check('battleheat intro FMV+ADPCM',
+                      'rc=%d glitches=%d underflow=%d sil=%d loud=%d' % (
+                          proc.returncode, strip_glitches, underflows, sil_frames, loud_frames),
+                      ok)
+
+        # 4. AnimeFreak FX Vol. 6: SCSI reset recovery + intro FMV playback + title screen
+        if want('animefreak'):
+            disc = find_disc(
+                os.path.join(GAMES, 'ANIMEFREAK', 'AnimeFreak FX Vol. 6 (Japan) (Disc 1).cue'),
+                os.path.join(GAMES, 'AnimeFreak FX Vol. 6 (Japan) (Disc 1).cue'),
+                os.path.join(ROOT, 'ANIMEFREAK', 'AnimeFreak FX Vol. 6 (Japan) (Disc 1).cue'),
+            )
+            if not disc:
+                print('SKIP  animefreak (missing AnimeFreak FX Vol. 6 (Japan) (Disc 1).cue)')
+                skipped += 1
+            else:
+                ran += 1
+                fifo = os.path.join(tmp, 'animefreak.y4m')
+                png = os.path.join(tmp, 'animefreak.png')
+                os.mkfifo(fifo)
+                env = os.environ.copy()
+                env['PCFXEMU_CD_TRACE'] = '1'
+                proc = subprocess.Popen(
+                    [EMU, '--bios-dir', BIOS, '--save-dir', os.path.join(tmp, 'animefreak'),
+                     '--pcfx', '--frames', '3400', '--y4m', fifo, '--screenshot', png, disc],
+                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                lumas = []
+                with open(fifo, 'rb') as fp:
+                    hdr = fp.readline().decode('ascii')
+                    w = int([t[1:] for t in hdr.split() if t.startswith('W')][0])
+                    h = int([t[1:] for t in hdr.split() if t.startswith('H')][0])
+                    fsz = w * h
+                    while fp.readline():
+                        y = fp.read(fsz)
+                        fp.read(fsz * 2)
+                        if len(y) < fsz:
+                            break
+                        lumas.append(sum(y) / fsz)
+                err = proc.stderr.read().decode('utf-8', errors='replace')
+                proc.wait(timeout=600)
+                eov_count = err.count('END OF VOLUME')
+                intro = lumas[1200:2600]
+                peak = max(intro) if intro else 0.0
+                span = (peak - min(intro)) if intro else 0.0
+                dark, white, uniq = png_stats(png)
+                ok = (proc.returncode == 0 and eov_count == 0 and
+                      peak > 35.0 and span > 15.0 and
+                      dark < 0.85 and white < 0.30 and uniq >= 40)
+                check('animefreak intro+title (f3400)',
+                      'rc=%d eov=%d peak=%.1f span=%.1f dark=%.3f uniq=%d' % (
+                          proc.returncode, eov_count, peak, span, dark, uniq),
+                      ok)
+
+        # 5-8. Other official PC-FX / PC-FXGA discs: boot past BIOS to title/menu
         boot_cases = [
             ('miraculum', 'Miraculum - The Last Revelation (Japan).cue',
              ['--pcfx'], 3400, 0.50, 0.30, 50),
