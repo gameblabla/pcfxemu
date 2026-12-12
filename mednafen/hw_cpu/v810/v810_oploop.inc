@@ -991,7 +991,10 @@
 
             ADDCLOCK(1);
 	    Halted = HALT_HALT;
-            //printf("Untested opcode: HALT\n");
+	    /* Stop here, not at the next event: the V810 manual (HALT, "Supplement") stores the instruction after HALT in EIPC when the
+	     * interrupt that ends the halt is accepted, so nothing after HALT runs before it. Upstream Mednafen ran on until the next
+	     * scheduled event (a timer read right after HALT came back 9 clk later; FE_game hwtest4 page 1 c, HALT row). */
+	    CHECK_HALTED();
 	END_OP();
 
 	BEGIN_OP(TRAP);
