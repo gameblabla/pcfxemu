@@ -1556,21 +1556,55 @@ static void RedoKINGIRQCheck(void)
  PCFXIRQ_Assert(PCFXIRQ_SOURCE_KING, asserted);
 }
 
+static inline bool SCSI_PhaseMatch(void)
+{
+ return SCSICD_GetIO() == ((king->Reg03 >> 0) & 1) &&
+        SCSICD_GetCD() == ((king->Reg03 >> 1) & 1) &&
+        SCSICD_GetMSG() == ((king->Reg03 >> 2) & 1);
+}
+
+static inline void SCSI_CheckPhaseMismatchIRQ(void)
+{
+ if((king->Reg02 & 0x2) && SCSICD_GetREQ() && !SCSI_PhaseMatch())
+ {
+  KINGDBG("Phase mismatch interrupt asserted.\n");
+  king->CDInterrupt = TRUE;
+  RedoKINGIRQCheck();
+ }
+}
+
+extern bool SCSICD_LegacyBehaviour(void);
+
+static inline void SCSI_UpdateDB(void)
+{
+ /* HuC6272 C6272_1 §2.3.5 / C6272_2 §3.3:
+  * Initiator drives the SCSI data bus only when REG 0x01 bit 0 (ASSERT DATA BUS) is 1,
+  * RST (bit 7) is 0, and target is not driving the bus (I/O == 0).
+  * When BSY == 1 (active phase), KING also gates the data lines on C/D and MSG phase match
+  * with REG 0x03 (measured on real hardware, DIAG4). During selection (BSY == 0), REG 0x03
+  * does not gate the ID bits. */
+ if(!(king->Reg01 & 0x01) || (king->Reg01 & 0x80) || SCSICD_GetIO())
+ {
+  SCSICD_SetDB(0);
+ }
+ else if(!SCSICD_LegacyBehaviour() && SCSICD_GetBSY() &&
+         (SCSICD_GetCD()  != ((king->Reg03 >> 1) & 1) ||
+          SCSICD_GetMSG() != ((king->Reg03 >> 2) & 1)))
+ {
+  SCSICD_SetDB(0);
+ }
+ else
+ {
+  SCSICD_SetDB(king->Reg00);
+ }
+}
+
 void KING_CDIRQ(int type)
 {
  if(type == SCSICD_IRQ_MAGICAL_REQ)
  {
-  if(king->Reg02 & 0x2)
-  {
-   if(SCSICD_GetIO() != ((king->Reg03 >> 0) & 1) ||
-      SCSICD_GetCD() != ((king->Reg03 >> 1) & 1) ||
-      SCSICD_GetMSG() != ((king->Reg03 >> 2) & 1))
-   {
-     KINGDBG("Phase mismatch interrupt asserted.\n");
-     king->CDInterrupt = TRUE;
-     RedoKINGIRQCheck();
-   }
-  }
+  SCSI_UpdateDB();
+  SCSI_CheckPhaseMismatchIRQ();
  }
 }
 
@@ -1693,9 +1727,8 @@ static inline int32 CalcNextEvent(int32 next_event)
 
 static int32 CalcNextExternalEvent(int32 next_event)
 {
- // 100 = Hack to make the emulator go faster during CD DMA transfers.
  if(king->dma_cycle_counter < next_event)
-  next_event = 100;	//king->dma_cycle_counter;
+  next_event = (king->dma_cycle_counter > 0) ? king->dma_cycle_counter : 1;
 
  if(scsicd_ne < next_event)
   next_event = scsicd_ne;
@@ -2380,7 +2413,16 @@ v810_timestamp_t MDFN_FASTCALL KING_Update(const v810_timestamp_t timestamp)
    king->dma_cycle_counter += KING_MAGIC_INTERVAL;
    if(king->dma_receive_active)
    {
-    if(!SCSICD_GetCD() && SCSICD_GetIO())
+    /* C6272_1 §2.3.5(6) & C6272_2 §3.3.4(B): SED=1 forces -ACK negated for sequential DMA. */
+    if(king->Reg02 & 0x01)
+    {
+     if(SCSICD_GetACK())
+     {
+      SCSICD_SetACK(FALSE);
+      scsicd_ne = SCSICD_Run(running_timestamp);
+     }
+    }
+    else if(SCSI_PhaseMatch() && SCSICD_GetIO())
     {    
      if(SCSICD_GetREQ() && !SCSICD_GetACK())
      {
@@ -2447,14 +2489,15 @@ v810_timestamp_t MDFN_FASTCALL KING_Update(const v810_timestamp_t timestamp)
    }
    else if(king->dma_send_active)
    {
-    if(!SCSICD_GetIO())
+    if(SCSI_PhaseMatch() && !SCSICD_GetIO())
     {
      if(SCSICD_GetREQ() && !SCSICD_GetACK())
      {
       if(!king->DRQ)
       {
        //KINGDBG("Did write: %02x\n", king->data_cache);
-       SCSICD_SetDB(king->data_cache);
+       king->Reg00 = king->data_cache;
+       SCSI_UpdateDB();
        SCSICD_SetACK(TRUE);
        scsicd_ne = SCSICD_Run(running_timestamp);
        king->DRQ = TRUE;
@@ -2705,23 +2748,27 @@ static uint16 KING_Read16_impl(const v810_timestamp_t timestamp, uint32 A)
 			break;
 
 		case 0x00:
-			ret = SCSICD_GetDB();
-			/* CPU-PIO SCSI read failure model: the CPU reading the SCSI
-			 * data register directly, while in DATA_IN and no KING real-DMA
-			 * is active, IS the structural signature of a CPU-PIO transfer
-			 * (the real-DMA pump drains the FIFO through its own hardware
-			 * handshake and never touches this register).  Latch it; a
-			 * sector boundary in scsicd.c's RunCDRead() checks the latch
-			 * and a hot timer IRQ to decide whether to fail the *next*
-			 * sector of this transfer.  See KING_PIOTransferShouldFail()
-			 * and docs/king-pio-read-erratum.md. */
-			if(!king->dma_receive_active &&
-			   SCSICD_GetIO() && !SCSICD_GetCD() && !SCSICD_GetMSG())
+			if(!msh)
 			{
+			 SCSI_UpdateDB();
+			 ret = SCSICD_GetDB();
+			 /* CPU-PIO SCSI read failure model: the CPU reading the SCSI
+			  * data register directly, while in DATA_IN and no KING real-DMA
+			  * is active, IS the structural signature of a CPU-PIO transfer
+			  * (the real-DMA pump drains the FIFO through its own hardware
+			  * handshake and never touches this register).  Latch it; a
+			  * sector boundary in scsicd.c's RunCDRead() checks the latch
+			  * and a hot timer IRQ to decide whether to fail the *next*
+			  * sector of this transfer.  See KING_PIOTransferShouldFail()
+			  * and docs/king-pio-read-erratum.md. */
+			 if(!king->dma_receive_active &&
+			    SCSICD_GetIO() && !SCSICD_GetCD() && !SCSICD_GetMSG())
+			 {
 				if(!king->PIOReadSeen)
 					CDXFERDBG("CPU-PIO data read detected (transfer method latched) timer_hot=%d\n",
 					          (int)king_pio_timer_irq_hot());
 				king->PIOReadSeen = TRUE;
+			 }
 			}
 			break;
 
@@ -2751,21 +2798,20 @@ static uint16 KING_Read16_impl(const v810_timestamp_t timestamp, uint32 A)
 			break;
 
 		case 0x05:
-			if(king->Reg01 & 0x80)
-                        {
-			 ret = 0x00;
-		         break;
-			}
-
 		        if(msh)
 			{
+			 if(king->Reg01 & 0x80)
+			 {
+			  ret = 0x00;
+			  break;
+			 }
 			 ret = king->data_cache;
 			 //printf("Fooball: %02x\n", ret);
-			 if(king->dma_receive_active)
+			 if(king->dma_receive_active && !(king->Reg02 & 0x01))
 			 {
 			  king->DRQ = FALSE;
-     			  SCSICD_SetACK(TRUE);
-     			  scsicd_ne = 1;
+      			  SCSICD_SetACK(TRUE);
+      			  scsicd_ne = 1;
 			 }
 			}
 			else
@@ -2773,15 +2819,13 @@ static uint16 KING_Read16_impl(const v810_timestamp_t timestamp, uint32 A)
 			 ret |= SCSICD_GetACK() ? 0x01 : 0x00;
 			 ret |= SCSICD_GetATN() ? 0x02 : 0x00;
 
-			 if(king->dma_receive_active || king->dma_send_active)
+			 if(!(king->Reg01 & 0x80) && (king->dma_receive_active || king->dma_send_active))
 			  if(king->DRQ)
  			   ret |= 0x40;
 			
 			 ret |= king->CDInterrupt ? 0x10 : 0x00;
 
-                         if(SCSICD_GetIO() == ((king->Reg03 >> 0) & 1) && 
-			    SCSICD_GetCD() == ((king->Reg03 >> 1) & 1) && 
-			    SCSICD_GetMSG() == ((king->Reg03 >> 2) & 1))
+                         if(SCSI_PhaseMatch())
                          {
                	          ret |= 0x8;	// Phase match
                          }
@@ -2789,16 +2833,22 @@ static uint16 KING_Read16_impl(const v810_timestamp_t timestamp, uint32 A)
 			break;
 
 		case 0x06: // SCSI Input Data Register, same value returned as reading D16-D23 of register 0x05?
-			KINGDBG("Input data for...?\n");
-			ret = king->data_cache;
+			if(!msh)
+			{
+			 KINGDBG("Input data for...?\n");
+			 ret = king->data_cache;
+			}
 			break;
 
 		case 0x07: 
-			// SCSI IRQ acknowledge/reset
-			KINGDBG("SCSI IRQ acknowledge\n");
-			king->CDInterrupt = FALSE;
-                        RedoKINGIRQCheck();
-			ret = 0xFF;
+			if(!msh)
+			{
+			 // SCSI IRQ acknowledge/reset
+			 KINGDBG("SCSI IRQ acknowledge\n");
+			 king->CDInterrupt = FALSE;
+                         RedoKINGIRQCheck();
+			 ret = 0xFF;
+			}
 			break;
 
 		case 0x08: 	// Sub-channel data
@@ -2890,22 +2940,10 @@ void KING_Write8(const v810_timestamp_t timestamp, uint32 A, uint8 V)
  KING_Write16(timestamp, A & 0x706, V << ((A & 1) ? 8 : 0));
 }
 
-extern bool SCSICD_LegacyBehaviour(void);
-
 static inline void SCSI_Reg0_Write(uint8 V, bool delay_run)
 {
  king->Reg00 = V;
- /* The KING does not drive the SCSI data lines while the target-command register (reg 3) disagrees
-  * with the bus phase (the phase-match condition used for the DMA paths above): the target then reads
-  * an undriven bus, i.e. 0.  Measured on real hardware (DIAG4): a MODE SELECT sent with reg 3 left at
-  * COMMAND during DATA OUT reached the drive as an invalid list (PF=1) / an all-zero list (PF=0).
-  * Initiator-driven phases only (the target is not sending: IO=0). */
- if(!SCSICD_LegacyBehaviour() && !SCSICD_GetIO() &&
-    (SCSICD_GetCD()  != ((king->Reg03 >> 1) & 1) ||
-     SCSICD_GetMSG() != ((king->Reg03 >> 2) & 1)))
-  SCSICD_SetDB(0);
- else
-  SCSICD_SetDB(V);
+ SCSI_UpdateDB();
 
  KINGDBG("WriteDB: %02x\n", V);
 
@@ -2918,35 +2956,14 @@ static inline void SCSI_Reg0_Write(uint8 V, bool delay_run)
 static inline void SCSI_Reg2_Write(uint8 V, bool delay_run)
 {
  KINGDBG("SCSI Mode: %04x\n", V);
+ V &= 0x03;
 
- /* SCSI Mode Register
-                               D0 = SED:  When using with sequential DMA mode, you use.
-                                          (It sets the normal DMA mode time to "0".)
-                                        Sequential DMA, the number of transfer data bytes which are set to the SCSI device (m) HuC6272 (REG.A) the number
-                                        of transfer bytes (n) it sets more largely, abbreviates the status message command phase after the n byte
-                                        transferring and being something which makes the transfer after the n + 1 byte possible, it is possible to
-                                        increase the transfer performance from the slow SCSI device of CD-ROM and the like.
-                                        Sequential DMA cannot use with imitation DMA. When this bit is designated as 1, because -ACK the signal
-                                        mandatorily ネゲート it is done, other than the stipulated sequence please do not use.
-
-                               D1 = DMA Mode:
-                                        When using the SCSI control section with normal DMA mode, "1" is set.
-                           */
+ /* SCSI Mode Register:
+  * D0 = SED (Sequential DMA): forces -ACK negated while 1.
+  * D1 = DMA Mode.
+  * Real hardware (DIAG9 K14, 2026-11-01): clearing DMA Mode does NOT clear king->CDInterrupt. */
  if(!(V & 0x2) && (king->Reg02 & 0x2))
  {
-
-  { // HACK(probably).  Real hardware (DIAG9 K14, 2026-11-01): after the player turned DMA mode off the SCSI interrupt
-    // latch (KING SR bit 14) was STILL set and the KING IRQ line stayed asserted for minutes.  Default now follows the
-    // hardware; PCFXEMU_KING_SCSIIRQ_CLEAR_ON_MODE=1 restores the old clearing.
-    static int clr = -1;
-    if(clr < 0) { const char *e = getenv("PCFXEMU_KING_SCSIIRQ_CLEAR_ON_MODE"); clr = (e && *e == '1') ? 1 : 0; }
-    if(clr)
-    {
-     king->CDInterrupt = FALSE;
-     RedoKINGIRQCheck();
-    }
-  }
-
   SCSICD_SetACK(0);
 
   if(!delay_run)
@@ -2962,13 +2979,23 @@ static inline void SCSI_Reg2_Write(uint8 V, bool delay_run)
   CDXFERDBG("reg2 DMA-mode 1->0: pump disarmed, DRQ cleared\n");
  }
 
+ if(V & 0x01)
+ {
+  SCSICD_SetACK(0);
+  if(!delay_run)
+   scsicd_ne = 1;
+ }
+
  king->Reg02 = V;
+ SCSI_CheckPhaseMismatchIRQ();
 }
 
 static inline void SCSI_Reg3_Write(uint8 V, bool delay_run)
 {
  KINGDBG("Set phase match SCSI bus bits: IO: %d, CD: %d, MSG: %d\n", (int)(bool)(V & 1), (int)(bool)(V & 2), (int)(bool)(V & 4));
  king->Reg03 = V & 0x7;
+ SCSI_UpdateDB();
+ SCSI_CheckPhaseMismatchIRQ();
 
  if(!delay_run)
  {
@@ -3657,20 +3684,21 @@ void KING_Write16(const v810_timestamp_t timestamp, uint32 A, uint16 V)
 			      king->PIOBusWedged = FALSE;  /* ...and unpoisons the wedged bus -- the one
 			                                    * recovery probe 027 proved works on hardware */
 
-			      //king->CDInterrupt = true;
-			      //RedoKINGIRQCheck();
-			      //puts("KING RST IRQ");
+			      king->CDInterrupt = TRUE;
+			      RedoKINGIRQCheck();
 			     }
 
 			     king->Reg01 = V & 0x80; // Only this bit remains...how lonely.
+			     SCSI_UpdateDB();
 			    }
 			    else
 			    {
 			     king->Reg01 = V & (1 | 2 | 4 | 0x10 | 0x80);
 
+			     SCSI_UpdateDB();
 			     SCSICD_SetATN(V & 2);
 			     SCSICD_SetSEL(V & 4);
-			     SCSICD_SetACK(V & 0x10);
+			     SCSICD_SetACK((king->Reg02 & 0x01) ? FALSE : (bool)(V & 0x10));
 			    }
                             SCSICD_SetRST(V & 0x80);
 			    scsicd_ne = 1;
@@ -3701,11 +3729,13 @@ void KING_Write16(const v810_timestamp_t timestamp, uint32 A, uint16 V)
 			   if(!msh)	// Start DMA target receive
 			   {
                             KINGDBG("DMA target receive: %04x, %d\n", V, msh);
-                            king->dma_receive_active = FALSE;
-                            king->dma_send_active = TRUE;
-			    king->DRQ = TRUE;
-			    //StartKingMagic();
-			    king->dma_cycle_counter = KING_MAGIC_INTERVAL;
+                            if(king->Reg02 & 0x2)
+                            {
+                             king->dma_receive_active = FALSE;
+                             king->dma_send_active = TRUE;
+                             king->DRQ = TRUE;
+                             king->dma_cycle_counter = KING_MAGIC_INTERVAL;
+                            }
 			   }
 			   else
 			   {
@@ -3765,7 +3795,7 @@ void KING_Write16(const v810_timestamp_t timestamp, uint32 A, uint16 V)
 			   king->DMARetirePending = FALSE;
 			   break;
 		case 0x0B: REGSETHW(king->DMAStatus, V, msh);
-			   king->DMAStatus &= 0x3;
+			   king->DMAStatus &= 0x83;
 			   king->DMAInterrupt = 0;
 			   RedoKINGIRQCheck();
 

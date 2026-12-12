@@ -77,6 +77,8 @@ static PCFXReadMode PCFXMode;
  * it is also what READ CAPACITY / MODE SENSE report (and what old savestates
  * stored). */
 static uint16 PCFXSectorBytes = 2048;
+static uint16 PCFXCustomOffset;		/* Page 28h custom sector offset (0..2352) */
+static uint16 PCFXCustomLength;		/* Page 28h custom transfer length (0..2352) */
 static bool PCFXLegacyCD;	/* PCFXEMU_CD_LEGACY=1 */
 bool SCSICD_LegacyBehaviour(void) { return PCFXLegacyCD; }
 static bool PCFXCDTrace;	/* PCFXEMU_CD_TRACE=1 */
@@ -89,6 +91,8 @@ static bool PCFXScsi2Valid(unsigned density, unsigned len)
 		return len == 2048 || len == 2336 || len == 2340;
 	if(density == 0x81)
 		return len == 2048 || len == 2056 || len == 2324 || len == 2332 || len == 2336 || len == 2340;
+	if(density == 0x82)
+		return len == 2352;
 	return false;
 }
 
@@ -109,6 +113,7 @@ static bool PCFXModeView(const PCFXReadMode *m, unsigned *offset, unsigned *leng
 			case 2048: *offset = (m->density == 0x81) ? 24 : 16; break;
 			case 2324: *offset = 24; break;
 			case 2340: *offset = 12; break;
+			case 2352: *offset = 0;  break;
 			default:   *offset = 16; break;	/* 2056, 2332, 2336 */
 		}
 		return true;
@@ -120,15 +125,15 @@ static bool PCFXModeView(const PCFXReadMode *m, unsigned *offset, unsigned *leng
 		case 1:
 			if(!m->xa)
 			{
-				*offset = 16; *length = 2048;	/* Mode 1 and Mode 2 are not told apart */
+				*offset = 16; *length = 2048;	/* default / Mode 1; EJ=01 dynamically switches Mode 2 -> 2336 per-sector */
 			}
 			else if(m->sh)
 			{
-				*offset = 24; *length = 2048;	/* subheader skipped: Form 1 user data */
+				*offset = 24; *length = 2048;	/* subheader skipped: Form 1 user data (EJ=01 switches Form 2 -> 2324) */
 			}
 			else
 			{
-				*offset = 16; *length = 2056;	/* subheader + Form 1 user data */
+				*offset = 16; *length = 2056;	/* subheader + Form 1 user data (EJ=01 switches Form 2 -> 2332) */
 			}
 			return true;
 		case 2:
@@ -138,6 +143,38 @@ static bool PCFXModeView(const PCFXReadMode *m, unsigned *offset, unsigned *leng
 			*offset = 12; *length = 2340;
 			return true;
 	}
+}
+
+/* Per-sector window calculation (firmware $5DF8-$5E7D): handles Page 28h custom offset/length
+ * and PF=0 EJ=01 dynamic Mode 1/Mode 2 & XA Form 1/Form 2 sizing. */
+static bool PCFXSectorView(const PCFXReadMode *m, const uint8 *raw, unsigned *offset, unsigned *length)
+{
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && PCFXCustomLength > 0)
+	{
+		*offset = PCFXCustomOffset;
+		*length = PCFXCustomLength;
+		return true;
+	}
+	if(!m->scsi2 && (m->ej & 3) == 1 && raw)
+	{
+		if(m->xa)
+		{
+			const bool form2 = (raw[15] == 2) && ((raw[18] & 0x20) != 0);
+			if(form2)
+			{
+				*offset = m->sh ? 24 : 16;
+				*length = m->sh ? 2324 : 2332;
+				return true;
+			}
+		}
+		else if(raw[15] == 2)
+		{
+			*offset = 16;
+			*length = 2336;
+			return true;
+		}
+	}
+	return PCFXModeView(m, offset, length);
 }
 
 static bool PCFXModeIsXA(const PCFXReadMode *m)
@@ -159,12 +196,15 @@ static void PCFXModeDefaults(uint8 disc_type)
 {
 	memset(&PCFXMode, 0, sizeof(PCFXMode));
 	PCFXMode.retry = 15;
-	if(disc_type == 0x20)
+	/* Firmware $4122-$412C, $4153-$415D: both CD-ROM XA (20h) and CD-i (10h) select XA defaults. */
+	if(disc_type == 0x20 || disc_type == 0x10)
 	{
 		PCFXMode.xa = 1;
 		PCFXMode.sh = 1;
 		PCFXMode.ej = 1;
 	}
+	PCFXCustomOffset = 0;
+	PCFXCustomLength = 0;
 	PCFXModeRefresh();
 }
 
@@ -213,6 +253,8 @@ typedef struct
 
 	// Pending error codes
 	uint8 key_pending, asc_pending, ascq_pending, fru_pending;
+	bool sense_valid;
+	uint32 sense_info;
 
 	uint8 command_buffer[256];
 	uint8 command_buffer_pos;
@@ -248,6 +290,8 @@ enum
 	PLAYMODE_NORMAL,
 	PLAYMODE_INTERRUPT,
 	PLAYMODE_LOOP,
+	PLAYMODE_MONO_LEFT,
+	PLAYMODE_MONO_RIGHT,
 };
 
 typedef struct
@@ -261,10 +305,12 @@ typedef struct
  int16 CDDASectorBuffer[1176];
  uint32 CDDAReadPos;
 
- int8 CDDAStatus;
- uint8 ScanMode;
- int32 CDDADiv;
- int CDDATimeDiv;
+	int8 CDDAStatus;
+	uint8 ScanMode;
+	uint8 PauseType;	/* 1 = Still (DAh/4Bh), 2 = Pause (D8h) */
+	bool AudioCompleted;	/* 42h reports 0x13 once after play completes, then 0x15 */
+	int32 CDDADiv;
+	int CDDATimeDiv;
 
 	int16 sr[2];
 
@@ -275,16 +321,34 @@ typedef struct
 	float DeemphState[2][2];
 } cdda_t;
 
+extern scsicd_t cd;
+
 void MakeSense(uint8 * target, uint8 key, uint8 asc, uint8 ascq, uint8 fru)
 {
 	memset(target, 0, 18);
 
-	target[0] = 0x70;		// Current errors and sense data is not SCSI compliant
-	target[2] = key;
-	target[7] = 0x0A;
-	target[12] = asc;		// Additional Sense Code
-	target[13] = ascq;		// Additional Sense Code Qualifier
-	target[14] = fru;		// Field Replaceable Unit code
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		target[0] = cd.sense_valid ? 0xF0 : 0x70;
+		target[2] = key;
+		if(cd.sense_valid)
+			MDFN_en32msb(&target[3], cd.sense_info);
+		target[7] = 0x0A;
+		target[8] = 0x10;		// DeviceID (2) << 3
+		target[9] = asc;		// NEC sub-error code mirror
+		target[12] = asc;		// Additional Sense Code
+		target[13] = 0x00;		// Firmware always zeroes ASCQ & FRU ($4304-$430A)
+		target[14] = 0x00;
+	}
+	else
+	{
+		target[0] = 0x70;		// Current errors and sense data is not SCSI compliant
+		target[2] = key;
+		target[7] = 0x0A;
+		target[12] = asc;		// Additional Sense Code
+		target[13] = ascq;		// Additional Sense Code Qualifier
+		target[14] = fru;		// Field Replaceable Unit code
+	}
 }
 
 static void InitModePages(void);
@@ -341,6 +405,23 @@ static int64 PCFXRATime;		/* ... when the drive started reading it, ... */
 static bool PCFXRAValid;		/* ... and whether it is still reading ahead */
 static int32 PCFXBufferedLeft;		/* sectors of the current read served from the buffer */
 static bool PCFXEccStalled;
+static uint8 PCFXDriveBuf[256 * 1024];	/* 256 KB drive DRAM buffer (3Bh WRITE BUFFER / 3Ch READ BUFFER) */
+static bool PCFXWriteBufDone;		/* C4A2 bit 4: a 3Bh WRITE BUFFER has completed since reset */
+static uint32 PCFXBufTransferOffset;
+static uint32 PCFXBufTransferLeft;
+static bool PCFXBlockingAudioPlay;	/* D9h mode 5 / Page 0Eh IMMED=0: hold STATUS until audio completes */
+static bool PCFXStopTimeSet;
+static int64 PCFXStopTimeClocks;
+static uint8 PCFXModePage29Val;		/* cached Page 29h value (0=256KB, 1=128KB, 2=disabled) */
+static uint8 PCFXInitiatorID;		/* C4CBh: initiator ID from selection (0..7), or 2 (own ID) if undefined */
+static bool PCFXAudioPlayImmed;		/* Page 0Eh byte 0 bit 2 (IMMED) */
+static unsigned int PCFXMsgOutResumePhase;
+static uint8 PCFXMsgOutByte;
+static bool PCFXMsgOutGotByte;
+static bool PCFXMsgInRejectResume;
+static bool PCFXCmdWaitingForExec;
+static int32 PCFXSubcodeAcc;
+static int PCFXSubcodePos;
 
 /* ---- EXPERIMENTAL (on by default): timing fitted to the FE_game KRAM lab, page 6 (2026-11-29: five photos and a video of a console reading 64 KB from
  * LBA 0 five ways, again and again; pcfxemu docs/FE_LAB_HW_FIT.md):
@@ -383,6 +464,11 @@ static bool PCFXEccStalled;
 #define PCFX_STATUS_REQ_MIN_NS        1110000
 #define PCFX_STATUS_REQ_MAX_NS        3185000
 #define PCFX_STATUS_PHASE_TO_REQ_NS     70000
+#define PCFX_MSG_IN_PHASE_TO_REQ_NS     70000
+#define PCFX_CMD_FIRST_REQ_NS           41500
+#define PCFX_CMD_INTER_BYTE_NS         135000
+#define PCFX_DATA_IN_FIRST_DMA_NS       56000
+#define PCFX_DATA_IN_FIRST_PIO_NS       76800
 /* Measured on real PC-FX with hardware timer tnow() (FE_game hwtest4 Page 8 (c), 2026-12-12;
  * DSLogic boot capture: 140..157 us): BSY remains asserted 149..166 us (avg 151 us) after
  * MESSAGE IN ACK falls before BUS FREE.  Selecting during this window without waiting for
@@ -403,9 +489,14 @@ static int32 PCFXStatusReqClocks(void)
 	PCFXStatusReqSeed = PCFXStatusReqSeed * 1664525u + 1013904223u;
 	return (int32)((int64)System_Clock * (lo + (int64)((PCFXStatusReqSeed >> 8) % (uint32)(hi - lo + 1))) / 1000000000);
 }
+static int32 PCFXNSToClocks(int64 ns)
+{
+	if(ns <= 0) return 0;
+	return (int32)((int64)System_Clock * ns / 1000000000);
+}
 static int32 PCFXStatusPhaseToReqClocks(int32 total_clocks)
 {
-	const int32 setup = (int32)((int64)System_Clock * PCFX_STATUS_PHASE_TO_REQ_NS / 1000000000);
+	const int32 setup = PCFXNSToClocks(PCFX_STATUS_PHASE_TO_REQ_NS);
 	return total_clocks < setup ? total_clocks : setup;
 }
 static int32 PCFXBsyFreeClocks(void)
@@ -444,7 +535,13 @@ static int32 PCFXReqDelayClocks(uint8 op)
  * TEST UNIT READY and the other commands keep their firmware latency (media-independent). */
 #define PCFX_READAHEAD_PRESSED   120
 static inline bool PCFX_CDR(void) { return PCFX_GetCDMedia() == PCFX_CD_MEDIA_CDR; }
-static inline int64 PCFX_ReadAheadSectors(void) { return PCFX_CDR() ? PCFX_READAHEAD : PCFX_READAHEAD_PRESSED; }
+static inline int64 PCFX_ReadAheadSectors(void)
+{
+	if(PCFXModePage29Val == 2)
+		return 0;
+	const int64 base = PCFX_CDR() ? PCFX_READAHEAD : PCFX_READAHEAD_PRESSED;
+	return (PCFXModePage29Val == 1) ? (base / 2) : base;
+}
 #define PCFX_BUFFER_SECTOR_DIV   4
 /* Pressed-disc firmware command latency: FE_game hwtest4 Page 8 (c) (console 2026-12-12, pressed Blue Breaker):
  * TUR 13 ms, 1E 11 ms, 1A 11 ms, 25 13 ms, D9 9..11 ms, DA 9 ms (~11 ms = 0.66 fields).
@@ -492,6 +589,8 @@ static int64 PCFXSpinDownClocks(void)
 	const char *e = getenv("PCFXEMU_CD_SPINDOWN_MS");
 	if(e && e[0])
 		return PCFX_MSToClocks((float)atof(e));
+	if(PCFXStopTimeSet)
+		return PCFXStopTimeClocks ? PCFXStopTimeClocks : ((int64)1 << 50);
 	return PCFX_MSToClocks(PCFX_CDR() ? PCFX_SPINDOWN_MS_CDR : PCFX_SPINDOWN_MS_PRESSED);
 }
 
@@ -642,7 +741,25 @@ static void VirtualReset(void)
 		PCFXBsyHoldTimer = -1;
 		PCFXRAValid = false;
 		PCFXBufferedLeft = 0;
+		PCFXWriteBufDone = false;
+		PCFXBufTransferOffset = 0;
+		PCFXBufTransferLeft = 0;
+		PCFXBlockingAudioPlay = false;
+		PCFXStopTimeSet = false;
+		PCFXStopTimeClocks = 0;
+		PCFXMsgOutResumePhase = PHASE_COMMAND;
+		PCFXMsgOutByte = 0;
+		PCFXMsgOutGotByte = false;
+		PCFXMsgInRejectResume = false;
+		PCFXCmdWaitingForExec = false;
+		PCFXSubcodeAcc = 0;
+		PCFXSubcodePos = 0;
+		PCFXInitiatorID = 7;
 	}
+	cdda.PauseType = 0;
+	cdda.AudioCompleted = false;
+	cd.sense_valid = false;
+	cd.sense_info = 0;
 	PCFXSeekTimer = 0;
 	PCFXAudioDelay = 0;
 	PCFXSeekTarget = 0;
@@ -701,7 +818,7 @@ void SCSICD_Power(scsicd_timestamp_t system_timestamp)
 
 void SCSICD_SetDB(uint8 data)
 {
-	cd_bus.DB = data;
+	cd_bus.DB_initiator = data;
 }
 
 void SCSICD_SetACK(bool set)
@@ -775,12 +892,14 @@ static void GenSubQFromSubPW(void)
 #define NSE_INVALID_COMMAND		0x20
 #define NSE_INVALID_ADDRESS		0x21
 #define NSE_INVALID_PARAMETER		0x22
+#define NSE_INVALID_CMD_SEQ		0x24		// INVALID COMMAND SEQUENCE
 #define NSE_UNIT_ATTENTION_RESET	0x29		// UNIT ATTENTION: power-on / bus reset
 #define NSE_INVALID_PARAMETER_LIST	0x2A		// MODE SELECT list refused (measured on real hardware, DIAG4 T2: K5 A2A)
 #define NSE_END_OF_VOLUME		0x25
 #define NSE_INVALID_REQUEST_IN_CDB	0x27
 #define NSE_DISC_CHANGED		0x28		// Used with SENSEKEY_UNIT_ATTENTION
 #define NSE_AUDIO_NOT_PLAYING		0x2C
+#define NSE_INITIATOR_ID_UNDEF		0x2F		// RESERVE/RELEASE with no initiator ID bit on SEL DB
 
 // ASC, ASCQ pair
 #define AP_UNRECOVERED_READ_ERROR	0x11, 0x00
@@ -795,10 +914,14 @@ static void ChangePhase(const unsigned int new_phase)
 	switch(new_phase)
 	{
 	  case PHASE_BUS_FREE:
+			cd_bus.DB = 0;
 			PCFXReqWait = -1;
 			PCFXStatusPhaseTimer = -1;
 			PCFXStatusReqPending = 0;
 			PCFXBsyHoldTimer = -1;
+			PCFXCmdWaitingForExec = false;
+			PCFXMsgInRejectResume = false;
+			PCFXMsgOutGotByte = false;
 			SetBSY(false);
 			SetMSG(false);
 			SetCD(false);
@@ -811,6 +934,14 @@ static void ChangePhase(const unsigned int new_phase)
 	  case PHASE_DATA_IN:		// Us to them
 			PCFXStatusPhaseTimer = -1;
 			PCFXStatusReqPending = 0;
+			if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+			{
+				const uint8 op = cd.command_buffer[0];
+				const bool is_dma = (op == 0x08 || op == 0x28 || op == 0xA8 || op == 0x3C);
+				PCFXReqWait = PCFXNSToClocks(is_dma ? PCFX_DATA_IN_FIRST_DMA_NS : PCFX_DATA_IN_FIRST_PIO_NS);
+			}
+			else
+				PCFXReqWait = -1;
 			SetBSY(true);
 				SetMSG(false);
 				SetCD(false);
@@ -820,6 +951,8 @@ static void ChangePhase(const unsigned int new_phase)
 			break;
 
 	  case PHASE_STATUS:		// Us to them
+			if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && PCFXReqWait < 0)
+				PCFXReqWait = PCFXNSToClocks(PCFX_STATUS_PHASE_TO_REQ_NS);
 			SetBSY(true);
 			SetMSG(false);
 			SetCD(true);
@@ -834,15 +967,24 @@ static void ChangePhase(const unsigned int new_phase)
 			break;
 
 	  case PHASE_MESSAGE_IN:	// Us to them
+			if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+				PCFXReqWait = PCFXNSToClocks(PCFX_MSG_IN_PHASE_TO_REQ_NS);
+			else
+				PCFXReqWait = -1;
 			SetBSY(true);
 			SetMSG(true);
 			SetCD(true);
 			SetIO(true);
-			SetREQ(true);
+			if(PCFXReqWait <= 0)
+			 SetREQ(true);
+			else
+			 SetREQ(false);
 			break;
 
 
 	  case PHASE_DATA_OUT:		// Them to us
+			cd_bus.DB = 0;
+			PCFXReqWait = -1;
 			SetBSY(true);
 				SetMSG(false);
 				SetCD(false);
@@ -851,17 +993,28 @@ static void ChangePhase(const unsigned int new_phase)
 			break;
 
 	  case PHASE_COMMAND:		// Them to us
+			cd_bus.DB = 0;
+			PCFXCmdWaitingForExec = false;
+			if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+				PCFXReqWait = PCFXNSToClocks(PCFX_CMD_FIRST_REQ_NS);
+			else
+				PCFXReqWait = -1;
 			SetBSY(true);
 				SetMSG(false);
 				SetCD(true);
 				SetIO(false);
-				SetREQ(true);
+			if(PCFXReqWait <= 0)
+			 SetREQ(true);
+			else
+			 SetREQ(false);
 			break;
 
 	  case PHASE_MESSAGE_OUT:	// Them to us
+			cd_bus.DB = 0;
 			PCFXReqWait = -1;
 			PCFXStatusPhaseTimer = -1;
 			PCFXStatusReqPending = 0;
+			PCFXMsgOutGotByte = false;
 			SetBSY(true);
 			SetMSG(true);
 			SetCD(true);
@@ -987,6 +1140,18 @@ static void SendStatusAndMessage(uint8 status, uint8 message)
 {
 	PCFXHasDelayedStatus = false;
 	if(PCFXCDTrace && status) fprintf(stderr, "[CD] f%lld status %02x\n", (long long)(monotonic_timestamp / 358995), status);
+	// Firmware $624D clears sense data to NO SENSE after every succeeding command (except 0Dh NOP and 03h REQUEST SENSE).
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD &&
+	   (status == STATUS_GOOD || status == STATUS_CONDITION_MET) &&
+	   cd.command_buffer[0] != 0x0D && cd.command_buffer[0] != 0x03)
+	{
+		cd.key_pending = 0;
+		cd.asc_pending = 0;
+		cd.ascq_pending = 0;
+		cd.fru_pending = 0;
+		cd.sense_valid = false;
+		cd.sense_info = 0;
+	}
 	// This should never ever happen, but that doesn't mean it won't. ;)
 	if(din->in_count == 0)  SCSI_FIFO_Flush(din);
 
@@ -1014,6 +1179,8 @@ void SCSICD_SetDisc(bool new_tray_open, CDIF *cdif, bool no_emu_side_effects)
 	Cur_CDIF = cdif;
 	PCFX_ClearSeekDelay();
 	pcfx_head_pos = 0;
+	PCFXRAValid = false;
+	PCFXBufferedLeft = 0;
 
 	// Closing the tray.
 	if(TrayOpen && !new_tray_open)
@@ -1131,12 +1298,20 @@ static bool PCFXEccWindowMode2(const uint8 *raw)
 
 	if(memcmp(raw, sync, 12) || raw[15] != 2)
 		return false;
-	if(!PCFXModeView(&PCFXMode, &off, &len) || (len != 2048 && len != 2056))
+	if(!PCFXSectorView(&PCFXMode, raw, &off, &len) || (len != 2048 && len != 2056))
 		return false;
 	/* A genuine XA Form 1 sector (valid EDC) is correctable and reads fine; Form 2 (no ECC) and formless
 	 * Mode 2 are what the drive cannot deliver through an error-correcting window (measured). */
 	return (raw[18] & 0x20) || !edc_check(raw, true);
 }
+
+static void PCFXSetSenseInfo(uint32 info)
+{
+	cd.sense_valid = true;
+	cd.sense_info = info;
+}
+
+static void PCFXIncECCErrorCount(void);
 
 static bool PCFXJudgeSector(const uint8 *raw, uint32 lba)
 {
@@ -1146,6 +1321,7 @@ static bool PCFXJudgeSector(const uint8 *raw, uint32 lba)
 	if(memcmp(raw, sync, 12))
 	{
 		PCFXCDTRACE("LBA %u: no sync pattern (audio, pregap silence or unwritten sector)", lba);
+		PCFXSetSenseInfo(lba);
 		CommandCCError(SENSEKEY_MEDIUM_ERROR, NSE_HEADER_READ_ERROR);
 		return false;
 	}
@@ -1155,6 +1331,7 @@ static bool PCFXJudgeSector(const uint8 *raw, uint32 lba)
 	{
 		PCFXCDTRACE("LBA %u: header %02x:%02x:%02x does not match address %02x:%02x:%02x", lba,
 		            raw[12], raw[13], raw[14], U8_to_BCD(m), U8_to_BCD(s2), U8_to_BCD(f));
+		PCFXSetSenseInfo(lba);
 		CommandCCError(SENSEKEY_MEDIUM_ERROR, NSE_HEADER_READ_ERROR);
 		return false;
 	}
@@ -1164,6 +1341,8 @@ static bool PCFXJudgeSector(const uint8 *raw, uint32 lba)
 		if(!edc_check(raw, false))
 		{
 			PCFXCDTRACE("LBA %u: Mode 1 EDC failure (uncorrectable)", lba);
+			PCFXIncECCErrorCount();
+			PCFXSetSenseInfo(lba);
 			CommandCCError(SENSEKEY_MEDIUM_ERROR, AP_LEC_UNCORRECTABLE_ERROR);
 			return false;
 		}
@@ -1177,6 +1356,7 @@ static bool PCFXJudgeSector(const uint8 *raw, uint32 lba)
 	else
 	{
 		PCFXCDTRACE("LBA %u: unknown data mode %02x", lba, raw[15]);
+		PCFXSetSenseInfo(lba);
 		CommandCCError(SENSEKEY_MEDIUM_ERROR, NSE_HEADER_READ_ERROR);
 		return false;
 	}
@@ -1190,6 +1370,16 @@ static void DoMODESELECT6(const uint8 *cdb)
 
 	PCFXCDTRACE("MODE SELECT(6) PF=%u list length=%u", PF, len);
 
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		/* Firmware $6921-$693E: cdb[2]==0, cdb[3]==0, cdb[5]==0, and cdb[1]==0x00 or 0x10. */
+		if(cdb[2] || cdb[3] || cdb[5] || (cdb[1] != 0x00 && cdb[1] != 0x10))
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+	}
+
 	/* Parameter list length 0: no DATA OUT phase, "all parameters take their
 	 * initial values" (NEC SCSICMD_E.txt, vendor-unique list defaults). */
 	if(!len)
@@ -1200,17 +1390,9 @@ static void DoMODESELECT6(const uint8 *cdb)
 		return;
 	}
 
-	/* PF=0: the vendor-unique list is exactly 10 bytes (NEC: "Byte 4 must be
-	 * set to 0Ah").  A real drive does not guess at other lengths. */
-	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && !PF && len != 10)
-	{
-		PCFXCDTRACE("  rejected: vendor-unique list must be 10 bytes, got %u", len);
-		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
-		return;
-	}
-
+	/* Firmware $6947: PF=0 with any non-zero cdb[4] transfers 10 bytes. */
 	cd.data_out_pos = 0;
-	cd.data_out_size = len;
+	cd.data_out_size = (WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && !PF) ? 10 : len;
 	ChangePhase(PHASE_DATA_OUT);
 }
 
@@ -1315,16 +1497,16 @@ static ModePage ModePages[NumModePages] =
    }
  },
 
- // Unknown
+ // Page 2Ah: cumulative 16-bit ECC error counter (default 00 00, firmware $41A5).
  { 0x2a,
    0x02,
    {
         { 0x00, 0x00, 0xFF },
-        { 0x11, 0x00, 0xFF },
+        { 0x00, 0x00, 0xFF },
    }
  },
 
- // CD-DA playback speed modifier
+ // CD-DA playback speed modifier (-10..+10)
  { 0x2B,
    0x01,
    {
@@ -1333,25 +1515,24 @@ static ModePage ModePages[NumModePages] =
  },
 
  // 0x0E goes last, for correct order of return data when page code == 0x3F
- // Real mask values are probably not right; some functionality not emulated yet.
- // CD-ROM audio control parameters
+ // CD-ROM audio control parameters (firmware $41B1: changeable mask 0x01 at param byte 1)
  { 0x0E,
    0x0E,
    {
         { 0x04, 0x04, 0x04 },   // Immed
+        { 0x00, 0x01, 0x01 },   // SOTC / reserved (firmware $41B1)
         { 0x00, 0x00, 0x00 },   // Reserved
-        { 0x00, 0x00, 0x00 }, // Reserved
-        { 0x00, 0x01, 0x01 }, // Reserved?
+        { 0x00, 0x00, 0x00 },   // Reserved
         { 0x00, 0x00, 0x00 },   // MSB of LBA per second.
-        { 0x00, 0x00, 0x00 }, // LSB of LBA per second.
-        { 0x01, 0x01, 0x03 }, // Outport port 0 channel selection.
-        { 0xFF, 0x00, 0x00 }, // Outport port 0 volume.
-        { 0x02, 0x02, 0x03 }, // Outport port 1 channel selection.
-        { 0xFF, 0x00, 0x00 }, // Outport port 1 volume.
-        { 0x00, 0x00, 0x00 }, // Outport port 2 channel selection.
-        { 0x00, 0x00, 0x00 }, // Outport port 2 volume.
-        { 0x00, 0x00, 0x00 }, // Outport port 3 channel selection.
-        { 0x00, 0x00, 0x00 }, // Outport port 3 volume.
+        { 0x00, 0x00, 0x00 },   // LSB of LBA per second.
+        { 0x01, 0x01, 0x03 },   // Output port 0 channel selection.
+        { 0xFF, 0x00, 0x00 },   // Output port 0 volume.
+        { 0x02, 0x02, 0x03 },   // Output port 1 channel selection.
+        { 0xFF, 0x00, 0x00 },   // Output port 1 volume.
+        { 0x00, 0x00, 0x00 },   // Output port 2 channel selection.
+        { 0x00, 0x00, 0x00 },   // Output port 2 volume.
+        { 0x00, 0x00, 0x00 },   // Output port 3 channel selection.
+        { 0x00, 0x00, 0x00 },   // Output port 3 volume.
    }
  },
 };
@@ -1372,6 +1553,7 @@ static void UpdateMPCache(uint8 code)
 	     {
               const uint8 *pd = &mp->current_value[0];
 
+              PCFXAudioPlayImmed = (pd[0] & 0x04) != 0;
               for(int i = 0; i < 2; i++)
                cdda.OutPortChSelect[i] = pd[6 + i * 2];
               FixOPV();
@@ -1379,9 +1561,19 @@ static void UpdateMPCache(uint8 code)
 	     break;
 
    case 0x28:
+	     {
+              const uint8 *pd = &mp->current_value[0];
+              PCFXCustomOffset = ((uint16)pd[0] << 8) | pd[1];
+              PCFXCustomLength = ((uint16)pd[2] << 8) | pd[3];
+	     }
 	     break;
 
    case 0x29:
+	     {
+              PCFXModePage29Val = mp->current_value[0];
+              PCFXRAValid = false;
+              PCFXBufferedLeft = 0;
+	     }
 	     break;
 
    case 0x2A:
@@ -1389,9 +1581,10 @@ static void UpdateMPCache(uint8 code)
 
    case 0x2B:
 	    {
-             int8 speed = mp->current_value[0];
-             float rate = 44100 + (float)44100 * speed / 100;
-             //printf("Speed: %d %f\n", speed, rate);
+             int8 speed = (int8)mp->current_value[0];
+             if(speed < -10) speed = -10;
+             if(speed > 10) speed = 10;
+             float rate = 44100.0f + 44100.0f * (float)speed / 100.0f;
              cdda.CDDADivAcc = (int32)((int64)System_Clock * 65536 / rate);
 	    }
 	    break;
@@ -1422,14 +1615,18 @@ static void FinishMODESELECT6(const uint8 *data, const uint32 data_len)
 	PCFXReadMode pending_mode = PCFXMode;
 	const bool PF = (cd.command_buffer[1] & 0x10) != 0;
 
-	/* PF=0: NEC vendor-unique parameter list (10 bytes). */
+	/* PF=0: NEC vendor-unique parameter list (10 bytes, firmware $6956-$6988). */
 	if(WhichSystem == SCSICD_PCFX && !PF && !PCFXLegacyCD)
 	{
-		if(data_len != 10 || data[3] != 0 || (data[4] & 0x38) || (data[9] & 0xF0))
+		if(data_len != 10 ||
+		   data[0] != 0 || data[1] != 0 || data[2] != 0 || data[3] != 0 ||
+		   (data[5] & 0x20) || (data[5] & 0x1F) >= 16 ||
+		   data[6] != 0 || data[7] != 0 || data[8] != 0 ||
+		   (data[9] & 0xF0))
 		{
-			PCFXCDTRACE("  rejected vendor-unique list: len=%u bdl=%02x b4=%02x b9=%02x",
-			            data_len, data[3], data[4], data[9]);
-			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, PCFXLegacyCD ? NSE_INVALID_PARAMETER : NSE_INVALID_PARAMETER_LIST);
+			PCFXCDTRACE("  rejected vendor-unique list: len=%u hdr=%02x%02x%02x%02x b4=%02x b5=%02x b9=%02x",
+			            data_len, data[0], data[1], data[2], data[3], data[4], data[5], data[9]);
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER_LIST);
 			return;
 		}
 		PCFXMode.scsi2 = 0;
@@ -1440,6 +1637,8 @@ static void FinishMODESELECT6(const uint8 *data, const uint32 data_len)
 		PCFXMode.ec = (data[4] >> 2) & 1;
 		PCFXMode.ej = data[4] & 3;
 		PCFXMode.retry = data[9] & 0x0F;
+		PCFXCustomOffset = 0;
+		PCFXCustomLength = 0;
 		PCFXModeRefresh();
 		PCFXCDTRACE("  vendor-unique list: XA=%u SH=%u EC=%u EJ=%u retry=%u -> %u-byte blocks",
 		            PCFXMode.xa, PCFXMode.sh, PCFXMode.ec, PCFXMode.ej, PCFXMode.retry, PCFXSectorBytes);
@@ -1458,12 +1657,17 @@ static void FinishMODESELECT6(const uint8 *data, const uint32 data_len)
 	device_specific = data[offset++];
 	block_descriptor_length = data[offset++];
 
-	// For now, shut up gcc.
-	(void)mode_data_length;
-	(void)medium_type;
-	(void)device_specific;
-
-	if(block_descriptor_length & 0x7)
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		/* Firmware $69C6-$69D1: header bytes 0..2 must be 0 and BDL strictly 0 or 8. */
+		if(mode_data_length != 0 || medium_type != 0 || device_specific != 0 ||
+		   (block_descriptor_length != 0 && block_descriptor_length != 8))
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER_LIST);
+			return;
+		}
+	}
+	else if(block_descriptor_length & 0x7)
 	{
 		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, PCFXLegacyCD ? NSE_INVALID_PARAMETER : NSE_INVALID_PARAMETER_LIST);
 		return;
@@ -1502,11 +1706,18 @@ static void FinishMODESELECT6(const uint8 *data, const uint32 data_len)
 		else if(requested > 0xFFFF || !PCFXScsi2Valid(data[4], requested))
 		{
 			PCFXCDTRACE("  rejected: density %02x / %u-byte blocks is not a supported combination", data[4], requested);
-			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, PCFXLegacyCD ? NSE_INVALID_PARAMETER : NSE_INVALID_PARAMETER_LIST);
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER_LIST);
 			return;
 		}
 	}
 	offset += block_descriptor_length;
+
+	/* Two-pass validation for PC-FX non-legacy: validate all mode pages before mutating any state. */
+	uint8 staged_vals[NumModePages][64];
+	bool staged_dirty[NumModePages];
+	memset(staged_dirty, 0, sizeof(staged_dirty));
+	for(int pi = 0; pi < NumModePages; pi++)
+		memcpy(staged_vals[pi], ModePages[pi].current_value, ModePages[pi].param_length);
 
 	// Now handle mode pages
 	while(offset < data_len)
@@ -1517,6 +1728,12 @@ static void FinishMODESELECT6(const uint8 *data, const uint32 data_len)
 
 	 if(code == 0x00)
 	 {
+	  if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	  {
+	   /* Firmware rejects unknown page 0x00 under PF=1 with 2Ah. */
+	   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER_LIST);
+	   return;
+	  }
 	  if((offset + 0x5) > data_len)
 	  {
            CommandCCError(SENSEKEY_ILLEGAL_REQUEST, PCFXLegacyCD ? NSE_INVALID_PARAMETER : NSE_INVALID_PARAMETER_LIST);
@@ -1557,13 +1774,69 @@ static void FinishMODESELECT6(const uint8 *data, const uint32 data_len)
             return;
 	   }
 
-	   for(int parami = 0; parami < mp->param_length; parami++)
+	   const uint8 *pd = &data[offset];
+	   if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
 	   {
-	    mp->current_value[parami] &= ~mp->params[parami].real_mask;
-	    mp->current_value[parami] |= (data[offset++]) & mp->params[parami].real_mask;
+	    bool valid = true;
+	    switch(code)
+	    {
+	     case 0x28:
+	     {
+	      const uint16 off = ((uint16)pd[0] << 8) | pd[1];
+	      const uint16 len = ((uint16)pd[2] << 8) | pd[3];
+	      if(off > 2352 || len > 2352 || (uint32)off + (uint32)len > 2352)
+	       valid = false;
+	      break;
+	     }
+	     case 0x29:
+	      if(pd[0] > 2)
+	       valid = false;
+	      break;
+	     case 0x2A:
+	      /* Firmware $6B94: only accepts 00 00 to clear the ECC error counter. */
+	      if(pd[0] != 0 || pd[1] != 0)
+	       valid = false;
+	      break;
+	     case 0x2B:
+	     {
+	      const int8 pitch = (int8)pd[0];
+	      /* Firmware $6BA7-$6BB6: signed pitch must be in [-10, +10]. */
+	      if(pitch < -10 || pitch > 10)
+	       valid = false;
+	      break;
+	     }
+	     case 0x0E:
+	      /* Firmware $6BBC-$6BE0: reject invalid reserved bits or volume != 0xFF with 2Ah. */
+	      if((pd[0] & ~0x04) || (pd[1] & ~0x01) ||
+	         pd[2] || pd[3] || pd[4] || pd[5] ||
+	         (pd[6] & ~0x03) || pd[7] != 0xFF ||
+	         (pd[8] & ~0x03) || pd[9] != 0xFF ||
+	         pd[10] || pd[11] || pd[12] || pd[13])
+	       valid = false;
+	      break;
+	    }
+	    if(!valid)
+	    {
+	     CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER_LIST);
+	     return;
+	    }
+	    for(int parami = 0; parami < mp->param_length; parami++)
+	    {
+	     staged_vals[pi][parami] &= ~mp->params[parami].real_mask;
+	     staged_vals[pi][parami] |= pd[parami] & mp->params[parami].real_mask;
+	    }
+	    staged_dirty[pi] = true;
+	    offset += mp->param_length;
 	   }
-
-	   UpdateMPCache(mp->code);
+	   else
+	   {
+	    for(int parami = 0; parami < mp->param_length; parami++)
+	    {
+	     mp->current_value[parami] &= ~mp->params[parami].real_mask;
+	     mp->current_value[parami] |= (data[offset++]) & mp->params[parami].real_mask;
+	    }
+	    UpdateMPCache(mp->code);
+	   }
 	   break;
 	  }
 	 }
@@ -1573,6 +1846,18 @@ static void FinishMODESELECT6(const uint8 *data, const uint32 data_len)
 	  CommandCCError(SENSEKEY_ILLEGAL_REQUEST, PCFXLegacyCD ? NSE_INVALID_PARAMETER : NSE_INVALID_PARAMETER_LIST);
 	  return;
 	 }
+	}
+
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		for(int pi = 0; pi < NumModePages; pi++)
+		{
+			if(staged_dirty[pi])
+			{
+				memcpy(ModePages[pi].current_value, staged_vals[pi], ModePages[pi].param_length);
+				UpdateMPCache(ModePages[pi].code);
+			}
+		}
 	}
 
 	if(WhichSystem == SCSICD_PCFX)
@@ -1714,18 +1999,59 @@ static void DoMODESENSE6(const uint8 *cdb)
  DoSimpleDataIn(data_in, AllocSize);
 }
 
+static void PCFXIncECCErrorCount(void)
+{
+	ModePage *mp = &ModePages[2]; /* Page 2Ah */
+	uint16 cnt = ((uint16)mp->current_value[0] << 8) | mp->current_value[1];
+	if(cnt < 0xFFFF)
+		cnt++;
+	mp->current_value[0] = (uint8)(cnt >> 8);
+	mp->current_value[1] = (uint8)(cnt & 0xFF);
+}
+
 static void DoSTARTSTOPUNIT6(const uint8 *cdb)
 {
-	/*
-	bool Immed = cdb[1] & 0x01;
-	bool LoEj = cdb[4] & 0x02;
-	bool Start = cdb[4] & 0x01;
-	*/
+	const bool LoEj = (cdb[4] & 0x02) != 0;
+	const bool Start = (cdb[4] & 0x01) != 0;
+
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		if((cdb[1] & ~0x01) || cdb[2] || cdb[3] || (cdb[4] & ~0x03))
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		if(LoEj)
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_REQUEST_IN_CDB);
+			return;
+		}
+		if(!Start)
+		{
+			cdda.CDDAStatus = CDDASTATUS_STOPPED;
+			PCFXIdleClocks = (int64)1 << 40;
+		}
+		else
+		{
+			PCFXIdleClocks = 0;
+		}
+	}
 	SendStatusAndMessage(STATUS_GOOD, 0x00);
 }
 
 static void DoREZEROUNIT(const uint8 *cdb)
 {
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		if(cdb[1] || cdb[2] || cdb[3] || cdb[4])
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		cdda.CDDAStatus = CDDASTATUS_STOPPED;
+		pcfx_head_pos = 0;
+		PCFXIdleClocks = (int64)1 << 40;
+	}
 	SendStatusAndMessage(STATUS_GOOD, 0x00);
 }
 
@@ -1776,8 +2102,21 @@ static void DoINQUIRY(const uint8 *cdb)
 {
 	unsigned int AllocSize = (cdb[4] < sizeof(InqData)) ? cdb[4] : sizeof(InqData);
 
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && ((cdb[1] & 0x1F) || cdb[2] || cdb[3]))
+	{
+		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+		return;
+	}
+
 	if(AllocSize)
-		DoSimpleDataIn(InqData, AllocSize);
+	{
+		uint8 buf[sizeof(InqData)];
+		memcpy(buf, InqData, sizeof(InqData));
+		/* Firmware $683C-$689F: LUN != 0 returns 0x7F in byte 0 (unsupported logical unit). */
+		if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && (cdb[1] & 0xE0))
+			buf[0] = 0x7F;
+		DoSimpleDataIn(buf, AllocSize);
+	}
 	else
 		SendStatusAndMessage(STATUS_GOOD, 0x00);
 }
@@ -1805,17 +2144,64 @@ static void DoNEC_EJECT(const uint8 *cdb)
 *	(one handler in the drive firmware, 4DF4)		*
 *							*
 ********************************************************/
-/* The firmware checks the CDB before it moves any data (DRIVE_MCU_FINDINGS.md, 4.1):
- * byte 1 must be 01h, byte 2 (buffer ID) 00h, byte 9 (control) 00h; anything else is
- * INVALID PARAMETER. The data phase of a well-formed command is not modelled here
- * (its direction and target are open items), so that case keeps the INVALID COMMAND
- * answer. */
+/* Firmware $4DF4-$50D3: WRITE BUFFER (3Bh) / READ BUFFER (3Ch) DMA to/from the drive's
+ * 256 KB / 128 KB DRAM sector buffer. */
 static void DoNEC_BUFFERCMD(const uint8 *cdb)
 {
 	if(cdb[1] != 0x01 || cdb[2] != 0x00 || cdb[9] != 0x00)
-	 CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+	{
+		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+		return;
+	}
+
+	const uint32 offset = MDFN_de24msb(cdb + 3);
+	const uint32 len = MDFN_de24msb(cdb + 6);
+	const uint32 cap = (PCFXModePage29Val == 1) ? (128u * 1024u) : (256u * 1024u);
+
+	if(offset > cap || len > cap || offset + len > cap)
+	{
+		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
+		return;
+	}
+
+	/* Firmware $4E4D-$4E59: requires Page 29h != 0, and 3Ch requires a prior 3Bh. */
+	if(PCFXModePage29Val == 0 || (cdb[0] == 0x3C && !PCFXWriteBufDone))
+	{
+		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_CMD_SEQ);
+		return;
+	}
+
+	if(len == 0)
+	{
+		if(cdb[0] == 0x3B)
+			PCFXWriteBufDone = true;
+		SendStatusAndMessage(STATUS_GOOD, 0x00);
+		return;
+	}
+
+	PCFXRAValid = false;
+	PCFXBufferedLeft = 0;
+	PCFXBufTransferOffset = offset;
+	PCFXBufTransferLeft = len;
+
+	if(cdb[0] == 0x3B)
+	{
+		cd.data_out_pos = 0;
+		cd.data_out_size = len;
+		ChangePhase(PHASE_DATA_OUT);
+	}
 	else
-	 CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_COMMAND);
+	{
+		SCSI_FIFO_Flush(din);
+		uint32 chunk = PCFXBufTransferLeft;
+		if(chunk > din->size)
+			chunk = din->size;
+		SCSI_FIFO_Write(din, &PCFXDriveBuf[PCFXBufTransferOffset], chunk);
+		PCFXBufTransferOffset += chunk;
+		PCFXBufTransferLeft -= chunk;
+		cd.data_transfer_done = (PCFXBufTransferLeft == 0);
+		ChangePhase(PHASE_DATA_IN);
+	}
 }
 
 /********************************************************
@@ -1825,18 +2211,148 @@ static void DoNEC_BUFFERCMD(const uint8 *cdb)
 ********************************************************/
 /* The firmware (RESERVE 6DF8, RELEASE 6E0C) answers INITIATOR'S ID UNDEFINED (2Fh) only
  * when the initiator ID it took from the selection (C4CBh) equals the drive's own ID
- * (C4CCh). The PC-FX console is the only initiator, so its ID is always defined. The
- * reservation byte (C4CFh) only matters to a second initiator, so it is not kept here.
- * Probed on the firmware (tests/upd7810_handler_probe.c): with C4CBh = 00h, 01h or 07h
- * both commands end GOOD; with C4CBh = 02h (the drive's own ID) both give 2Fh. */
+ * (C4CCh = 2). */
 static void DoNEC_RESERVE(const uint8 *cdb)
 {
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		if(cdb[1] || cdb[2] || cdb[3] || cdb[4])
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		if(PCFXInitiatorID == 2)
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INITIATOR_ID_UNDEF);
+			return;
+		}
+	}
 	SendStatusAndMessage(STATUS_GOOD, 0x00);
 }
 
 static void DoNEC_RELEASE(const uint8 *cdb)
 {
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		if(cdb[1] || cdb[2] || cdb[3] || cdb[4])
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		if(PCFXInitiatorID == 2)
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INITIATOR_ID_UNDEF);
+			return;
+		}
+	}
 	SendStatusAndMessage(STATUS_GOOD, 0x00);
+}
+
+/* Shared NEC TYPE address decoder (firmware $52C7-$5376, $77F3-$7933).
+ * Decodes TYPE in cdb[cdb_len - 1] bits 7..6:
+ *   00b = LBA, 01b = BCD M/S/F, 10b = BCD TNO, 11b = INVALID PARAMETER (22h). */
+static bool PCFXDecodeTypeAddress(const uint8 *cdb, uint8 cdb_len, bool is_nec_vendor,
+                                  bool allow_tno_zero, bool allow_leadout_tno,
+                                  uint32 *out_lba, uint8 *out_asc)
+{
+	const uint8 type = cdb[cdb_len - 1] & 0xC0;
+
+	if(type == 0xC0)
+	{
+		*out_asc = NSE_INVALID_PARAMETER;
+		return false;
+	}
+
+	if(is_nec_vendor)
+	{
+		if(cdb[6] || cdb[7] || cdb[8])
+		{
+			*out_asc = NSE_INVALID_PARAMETER;
+			return false;
+		}
+	}
+
+	if(type == 0x00)
+	{
+		if(is_nec_vendor)
+		{
+			if(cdb[2])
+			{
+				*out_asc = NSE_INVALID_PARAMETER;
+				return false;
+			}
+			*out_lba = MDFN_de24msb(cdb + 3);
+		}
+		else
+		{
+			*out_lba = MDFN_de32msb(cdb + 2);
+		}
+		return true;
+	}
+	else if(type == 0x40)
+	{
+		uint8 m, s, f;
+		if(cdb[5])
+		{
+			*out_asc = NSE_INVALID_PARAMETER;
+			return false;
+		}
+		if(!BCD_to_U8_check(cdb[2], &m) || !BCD_to_U8_check(cdb[3], &s) || !BCD_to_U8_check(cdb[4], &f) ||
+		   s >= 60 || f >= 75)
+		{
+			*out_asc = NSE_INVALID_PARAMETER;
+			return false;
+		}
+		int32 lba_s = AMSF_to_LBA(m, s, f);
+		if(lba_s < 0)
+		{
+			*out_asc = NSE_INVALID_PARAMETER;
+			return false;
+		}
+		*out_lba = (uint32)lba_s;
+		return true;
+	}
+	else /* 0x80: BCD TNO */
+	{
+		uint8 track;
+		if(cdb[3] || cdb[4] || cdb[5])
+		{
+			*out_asc = NSE_INVALID_PARAMETER;
+			return false;
+		}
+		if(cdb[2] == 0x00)
+		{
+			if(allow_tno_zero)
+			{
+				*out_lba = 0;
+				return true;
+			}
+			*out_asc = NSE_INVALID_PARAMETER;
+			return false;
+		}
+		if(!BCD_to_U8_check(cdb[2], &track))
+		{
+			*out_asc = NSE_INVALID_PARAMETER;
+			return false;
+		}
+		if(track == toc.last_track + 1)
+		{
+			if(allow_leadout_tno)
+			{
+				*out_lba = toc.tracks[100].lba;
+				return true;
+			}
+			*out_asc = NSE_END_OF_VOLUME;
+			return false;
+		}
+		if(track < toc.first_track || track > toc.last_track)
+		{
+			*out_asc = NSE_END_OF_VOLUME;
+			return false;
+		}
+		*out_lba = toc.tracks[track].lba;
+		return true;
+	}
 }
 
 /********************************************************
@@ -1844,19 +2360,69 @@ static void DoNEC_RELEASE(const uint8 *cdb)
 *	SCSI-2 CD Command 0x2F VERIFY(10), 0xAF VERIFY(12)	*
 *							*
 ********************************************************/
-/* The firmware (VERIFY 5199) returns GOOD when the transfer length is 0 (probed, both
- * CDB sizes). With a length above 0 it runs a capacity check instead, which answers
- * END OF VOLUME (25h) (probed with no disc). The limit used here is the one READ uses;
- * the firmware's exact comparison was not traced. Nothing is read from the disc. */
 static void DoVERIFY(const uint8 *cdb)
 {
-	uint32 sa = MDFN_de32msb(cdb + 0x2);
-	uint32 sc = (cdb[0] == 0x2F) ? MDFN_de16msb(cdb + 0x7) : MDFN_de32msb(cdb + 0x6);
+	const uint8 cdb_len = (cdb[0] == 0x2F) ? 10 : 12;
+	uint32 sa = 0;
+	uint8 asc = 0;
 
-	if(sc && sa > toc.tracks[100].lba)
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		if(PCFXMode.scsi2 && PCFXMode.density == 0x82)
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_CMD_SEQ);
+			return;
+		}
+		if(cdb[1] || (cdb[0] == 0x2F ? cdb[6] : cdb[10]))
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		if(!PCFXDecodeTypeAddress(cdb, cdb_len, false, false, false, &sa, &asc))
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, asc);
+			return;
+		}
+	}
+	else
+		sa = MDFN_de32msb(cdb + 0x2);
+
+	const uint32 sc = (cdb[0] == 0x2F) ? MDFN_de16msb(cdb + 0x7) : MDFN_de32msb(cdb + 0x6);
+
+	if(sc && (sa >= toc.tracks[100].lba || (uint64)sa + (uint64)sc > (uint64)toc.tracks[100].lba))
 	{
 		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
 		return;
+	}
+
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && sc > 0)
+	{
+		uint8 raw_buf[2352 + 96];
+		for(uint32 i = 0; i < sc; i++)
+		{
+			const uint32 cur = sa + i;
+			const int track = TOC_FindTrackByLBA(&toc, cur);
+			if(track == 0)
+			{
+				CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
+				return;
+			}
+			if(!(toc.tracks[track].control & 0x04))
+			{
+				PCFXSetSenseInfo(cur);
+				CommandCCError(SENSEKEY_MEDIUM_ERROR, NSE_NOT_DATA_TRACK);
+				return;
+			}
+			if(!CDIF_ReadRawSector_C(Cur_CDIF, raw_buf, cur))
+			{
+				PCFXSetSenseInfo(cur);
+				CommandCCError(SENSEKEY_MEDIUM_ERROR, NSE_HEADER_READ_ERROR);
+				return;
+			}
+			if(!PCFXJudgeSector(raw_buf, cur))
+				return;
+		}
+		cdda.CDDAStatus = CDDASTATUS_STOPPED;
 	}
 
 	SendStatusAndMessage(STATUS_GOOD, 0x00);
@@ -1877,16 +2443,54 @@ static void DoNEC_SENDDIAG(const uint8 *cdb)
 
 static void DoREQUESTSENSE(const uint8 *cdb)
 {
-	uint8 data_in[8192];
+	uint8 data_in[18];
+	unsigned alloc = 18;
+
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		if(cdb[1] || cdb[2] || cdb[3])
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		/* Firmware $6802-$680A: cdb[4] == 0 ? 4 : min(cdb[4], 18). */
+		alloc = (cdb[4] == 0) ? 4 : ((cdb[4] > 18) ? 18 : cdb[4]);
+
+		/* Firmware $46F7-$4703: REQUEST SENSE as first command after reset/disc-change
+		 * reports and clears pending Unit Attention directly with STATUS_GOOD. */
+		if(cd.key_pending == 0)
+		{
+			if(PCFXUnitAttention)
+			{
+				PCFXUnitAttention = false;
+				cd.key_pending = SENSEKEY_UNIT_ATTENTION;
+				cd.asc_pending = NSE_UNIT_ATTENTION_RESET;
+				cd.ascq_pending = 0;
+				cd.fru_pending = 0;
+				cd.sense_valid = false;
+			}
+			else if(cd.DiscChanged)
+			{
+				cd.DiscChanged = false;
+				cd.key_pending = SENSEKEY_UNIT_ATTENTION;
+				cd.asc_pending = NSE_DISC_CHANGED;
+				cd.ascq_pending = 0;
+				cd.fru_pending = 0;
+				cd.sense_valid = false;
+			}
+		}
+	}
 
 	MakeSense(data_in, cd.key_pending, cd.asc_pending, cd.ascq_pending, cd.fru_pending);
 
-	DoSimpleDataIn(data_in, 18);
+	DoSimpleDataIn(data_in, alloc);
 
 	cd.key_pending = 0;
 	cd.asc_pending = 0;
 	cd.ascq_pending = 0;
 	cd.fru_pending = 0;
+	cd.sense_valid = false;
+	cd.sense_info = 0;
 }
 
 static void EncodeM3TOC(uint8 *buf, uint8 POINTER_RAW, int32 LBA, uint32 PLBA, uint8 control)
@@ -2058,7 +2662,7 @@ static void DoREADTOC(const uint8 *cdb)
  }
 
  if(!StartingTrack)
-  StartingTrack = 1;
+  StartingTrack = FirstTrack;
  else if(StartingTrack == 0xAA)
  {
   StartingTrack = LastTrack + 1;
@@ -2141,6 +2745,15 @@ static void DoREADCDCAP10(const uint8 *cdb)
 
  memset(data_in, 0, sizeof(data_in));
 
+ if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+ {
+  if(cdb[1] || cdb[2] || cdb[6] || cdb[7] || (cdb[8] & ~0x01) || cdb[9])
+  {
+   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+   return;
+  }
+ }
+
  if(lba > 0x05FF69)
  {
   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
@@ -2181,7 +2794,8 @@ static void DoREADCDCAP10(const uint8 *cdb)
  MDFN_en32msb(&data_in[0], ret_lba);
  MDFN_en32msb(&data_in[4], ret_bl);
 
- cdda.CDDAStatus = CDDASTATUS_STOPPED;
+ if(WhichSystem != SCSICD_PCFX || PCFXLegacyCD)
+  cdda.CDDAStatus = CDDASTATUS_STOPPED;
 
  DoSimpleDataIn(data_in, 8);
 }
@@ -2197,9 +2811,15 @@ static void DoREADHEADER10(const uint8 *cdb)
  int m, s, f;
  uint32 lba;
 
- // Don't run command at all if AllocSize == 0(FIXME: On a real PC-FX, this command will return success
- // if there's no CD when AllocSize == 0, implement this here, might require refactoring).
- if(!AllocSize)
+ if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+ {
+  if((cdb[1] & ~0x02) || cdb[6] || cdb[9])
+  {
+   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+   return;
+  }
+ }
+ else if(!AllocSize)
  {
   SendStatusAndMessage(STATUS_GOOD, 0x00);
   return;
@@ -2215,6 +2835,12 @@ static void DoREADHEADER10(const uint8 *cdb)
  if(HeaderLBA < toc.tracks[toc.first_track].lba)
  {
   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+  return;
+ }
+
+ if(!AllocSize)
+ {
+  SendStatusAndMessage(STATUS_GOOD, 0x00);
   return;
  }
 
@@ -2264,11 +2890,24 @@ static void DoREADHEADER10(const uint8 *cdb)
 
  cdda.CDDAStatus = CDDASTATUS_STOPPED;
 
- DoSimpleDataIn(data_in, 8);
+ DoSimpleDataIn(data_in, (AllocSize < 8) ? AllocSize : 8);
 }
 
 static void DoNEC_SST(const uint8 *cdb)		// Command 0xDB, Set Stop Time
 {
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		uint8 min, sec;
+		if(!BCD_to_U8_check(cdb[1], &min) || !BCD_to_U8_check(cdb[2], &sec) ||
+		   cdb[1] >= 0x20 || cdb[2] >= 0x60 ||
+		   cdb[3] || cdb[4] || cdb[5] || cdb[6] || cdb[7] || cdb[8])
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		PCFXStopTimeSet = true;
+		PCFXStopTimeClocks = ((int64)min * 60 + (int64)sec) * (int64)System_Clock;
+	}
 	SendStatusAndMessage(STATUS_GOOD, 0x00);
 }
 
@@ -2283,6 +2922,13 @@ static void DoPABase_Impl(const uint32 lba, const uint32 length, unsigned int st
  if(lba < toc.tracks[toc.first_track].lba)
  {
   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+  return;
+ }
+
+ if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && length &&
+    (uint64)lba + (uint64)length > (uint64)toc.tracks[100].lba)
+ {
+  CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
   return;
  }
 
@@ -2305,11 +2951,24 @@ static void DoPABase_Impl(const uint32 lba, const uint32 length, unsigned int st
 
   cdda.CDDAStatus = status;
   cdda.PlayMode = mode;
+  cdda.AudioCompleted = false;
+  if(status == CDDASTATUS_PAUSED)
+   cdda.PauseType = 2;
 
   if(read_sec < toc.tracks[100].lba)
   {
    CDIF_HintReadSector_C(Cur_CDIF, read_sec);	//, read_sec_end, read_sec_start);
   }
+ }
+
+ /* Page 0Eh IMMED=0: block STATUS until playback completes (for 45h/47h/48h/49h/A5h/A9h). */
+ if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && !PCFXAudioPlayImmed &&
+    status == CDDASTATUS_PLAYING && cd.command_buffer[0] != 0xD8 && cd.command_buffer[0] != 0xD9)
+ {
+  PCFXBlockingAudioPlay = true;
+  if(PCFX_ShouldEmulateSeek())
+   pcfx_head_pos = lba;
+  return;
  }
 
  PCFX_SetAudioSeekDelay(lba, STATUS_GOOD, 0x00);
@@ -2324,20 +2983,37 @@ static void DoPABase_Impl(const uint32 lba, const uint32 length, unsigned int st
 ********************************************************/
 static void DoNEC_SAPSP(const uint8 *cdb)
 {
- uint32 lba;
+ uint32 lba = 0;
+ uint8 asc = 0;
 
- switch (cdb[9] & 0xc0)
+ if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
  {
-  default: 
+  if(cdb[1] & ~0x01)
+  {
+   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+   return;
+  }
+  /* Firmware $78C3: D8h rejects TNO == last_track + 1 with END OF VOLUME (25h). */
+  if(!PCFXDecodeTypeAddress(cdb, 10, true, false, false, &lba, &asc))
+  {
+   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, asc);
+   return;
+  }
+ }
+ else
+ {
+  switch (cdb[9] & 0xc0)
+  {
+   default: 
 	CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
 	return;
 	break;
 
-  case 0x00:
+   case 0x00:
 	lba = MDFN_de24msb(&cdb[3]);
 	break;
 
-  case 0x40:
+   case 0x40:
 	{
 	 uint8 m, s, f;
 
@@ -2351,7 +3027,7 @@ static void DoNEC_SAPSP(const uint8 *cdb)
 	}
 	break;
 
-  case 0x80:
+   case 0x80:
 	{
 	 uint8 track;
 
@@ -2371,6 +3047,7 @@ static void DoNEC_SAPSP(const uint8 *cdb)
 	 lba = toc.tracks[track].lba;
 	}
 	break;
+  }
  }
 
  if(cdb[1] & 0x01)
@@ -2388,7 +3065,8 @@ static void DoNEC_SAPSP(const uint8 *cdb)
 ********************************************************/
 static void DoNEC_SAPEP(const uint8 *cdb)
 {
- uint32 lba;
+ uint32 lba = 0;
+ uint8 asc = 0;
 
  if(cdda.CDDAStatus == CDDASTATUS_STOPPED)
  {
@@ -2396,18 +3074,34 @@ static void DoNEC_SAPEP(const uint8 *cdb)
   return;
  }
 
- switch (cdb[9] & 0xc0)
+ if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
  {
-  default: 
+  /* Firmware $6F48: reject invalid play modes 6, 7 or reserved upper bits of cdb[1]. */
+  if((cdb[1] & 0xF8) || (cdb[1] & 0x07) >= 6)
+  {
+   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+   return;
+  }
+  if(!PCFXDecodeTypeAddress(cdb, 10, true, false, true, &lba, &asc))
+  {
+   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, asc);
+   return;
+  }
+ }
+ else
+ {
+  switch (cdb[9] & 0xc0)
+  {
+   default: 
 	CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
 	return;
 	break;
 
-  case 0x00:
+   case 0x00:
 	lba = MDFN_de24msb(&cdb[3]);
 	break;
 
-  case 0x40:
+   case 0x40:
 	{
 	 uint8 m, s, f;
 
@@ -2421,7 +3115,7 @@ static void DoNEC_SAPEP(const uint8 *cdb)
 	}
 	break;
 
-  case 0x80:
+   case 0x80:
 	{
 	 uint8 track;
 
@@ -2441,11 +3135,19 @@ static void DoNEC_SAPEP(const uint8 *cdb)
 	 lba = toc.tracks[track].lba;
 	}
 	break;
+  }
  }
 
- switch(cdb[1] & 0x7)
+ const uint8 play_mode_field = cdb[1] & 0x7;
+ switch(play_mode_field)
  {
    case 0x00: cdda.PlayMode = PLAYMODE_SILENT;
+	      break;
+
+   case 0x01: cdda.PlayMode = PLAYMODE_MONO_LEFT;
+	      break;
+
+   case 0x02: cdda.PlayMode = PLAYMODE_MONO_RIGHT;
 	      break;
 
    case 0x04: cdda.PlayMode = PLAYMODE_LOOP;
@@ -2456,8 +3158,18 @@ static void DoNEC_SAPEP(const uint8 *cdb)
  }
  const bool from_pause = cdda.CDDAStatus == CDDASTATUS_PAUSED;
  cdda.CDDAStatus = CDDASTATUS_PLAYING;
+ cdda.AudioCompleted = false;
 
  read_sec_end = lba;
+
+ /* Mode 5: block STATUS until playback completes (or ABORT). */
+ if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && play_mode_field == 0x05)
+ {
+  PCFXBlockingAudioPlay = true;
+  if(from_pause && PCFX_ShouldDelayCommandSeek())
+   PCFXAudioDelay = PCFX_MSToClocks(78.0f);
+  return;
+ }
 
  /* FE_game hwtest4 Page 8 (c) (console 2026-12-12, pressed Blue Breaker): D9 after D8 answers in
   * 11 ms (0 ms gap) / 9 ms (300 ms gap), with audio output starting ~78 ms after the answer.
@@ -2484,9 +3196,25 @@ static void DoNEC_SAPEP(const uint8 *cdb)
 ********************************************************/
 static void DoPA10(const uint8 *cdb)
 {
-	// Real PC-FX Bug: Error out on LBA >(not >=) leadout sector number
-	const uint32 lba = MDFN_de32msb(cdb + 0x2);
+	uint32 lba = 0;
+	uint8 asc = 0;
 	const uint16 length = MDFN_de16msb(cdb + 0x7);
+
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		if(cdb[1] || cdb[6])
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		if(!PCFXDecodeTypeAddress(cdb, 10, false, false, false, &lba, &asc))
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, asc);
+			return;
+		}
+	}
+	else
+		lba = MDFN_de32msb(cdb + 0x2);
 
 	DoPABase(lba, length);
 }
@@ -2500,9 +3228,25 @@ static void DoPA10(const uint8 *cdb)
 ********************************************************/
 static void DoPA12(const uint8 *cdb)
 {
-	// Real PC-FX Bug: Error out on LBA >(not >=) leadout sector number
-	const uint32 lba = MDFN_de32msb(cdb + 0x2);
+	uint32 lba = 0;
+	uint8 asc = 0;
 	const uint32 length = MDFN_de32msb(cdb + 0x6);
+
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		if(cdb[1] || cdb[10])
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		if(!PCFXDecodeTypeAddress(cdb, 12, false, false, false, &lba, &asc))
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, asc);
+			return;
+		}
+	}
+	else
+		lba = MDFN_de32msb(cdb + 0x2);
 
 	DoPABase(lba, length);
 }
@@ -2551,20 +3295,67 @@ static void DoPAMSF(const uint8 *cdb)
 
 static void DoPATI(const uint8 *cdb)
 {
-	// "Boundary Gate" uses this command.
-	// Problems:
-	//  The index fields aren't handled.  The ending index wouldn't be too bad, but the starting index would require a bit of work and code uglyfying(to scan for the index), and may be highly
-	//  problematic when Mednafen is used with a physical CD.
-	int StartTrack = cdb[4];
-	int EndTrack = cdb[7];
-	//int StartIndex = cdb[5];
-	//int EndIndex = cdb[8];
+	// "Boundary Gate" uses this command. Firmware $4C29-$4CD5.
+	const int StartTrack = cdb[4];
+	const int StartIndex = cdb[5];
+	const int EndTrack = cdb[7];
+	const int EndIndex = cdb[8];
+
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		if(cdb[1] || cdb[2] || cdb[3] || cdb[6] || cdb[9])
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		if(StartIndex > 99 || EndIndex > 99)
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+	}
+
 	if(!StartTrack || StartTrack < toc.first_track || StartTrack > toc.last_track)
 	{
 		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
 		return;
 	}
-	DoPABase(toc.tracks[StartTrack].lba, toc.tracks[EndTrack].lba - toc.tracks[StartTrack].lba);
+	if(!EndTrack || EndTrack < toc.first_track || EndTrack > toc.last_track + 1 || EndTrack < StartTrack)
+	{
+		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+		return;
+	}
+
+	uint32 start_lba = toc.tracks[StartTrack].lba;
+	uint32 end_lba;
+
+	if(EndTrack == StartTrack)
+	{
+		if(EndIndex < StartIndex)
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		if(EndIndex == StartIndex)
+		{
+			SendStatusAndMessage(STATUS_GOOD, 0x00);
+			return;
+		}
+		/* EndIndex > StartIndex on same track: play through end of StartTrack. */
+		end_lba = (StartTrack == toc.last_track) ? toc.tracks[100].lba : toc.tracks[StartTrack + 1].lba;
+	}
+	else
+	{
+		end_lba = (EndTrack == toc.last_track + 1) ? toc.tracks[100].lba : toc.tracks[EndTrack].lba;
+	}
+
+	if(end_lba < start_lba)
+	{
+		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+		return;
+	}
+
+	DoPABase(start_lba, end_lba - start_lba);
 }
 
 
@@ -2579,6 +3370,13 @@ static void DoPATRBase(const uint32 lba, const uint32 length)
 	if(lba < toc.tracks[toc.first_track].lba)
 	{
 		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+		return;
+	}
+
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && length &&
+	   (uint64)lba + (uint64)length > (uint64)toc.tracks[100].lba)
+	{
+		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
 		return;
 	}
 
@@ -2601,7 +3399,17 @@ static void DoPATRBase(const uint32 lba, const uint32 length)
 
 		cdda.CDDAStatus = CDDASTATUS_PLAYING;
 		cdda.PlayMode = PLAYMODE_NORMAL;
+		cdda.AudioCompleted = false;
 	}
+
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && !PCFXAudioPlayImmed)
+	{
+		PCFXBlockingAudioPlay = true;
+		if(PCFX_ShouldEmulateSeek())
+			pcfx_head_pos = lba;
+		return;
+	}
+
 	PCFX_SetAudioSeekDelay(lba, STATUS_GOOD, 0x00);
 }
 
@@ -2663,7 +3471,10 @@ static void DoPAUSERESUME(const uint8 *cdb)
 	if(cdb[8] & 1)	// Resume
 		cdda.CDDAStatus = CDDASTATUS_PLAYING;
 	else
+	{
 		cdda.CDDAStatus = CDDASTATUS_PAUSED;
+		cdda.PauseType = 1;
+	}
 
 	SendStatusAndMessage(STATUS_GOOD, 0x00);
 }
@@ -2682,14 +3493,37 @@ static void DoREADBase(uint32 sa, uint32 sc)
 		return;
 	}
 
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && sc &&
+	   (uint64)sa + (uint64)sc > (uint64)toc.tracks[100].lba)
+	{
+		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
+		return;
+	}
+
 	if((track = TOC_FindTrackByLBA(&toc, sa)) == 0)
 	{
 		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
 		return;
 	}
 
-	if(!((toc.tracks[track].control) & 0x4))
+	/* Density 0x82: raw 2352-byte CD-DA audio stream reads (firmware $5F98-$611C). */
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && PCFXMode.scsi2 && PCFXMode.density == 0x82)
 	{
+		if(cdda.CDDAStatus != CDDASTATUS_PLAYING && cdda.CDDAStatus != CDDASTATUS_PAUSED)
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_CMD_SEQ);
+			return;
+		}
+		if(toc.tracks[track].control & 0x04)
+		{
+			PCFXSetSenseInfo(sa);
+			CommandCCError(SENSEKEY_MEDIUM_ERROR, NSE_NOT_AUDIO_TRACK);
+			return;
+		}
+	}
+	else if(!((toc.tracks[track].control) & 0x4))
+	{
+		PCFXSetSenseInfo(sa);
 		CommandCCError(SENSEKEY_MEDIUM_ERROR, NSE_NOT_DATA_TRACK);
 		return;
 	}
@@ -2800,8 +3634,25 @@ static void DoREAD6(const uint8 *cdb)
 ********************************************************/
 static void DoREAD10(const uint8 *cdb)
 {
- uint32 sa = MDFN_de32msb(cdb + 0x2);
- uint32 sc = MDFN_de16msb(cdb + 0x7);
+ uint32 sa = 0;
+ uint8 asc = 0;
+ const uint32 sc = MDFN_de16msb(cdb + 0x7);
+
+ if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+ {
+  if(cdb[1] || cdb[6])
+  {
+   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+   return;
+  }
+  if(!PCFXDecodeTypeAddress(cdb, 10, false, false, false, &sa, &asc))
+  {
+   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, asc);
+   return;
+  }
+ }
+ else
+  sa = MDFN_de32msb(cdb + 0x2);
 
  CDXFERDBG("READ(10) lba=%u sectors=%u\n", sa, sc);
  DoREADBase(sa, sc);
@@ -2816,8 +3667,25 @@ static void DoREAD10(const uint8 *cdb)
 ********************************************************/
 static void DoREAD12(const uint8 *cdb)
 {
- uint32 sa = MDFN_de32msb(cdb + 0x2);
- uint32 sc = MDFN_de32msb(cdb + 0x6);
+ uint32 sa = 0;
+ uint8 asc = 0;
+ const uint32 sc = MDFN_de32msb(cdb + 0x6);
+
+ if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+ {
+  if(cdb[1] || cdb[10])
+  {
+   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+   return;
+  }
+  if(!PCFXDecodeTypeAddress(cdb, 12, false, false, false, &sa, &asc))
+  {
+   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, asc);
+   return;
+  }
+ }
+ else
+  sa = MDFN_de32msb(cdb + 0x2);
 
  CDXFERDBG("READ(12) lba=%u sectors=%u\n", sa, sc);
  DoREADBase(sa, sc);
@@ -2833,13 +3701,46 @@ static void DoREAD12(const uint8 *cdb)
 static void DoPREFETCH(const uint8 *cdb)
 {
 	uint32 lba = MDFN_de32msb(cdb + 0x2);
-	//uint32 len = MDFN_de16msb(cdb + 0x7);
-	//bool reladdr = cdb[1] & 0x1;
-	//bool immed = cdb[1] & 0x2;
+	uint32 len = MDFN_de16msb(cdb + 0x7);
 
-	// Note: This command appears to lock up the CD unit to some degree on a real PC-FX if the (lba + len) >= leadout_track_lba,
-	// more testing is needed if we ever try to fully emulate this command.
-	if(lba >= (int32)toc.tracks[100].lba)
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		if(PCFXMode.scsi2 && PCFXMode.density == 0x82)
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_CMD_SEQ);
+			return;
+		}
+		if(cdb[1] || cdb[6])
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		if(lba >= toc.tracks[100].lba || (len && (uint64)lba + (uint64)len > (uint64)toc.tracks[100].lba))
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
+			return;
+		}
+		const int64 cap_sectors = PCFX_ReadAheadSectors();
+		if(cap_sectors > 0 && len > 0)
+		{
+			const uint32 fill = (len < (uint32)cap_sectors) ? len : (uint32)cap_sectors;
+			PCFXRAValid = true;
+			PCFXRAStart = lba;
+			PCFXRATime = monotonic_timestamp - (int64)fill * (int64)PCFX_SectorClocks();
+			PCFXIdleClocks = 0;
+		}
+		else
+		{
+			PCFXRAValid = false;
+		}
+		if(len <= (uint32)cap_sectors)
+			SendStatusAndMessage(STATUS_CONDITION_MET, 0x00);
+		else
+			SendStatusAndMessage(STATUS_GOOD, 0x00);
+		return;
+	}
+
+	if(lba >= toc.tracks[100].lba)
 	{
 		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
 		return;
@@ -2857,7 +3758,40 @@ static void DoSEEKBase(uint32 lba)
 	{
 		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
 		return;
-	} 
+	}
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		const int track = TOC_FindTrackByLBA(&toc, lba);
+		if(track == 0)
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
+			return;
+		}
+		/* Firmware $68AE-$6920: in audio state (playing/paused/scanning), SEEK performs an
+		 * audio seek (D8h); otherwise a data-track seek (failing with 1Dh on audio tracks). */
+		if(cdda.CDDAStatus != CDDASTATUS_STOPPED)
+		{
+			if(toc.tracks[track].control & 0x04)
+			{
+				PCFXSetSenseInfo(lba);
+				CommandCCError(SENSEKEY_MEDIUM_ERROR, NSE_NOT_AUDIO_TRACK);
+				return;
+			}
+			cdda.CDDAReadPos = 588;
+			read_sec = read_sec_start = lba;
+			read_sec_end = toc.tracks[100].lba;
+			cdda.CDDAStatus = CDDASTATUS_PAUSED;
+			cdda.PauseType = 2;
+			PCFX_SetSeekStatusDelay(lba, STATUS_GOOD, 0x00);
+			return;
+		}
+		if(!(toc.tracks[track].control & 0x04))
+		{
+			PCFXSetSenseInfo(lba);
+			CommandCCError(SENSEKEY_MEDIUM_ERROR, NSE_NOT_DATA_TRACK);
+			return;
+		}
+	}
 	cdda.CDDAStatus = CDDASTATUS_STOPPED;
 	PCFX_SetSeekStatusDelay(lba, STATUS_GOOD, 0x00);
 }
@@ -2871,6 +3805,11 @@ static void DoSEEKBase(uint32 lba)
 ********************************************************/
 static void DoSEEK6(const uint8 *cdb)
 {
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && (cdb[4] || cdb[5]))
+	{
+		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+		return;
+	}
 	uint32 lba = ((cdb[1] & 0x1F) << 16) | (cdb[2] << 8) | cdb[3];
 	DoSEEKBase(lba);
 }
@@ -2884,8 +3823,36 @@ static void DoSEEK6(const uint8 *cdb)
 ********************************************************/
 static void DoSEEK10(const uint8 *cdb)
 {
-	uint32 lba = MDFN_de32msb(cdb + 0x2);
+	uint32 lba = 0;
+	uint8 asc = 0;
+
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		if(cdb[1] || cdb[6] || cdb[7] || cdb[8])
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		if(!PCFXDecodeTypeAddress(cdb, 10, false, false, false, &lba, &asc))
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, asc);
+			return;
+		}
+	}
+	else
+		lba = MDFN_de32msb(cdb + 0x2);
+
 	DoSEEKBase(lba);
+}
+
+static char PCFXDecodeISRCChar(uint8 v)
+{
+	v &= 0x3F;
+	if(v <= 9)
+		return (char)('0' + v);
+	if(v >= 0x11 && v <= 0x2A)
+		return (char)('A' + (v - 0x11));
+	return '0';
 }
 
 // 353
@@ -2903,6 +3870,15 @@ static void DoREADSUBCHANNEL(const uint8 *cdb)
 	bool WantQ = cdb[2] & 0x40;
 	bool WantMSF = cdb[1] & 0x02;
 	uint32 offset = 0;
+
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		if((cdb[1] & ~0x02) || (cdb[2] & ~0x40) || cdb[4] || cdb[5])
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+	}
 
 	if(!AllocSize)
 	{
@@ -2924,13 +3900,23 @@ static void DoREADSUBCHANNEL(const uint8 *cdb)
 
 	data_in[offset++] = 0;
 
-	// FIXME:  Is this audio status code correct for scanning playback??
 	if(cdda.CDDAStatus == CDDASTATUS_PLAYING || cdda.CDDAStatus == CDDASTATUS_SCANNING)
 		data_in[offset++] = 0x11;	// Audio play operation in progress
 	else if(cdda.CDDAStatus == CDDASTATUS_PAUSED)
 		data_in[offset++] = 0x12;	// Audio play operation paused
+	else if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		/* Firmware $72A2-$72BD: returns 0x13 once after playback completes, then 0x15. */
+		if(cdda.AudioCompleted)
+		{
+			data_in[offset++] = 0x13;
+			cdda.AudioCompleted = false;
+		}
+		else
+			data_in[offset++] = 0x15;
+	}
 	else
-		data_in[offset++] = 0x13;	// 0x13(audio play operation completed successfully) or 0x15(no current audio status to return)? :(
+		data_in[offset++] = 0x13;
 
 	// Subchannel data length(at data_in[0x2], filled out at the end of the function)
 	data_in[offset++] = 0x00;
@@ -2944,8 +3930,17 @@ static void DoREADSUBCHANNEL(const uint8 *cdb)
 		{
 			uint8 *SubQBuf = cd.SubQBuf[QMode_Time];
 			data_in[offset++] = ((SubQBuf[0] & 0x0F) << 4) | ((SubQBuf[0] & 0xF0) >> 4); // Control/adr
-			data_in[offset++] = SubQBuf[1]; // Track
-			data_in[offset++] = SubQBuf[2]; // Index
+			if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+			{
+				/* Firmware $73C9 converts Track & Index from BCD to binary (0xAA leadout stays 0xAA). */
+				data_in[offset++] = (SubQBuf[1] == 0xAA) ? 0xAA : BCD_to_U8(SubQBuf[1]);
+				data_in[offset++] = BCD_to_U8(SubQBuf[2]);
+			}
+			else
+			{
+				data_in[offset++] = SubQBuf[1]; // Track
+				data_in[offset++] = SubQBuf[2]; // Index
+			}
 
 			// Absolute CD-ROM address
 			if(WantMSF)
@@ -2975,6 +3970,9 @@ static void DoREADSUBCHANNEL(const uint8 *cdb)
 			else
 			{
 				uint32 tmp_lba = BCD_to_U8(SubQBuf[3]) * 60 * 75 + BCD_to_U8(SubQBuf[4]) * 75 + BCD_to_U8(SubQBuf[5]);	// Don't subtract 150 in the conversion!
+				/* Firmware $76C9-$76F5: negative relative LBA in Index 00 pregap is 32-bit two's complement. */
+				if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && SubQBuf[2] == 0x00 && tmp_lba != 0)
+					tmp_lba = (uint32)(-(int32)tmp_lba);
 
 				data_in[offset++] = tmp_lba >> 24;
 				data_in[offset++] = tmp_lba >> 16;
@@ -2991,23 +3989,62 @@ static void DoREADSUBCHANNEL(const uint8 *cdb)
 				data_in[offset++] = 0x00;
 				data_in[offset++] = 0x00;
 			}
-			data_in[offset++] = 0x00;	// MCVal and reserved.
-			for(uint_fast8_t i = 0; i < 15; i++)
+			uint8 *SubQMCN = cd.SubQBuf[QMode_MCN];
+			if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && (SubQMCN[0] & 0x0F) == QMode_MCN)
+			{
+				data_in[offset++] = 0x80;	// MCVal = 1
+				for(int i = 0; i < 13; i++)
+				{
+					uint8 b = SubQMCN[1 + (i >> 1)];
+					uint8 nib = (i & 1) ? (b & 0x0F) : ((b >> 4) & 0x0F);
+					data_in[offset++] = (uint8)('0' + (nib <= 9 ? nib : 0));
+				}
 				data_in[offset++] = 0x00;
+				data_in[offset++] = 0x00;
+			}
+			else
+			{
+				data_in[offset++] = 0x00;	// MCVal and reserved.
+				for(uint_fast8_t i = 0; i < 15; i++)
+					data_in[offset++] = 0x00;
+			}
 		}
 		// Track ISRC
 		if(!DataFormat || DataFormat == 0x03)
 		{
 			if(DataFormat == 0x03)
 			{
-				uint8 *SubQBuf = cd.SubQBuf[QMode_Time];	// FIXME
+				uint8 *SubQBuf = cd.SubQBuf[QMode_Time];
 				data_in[offset++] = ((SubQBuf[0] & 0x0F) << 4) | ((SubQBuf[0] & 0xF0) >> 4); // Control/adr
-				data_in[offset++] = TrackNum;	// From sub Q or from parameter?
+				data_in[offset++] = TrackNum;
 				data_in[offset++] = 0x00;		// Reserved.
 			}
-			data_in[offset++] = 0x00; // TCVal and reserved
-			for(uint_fast8_t i = 0; i < 15; i++)
+			uint8 *SubQISRC = cd.SubQBuf[QMode_ISRC];
+			if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && (SubQISRC[0] & 0x0F) == QMode_ISRC)
+			{
+				data_in[offset++] = 0x80; // TCVal = 1
+				/* 5 x 6-bit chars packed into bytes 1..4 (30 bits + 2 zero bits) */
+				uint32 bits = ((uint32)SubQISRC[1] << 24) | ((uint32)SubQISRC[2] << 16) |
+				              ((uint32)SubQISRC[3] << 8) | (uint32)SubQISRC[4];
+				for(int i = 0; i < 5; i++)
+					data_in[offset++] = (uint8)PCFXDecodeISRCChar((uint8)((bits >> (26 - i * 6)) & 0x3F));
+				/* 7 BCD digits in bytes 5..8 (high nibble of byte 5 .. high nibble of byte 8) */
+				for(int i = 0; i < 7; i++)
+				{
+					uint8 b = SubQISRC[5 + (i >> 1)];
+					uint8 nib = (i & 1) ? (b & 0x0F) : ((b >> 4) & 0x0F);
+					data_in[offset++] = (uint8)('0' + (nib <= 9 ? nib : 0));
+				}
 				data_in[offset++] = 0x00;
+				data_in[offset++] = 0x00;
+				data_in[offset++] = 0x00;
+			}
+			else
+			{
+				data_in[offset++] = 0x00; // TCVal and reserved
+				for(uint_fast8_t i = 0; i < 15; i++)
+					data_in[offset++] = 0x00;
+			}
 		}
 	}
 
@@ -3028,11 +4065,18 @@ static void DoNEC_READSUBQ(const uint8 *cdb)
 	uint8 data_in[10];
 	const uint8 alloc_size = (cdb[1] < 10) ? cdb[1] : 10;
 
+	/* Firmware $6F98: cdb[1] == 0 returns STATUS_GOOD directly without entering DATA_IN. */
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && alloc_size == 0)
+	{
+		SendStatusAndMessage(STATUS_GOOD, 0x00);
+		return;
+	}
+
 	memset(data_in, 0x00, 10);
 
 	if(cdda.CDDAStatus == CDDASTATUS_PAUSED)
-		data_in[0] = 2;		// Pause
-	else if(cdda.CDDAStatus == CDDASTATUS_PLAYING || cdda.CDDAStatus == CDDASTATUS_SCANNING) // FIXME:  Is this the correct status code for scanning playback?
+		data_in[0] = (WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && cdda.PauseType == 1) ? 1 : 2;	// 1 = Still (DAh), 2 = Pause (D8h)
+	else if(cdda.CDDAStatus == CDDASTATUS_PLAYING || cdda.CDDAStatus == CDDASTATUS_SCANNING)
 		data_in[0] = 0;		// Playing
 	else
 		data_in[0] = 3;		// Stopped
@@ -3057,12 +4101,13 @@ static void DoTESTUNITREADY(const uint8 *cdb)
 
 static void DoNEC_PAUSE(const uint8 *cdb)
 {
-	if(cdda.CDDAStatus != CDDASTATUS_STOPPED) // Hmm, should we give an error if it tries to pause and it's already paused?
+	if(cdda.CDDAStatus != CDDASTATUS_STOPPED)
 	{
 		cdda.CDDAStatus = CDDASTATUS_PAUSED;
+		cdda.PauseType = 1;	// Still
 		SendStatusAndMessage(STATUS_GOOD, 0x00);
 	}
-	else // Definitely give an error if it tries to pause when no track is playing!
+	else
 	{
 		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_AUDIO_NOT_PLAYING);
 	}
@@ -3071,24 +4116,67 @@ static void DoNEC_PAUSE(const uint8 *cdb)
 static void DoNEC_SCAN(const uint8 *cdb)
 {
 	uint32 sector_tmp = 0;
-	// 0: 0xD2
-	// 1: 0x03 = reverse scan, 0x02 = forward scan
-	// 2: End M
-	// 3: End S
-	// 4: End F
+	uint8 asc = 0;
+
+	/* Firmware $6E95-$6F25:
+	 *  - requires audio play/pause/scan state, else NOT AUDIO PLAY STATE (2Ch)
+	 *  - validates NEC TYPE address with TNO=00 allowed (00:02:00 reverse scan target)
+	 *  - cdb[1] bit 0 = direction (0=fwd, 1=rev), bit 1 = speed (0=low, 1=high)
+	 *  - cdb[1] == 0x00 IS valid (low-speed forward scan) */
+	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+	{
+		if(cdda.CDDAStatus == CDDASTATUS_STOPPED)
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_AUDIO_NOT_PLAYING);
+			return;
+		}
+		if(cdb[1] & ~0x03)
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
+		}
+		if(!PCFXDecodeTypeAddress(cdb, 10, true, true, true, &sector_tmp, &asc))
+		{
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, asc);
+			return;
+		}
+
+		const bool reverse = (cdb[1] & 0x01) != 0;
+		/* Firmware $6EB1-$6EEB: if target is already behind scan direction, return GOOD without scanning. */
+		if((!reverse && read_sec >= sector_tmp) || (reverse && read_sec <= sector_tmp))
+		{
+			SendStatusAndMessage(STATUS_GOOD, 0x00);
+			return;
+		}
+
+		cdda.ScanMode = cdb[1] & 0x03;
+		cdda.scan_sec_end = sector_tmp;
+		cdda.CDDAStatus = CDDASTATUS_SCANNING;
+		SendStatusAndMessage(STATUS_GOOD, 0x00);
+		return;
+	}
 
 	switch (cdb[9] & 0xc0)
 	{
 		default:
-		break;
+			CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			return;
 		case 0x00:
 			sector_tmp = (cdb[3] << 16) | (cdb[4] << 8) | cdb[5];
 		break;
 		case 0x40:
 			sector_tmp = AMSF_to_LBA(BCD_to_U8(cdb[2]), BCD_to_U8(cdb[3]), BCD_to_U8(cdb[4]));
 		break;
-		case 0x80:	// FIXME: error on invalid track number???
-			sector_tmp = toc.tracks[BCD_to_U8(cdb[2])].lba;
+		case 0x80:
+		{
+			uint8 track;
+			if(!BCD_to_U8_check(cdb[2], &track) || track > toc.last_track + 1)
+			{
+				CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+				return;
+			}
+			sector_tmp = (track == 0) ? 0 : toc.tracks[(track == toc.last_track + 1) ? 100 : track].lba;
+		}
 		break;
 	}
 
@@ -3097,10 +4185,7 @@ static void DoNEC_SCAN(const uint8 *cdb)
 
 	if(cdda.CDDAStatus != CDDASTATUS_STOPPED)
 	{
-		if(cdda.ScanMode)
-		{
-			cdda.CDDAStatus = CDDASTATUS_SCANNING;
-		}
+		cdda.CDDAStatus = CDDASTATUS_SCANNING;
 	}
 	SendStatusAndMessage(STATUS_GOOD, 0x00);
 }
@@ -3154,7 +4239,7 @@ static const int32 RequiredCDBLen[16] =
 static SCSICH PCFXCommandDefs[] =
 {
  { 0x00, SCF_REQUIRES_MEDIUM, DoTESTUNITREADY, "Test Unit Ready" },
- { 0x01, 0/* ? */, DoREZEROUNIT, "Rezero Unit" },
+ { 0x01, SCF_REQUIRES_MEDIUM, DoREZEROUNIT, "Rezero Unit" },
  { 0x03, 0, DoREQUESTSENSE, "Request Sense" },
  { 0x08, SCF_REQUIRES_MEDIUM, DoREAD6, "Read(6)" },
  { 0x0B, SCF_REQUIRES_MEDIUM, DoSEEK6, "Seek(6)" },
@@ -3239,20 +4324,68 @@ static void PCFX_DeferCC(float ms, int key, int asc, int ascq)
 	PCFXDeferAscq = ascq;
 }
 
-/* A command whose firmware latency has elapsed: apply the post-reset behaviour, then run it. */
+/* A command whose firmware latency has elapsed: apply firmware $0A4E -> $465B precedence, then run it. */
 static void PCFXRunDeferredCommand(void)
 {
 	const uint8 cmd = PCFXCmdCdb[0];
+	const int32 cdb_len = RequiredCDBLen[cmd >> 4];
 	const bool media_address = (cmd == 0x08 || cmd == 0x28 || cmd == 0xA8 || cmd == 0x44 ||
 	                            cmd == 0x0B || cmd == 0x2B || cmd == 0x34);
 
-	if(cmd != 0x12 && cmd != 0x03 && PCFXUnitAttention)
+	/* 1. UNIT ATTENTION (29h reset / 28h disc change) before unknown-opcode and tray/disc checks
+	 *    for all opcodes except 12h (INQUIRY), 0Dh (NOP), and 03h (REQUEST SENSE). */
+	if(cmd != 0x12 && cmd != 0x03 && cmd != 0x0D)
 	{
-		PCFXUnitAttention = false;
-		PCFXCDTRACE("UNIT ATTENTION after bus reset");
-		CommandCCError(SENSEKEY_UNIT_ATTENTION, NSE_UNIT_ATTENTION_RESET);
+		if(PCFXUnitAttention)
+		{
+			PCFXUnitAttention = false;
+			PCFXCDTRACE("UNIT ATTENTION after bus reset");
+			CommandCCError(SENSEKEY_UNIT_ATTENTION, NSE_UNIT_ATTENTION_RESET);
+			return;
+		}
+		if(cd.DiscChanged)
+		{
+			cd.DiscChanged = false;
+			PCFXCDTRACE("UNIT ATTENTION disc changed");
+			CommandCCError(SENSEKEY_UNIT_ATTENTION, NSE_DISC_CHANGED);
+			return;
+		}
+	}
+
+	/* 2. Unknown opcode check. */
+	if(!PCFXCmdFunc)
+	{
+		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_COMMAND);
 		return;
 	}
+
+	/* 3. Control byte bits 0..5 ($498E, $49A3: ONI A, $3F) on every command. */
+	if(PCFXCmdCdb[cdb_len - 1] & 0x3F)
+	{
+		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+		return;
+	}
+
+	/* 4. LUN != 0 ($469F/$49C7) on every command except 12h (INQUIRY) and 0Dh (NOP). */
+	if(cmd != 0x12 && cmd != 0x0D && (PCFXCmdCdb[1] & 0xE0))
+	{
+		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+		return;
+	}
+
+	/* 5. Tray open / No disc checks for medium-requiring commands. */
+	if(TrayOpen && (PCFXCmdFlags & SCF_REQUIRES_MEDIUM))
+	{
+		CommandCCError(SENSEKEY_NOT_READY, NSE_TRAY_OPEN);
+		return;
+	}
+	if(!Cur_CDIF && (PCFXCmdFlags & SCF_REQUIRES_MEDIUM))
+	{
+		CommandCCError(SENSEKEY_NOT_READY, NSE_NO_DISC);
+		return;
+	}
+
+	/* 6. Post-reset drive initialisation gating. */
 	if(media_address && PCFXInitTimer > 0)
 	{
 		PCFXCDTRACE("drive still initialising after reset: END OF VOLUME");
@@ -3268,6 +4401,10 @@ static void PCFXRunDeferredCommand(void)
 		CommandCCError(SENSEKEY_NOT_READY, NSE_DRIVE_NOT_READY);
 		return;
 	}
+
+	/* Clear 42h audio-completed latch on any non-42h/DDh/DEh command (firmware $72A2-$72BD). */
+	if(cmd != 0x42 && cmd != 0xDD && cmd != 0xDE)
+		cdda.AudioCompleted = false;
 
 	{
 		const bool prev_ps = (cdda.CDDAStatus == CDDASTATUS_PLAYING || cdda.CDDAStatus == CDDASTATUS_SCANNING);
@@ -3379,10 +4516,14 @@ static inline void RunCDDA(uint32 system_timestamp, int32 run_time)
 					{
 						case PLAYMODE_SILENT:
 						case PLAYMODE_NORMAL:
+						case PLAYMODE_MONO_LEFT:
+						case PLAYMODE_MONO_RIGHT:
 							cdda.CDDAStatus = CDDASTATUS_STOPPED;
+							cdda.AudioCompleted = true;
 						break;
 						case PLAYMODE_INTERRUPT:
 							cdda.CDDAStatus = CDDASTATUS_STOPPED;
+							cdda.AudioCompleted = true;
 							CDIRQCallback(SCSICD_IRQ_DATA_TRANSFER_DONE);
 						break;
 						case PLAYMODE_LOOP:
@@ -3392,18 +4533,36 @@ static inline void RunCDDA(uint32 system_timestamp, int32 run_time)
 
 					// If CDDA playback is stopped, break out of our while(CDDADiv ...) loop and don't play any more sound!
 					if(cdda.CDDAStatus == CDDASTATUS_STOPPED)
+					{
+						if(PCFXBlockingAudioPlay)
+						{
+							PCFXBlockingAudioPlay = false;
+							SendStatusAndMessage(STATUS_GOOD, 0x00);
+						}
 						break;
+					}
 				}
 
 				// Don't play past the user area of the disc.
 				if(read_sec >= toc.tracks[100].lba)
 				{
 					cdda.CDDAStatus = CDDASTATUS_STOPPED;
+					cdda.AudioCompleted = true;
+					if(PCFXBlockingAudioPlay)
+					{
+						PCFXBlockingAudioPlay = false;
+						SendStatusAndMessage(STATUS_GOOD, 0x00);
+					}
 					break;
 				}
 				if(TrayOpen)
 				{
 					cdda.CDDAStatus = CDDASTATUS_STOPPED;
+					if(PCFXBlockingAudioPlay)
+					{
+						PCFXBlockingAudioPlay = false;
+						CommandCCError(SENSEKEY_NOT_READY, NSE_TRAY_OPEN);
+					}
 					break;
 				}
 
@@ -3426,20 +4585,21 @@ static inline void RunCDDA(uint32 system_timestamp, int32 run_time)
 				if(cdda.CDDAStatus == CDDASTATUS_SCANNING)
 				{
 					int64 tmp_read_sec = read_sec;
+					const int64 step = (cdda.ScanMode & 2) ? 24 : 6;
 
 					if(cdda.ScanMode & 1)
 					{
-						tmp_read_sec -= 24;
-						if(tmp_read_sec < cdda.scan_sec_end)
+						tmp_read_sec -= step;
+						if(tmp_read_sec < (int64)cdda.scan_sec_end)
 							tmp_read_sec = cdda.scan_sec_end;
 					}
 					else
 					{
-						tmp_read_sec += 24;
-						if(tmp_read_sec > cdda.scan_sec_end)
+						tmp_read_sec += step;
+						if(tmp_read_sec > (int64)cdda.scan_sec_end)
 							tmp_read_sec = cdda.scan_sec_end;
 					}
-					read_sec = tmp_read_sec;
+					read_sec = (uint32)tmp_read_sec;
 				}
 				else
 					read_sec++;
@@ -3452,8 +4612,23 @@ static inline void RunCDDA(uint32 system_timestamp, int32 run_time)
 
 			if(!(cd.SubQBuf_Last[0] & 0x40) && cdda.PlayMode != PLAYMODE_SILENT)
 			{
-				sample[0] += (cdda.CDDASectorBuffer[cdda.CDDAReadPos * 2 + cdda.OutPortChSelectCache[0]] * cdda.OutPortVolumeCache[0]) >> 16;
-				sample[1] += (cdda.CDDASectorBuffer[cdda.CDDAReadPos * 2 + cdda.OutPortChSelectCache[1]] * cdda.OutPortVolumeCache[1]) >> 16;
+				if(cdda.PlayMode == PLAYMODE_MONO_LEFT)
+				{
+					int32 s = (cdda.CDDASectorBuffer[cdda.CDDAReadPos * 2 + 0] * cdda.OutPortVolumeCache[0]) >> 16;
+					sample[0] += s;
+					sample[1] += s;
+				}
+				else if(cdda.PlayMode == PLAYMODE_MONO_RIGHT)
+				{
+					int32 s = (cdda.CDDASectorBuffer[cdda.CDDAReadPos * 2 + 1] * cdda.OutPortVolumeCache[1]) >> 16;
+					sample[0] += s;
+					sample[1] += s;
+				}
+				else
+				{
+					sample[0] += (cdda.CDDASectorBuffer[cdda.CDDAReadPos * 2 + cdda.OutPortChSelectCache[0]] * cdda.OutPortVolumeCache[0]) >> 16;
+					sample[1] += (cdda.CDDASectorBuffer[cdda.CDDAReadPos * 2 + cdda.OutPortChSelectCache[1]] * cdda.OutPortVolumeCache[1]) >> 16;
+				}
 			}
 
 			uint32 synthtime = ((system_timestamp + (cdda.CDDADiv >> 16))) / cdda.CDDATimeDiv;
@@ -3558,6 +4733,39 @@ static inline void RunCDRead(int32 run_time)
 					cd.data_transfer_done = false;
 					CommandCCError(SENSEKEY_ILLEGAL_REQUEST);
 				}
+				else if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && PCFXMode.scsi2 && PCFXMode.density == 0x82)
+				{
+					/* Density 0x82: raw 2352-byte CD-DA audio stream reads (firmware $5F98-$611C). */
+					if(toc.tracks[TOC_FindTrackByLBA(&toc, SectorAddr)].control & 0x4)
+					{
+						SCSI_FIFO_Flush(din);
+						cd.data_transfer_done = false;
+						PCFXSetSenseInfo(SectorAddr);
+						CommandCCError(SENSEKEY_MEDIUM_ERROR, NSE_NOT_AUDIO_TRACK);
+					}
+					else
+					{
+						memcpy(cd.SubPWBuf, tmp_read_buf + 2352, 96);
+						SCSI_FIFO_Write(din, tmp_read_buf, 2352);
+						GenSubQFromSubPW();
+						CDIRQCallback(SCSICD_IRQ_DATA_TRANSFER_READY);
+						if(PCFX_ShouldEmulateSeek())
+							pcfx_head_pos = SectorAddr;
+						PCFXIdleClocks = 0;
+						SectorAddr++;
+						SectorCount--;
+						if(CurrentPhase != PHASE_DATA_IN)
+							ChangePhase(PHASE_DATA_IN);
+						if(SectorCount)
+						{
+							cd.data_transfer_done = false;
+							CDReadTimer += PCFX_SpinSectorClocks();
+							if(CDReadTimer <= 0) CDReadTimer = 1;
+						}
+						else
+							cd.data_transfer_done = true;
+					}
+				}
 				else if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD &&
 				        !(toc.tracks[TOC_FindTrackByLBA(&toc, SectorAddr)].control & 0x4))
 				{
@@ -3565,6 +4773,7 @@ static inline void RunCDRead(int32 run_time)
 					SCSI_FIFO_Flush(din);
 					cd.data_transfer_done = false;
 					PCFXCDTRACE("LBA %u: READ reached an audio track", SectorAddr);
+					PCFXSetSenseInfo(SectorAddr);
 					CommandCCError(SENSEKEY_MEDIUM_ERROR, NSE_NOT_DATA_TRACK);
 				}
 				else if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && PCFXEccWindowMode2(tmp_read_buf))
@@ -3576,6 +4785,8 @@ static inline void RunCDRead(int32 run_time)
 					SCSI_FIFO_Flush(din);
 					cd.data_transfer_done = false;
 					CDReadTimer = 0;
+					PCFXIncECCErrorCount();
+					PCFXSetSenseInfo(SectorAddr);
 					PCFX_DeferCC(270.0f * PCFX_FIELD_MS, SENSEKEY_MEDIUM_ERROR, 0x11, 0x00);
 				}
 				else if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD &&
@@ -3601,7 +4812,7 @@ static inline void RunCDRead(int32 run_time)
                         payload_off = 0;
                         payload_size = 2352;
                     }
-                    else if(!PCFXModeView(&PCFXMode, &payload_off, &payload_size))
+                    else if(!PCFXSectorView(&PCFXMode, tmp_read_buf, &payload_off, &payload_size))
                     {
                         SCSI_FIFO_Flush(din);
                         cd.data_transfer_done = false;
@@ -3657,6 +4868,33 @@ static inline void RunCDRead(int32 run_time)
 }
 
 
+/* Continuous subcode pins (SCOR ~150 Hz / WFCK ~14.7 kHz at 2x) even during data/idle
+ * when a disc is loaded (DSLogic capture: SCOR/WFCK run continuously whenever disc is spinning). */
+static inline void RunSubcodeIdle(int32 run_time)
+{
+	if(WhichSystem != SCSICD_PCFX || PCFXLegacyCD || !CDStuffSubchannels || !Cur_CDIF || TrayOpen)
+		return;
+	if(cdda.CDDAStatus == CDDASTATUS_PLAYING || cdda.CDDAStatus == CDDASTATUS_SCANNING)
+		return;
+	if(PCFXIdleClocks > PCFXSpinDownClocks())
+		return;
+
+	/* 2x speed: 150 sectors/s * 98 subcode bytes/sector = 14700 bytes/s (~1461 clocks @ 21.477 MHz). */
+	const int32 step_clocks = (int32)(System_Clock / 14700U);
+	if(step_clocks <= 0)
+		return;
+
+	PCFXSubcodeAcc += run_time;
+	while(PCFXSubcodeAcc >= step_clocks)
+	{
+		PCFXSubcodeAcc -= step_clocks;
+		const int subindex = PCFXSubcodePos - 2;
+		CDStuffSubchannels((subindex >= 0) ? cd.SubPWBuf[subindex] : 0x00, subindex);
+		if(++PCFXSubcodePos >= 98)
+			PCFXSubcodePos = 0;
+	}
+}
+
 uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 {
 	int32 run_time = system_timestamp - lastts;
@@ -3669,6 +4907,7 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 	RunPCFXLatency(run_time);
 	RunCDRead(run_time);
 	RunCDDA(system_timestamp, run_time);
+	RunSubcodeIdle(run_time);
 
 	bool ResetNeeded = false;
 
@@ -3707,17 +4946,62 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 	{
 		if(!SEL_signal)
 			PCFXSelWait = PCFXSelOK = 0;
-		else if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && PCFXSelTick() && !PCFXSelOK &&
-		        (cdda.CDDAStatus == CDDASTATUS_PLAYING || cdda.CDDAStatus == CDDASTATUS_SCANNING))
-			PCFXSelWait = 1;
+		else if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+		{
+			/* Firmware $45B0-$45EC: drive target ID is 2 (bit mask 0x04).
+			 * Ignore SEL if target bit 0x04 is not set, or if >1 initiator bit is set.
+			 * If 0 initiator bits are set, C4CBh = C4CCh (2) -> RESERVE/RELEASE returns 2Fh. */
+			const uint8 db = DB_signal;
+			if(!(db & 0x04))
+			{
+				PCFXSelWait = PCFXSelOK = 0;
+			}
+			else
+			{
+				const uint8 init_bits = db & ~0x04;
+				int init_count = 0;
+				uint8 init_id = 2;
+				for(uint8 b = 0; b < 8; b++)
+				{
+					if(init_bits & (1u << b))
+					{
+						init_count++;
+						init_id = b;
+					}
+				}
+				if(init_count > 1)
+				{
+					PCFXSelWait = PCFXSelOK = 0;
+				}
+				else if(PCFXSelTick() && !PCFXSelOK &&
+				        (cdda.CDDAStatus == CDDASTATUS_PLAYING || cdda.CDDAStatus == CDDASTATUS_SCANNING))
+				{
+					PCFXSelWait = 1;
+				}
+				else
+				{
+					PCFXSelWait = PCFXSelOK = 0;
+					PCFXInitiatorID = (init_count == 1) ? init_id : 2;
+					/* Firmware $45F5: if ATN is asserted with SEL, enter MESSAGE OUT before COMMAND. */
+					if(ATN_signal)
+					{
+						PCFXMsgOutResumePhase = PHASE_COMMAND;
+						ChangePhase(PHASE_MESSAGE_OUT);
+					}
+					else
+						ChangePhase(PHASE_COMMAND);
+				}
+			}
+		}
 		else
 		{
 			PCFXSelWait = PCFXSelOK = 0;
 			ChangePhase(PHASE_COMMAND);
 		}
 	}
-	else if(ATN_signal && !REQ_signal && !ACK_signal)
+	else if(ATN_signal && CurrentPhase != PHASE_MESSAGE_OUT && !REQ_signal && !ACK_signal)
 	{
+		PCFXMsgOutResumePhase = CurrentPhase;
 		ChangePhase(PHASE_MESSAGE_OUT);
 	}
 	else 
@@ -3725,13 +5009,18 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 		switch(CurrentPhase)
 		{
 		  case PHASE_COMMAND:
+			if(PCFXReqWait == 0 && !REQ_signal && !ACK_signal && !PCFXCmdWaitingForExec)
+			{
+			 PCFXReqWait = -1;
+			 SetREQ(true);
+			}
 			if(REQ_signal && ACK_signal)	// Data bus is valid nowww
 			{
-			 cd.command_buffer[cd.command_buffer_pos++] = cd_bus.DB;
+			 cd.command_buffer[cd.command_buffer_pos++] = DB_signal;
 			 SetREQ(false);
 			}
 
-			if(!REQ_signal && !ACK_signal && cd.command_buffer_pos)	// Received at least one byte, what should we do?
+			if(!REQ_signal && !ACK_signal && cd.command_buffer_pos && !PCFXCmdWaitingForExec)	// Received at least one byte, what should we do?
 			{
 			 if(cd.command_buffer_pos == RequiredCDBLen[cd.command_buffer[0] >> 4])
 			 {
@@ -3741,12 +5030,7 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 			  while(cmd_info_ptr->pretty_name && cmd_info_ptr->cmd != cd.command_buffer[0])
 			   cmd_info_ptr++;
 
-			  if(cmd_info_ptr->pretty_name == NULL)	// Command not found!
-			  {
-			   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_COMMAND);
-			   cd.command_buffer_pos = 0;
-			  }
-			  else if(KING_PIOBusWedgedNow())
+			  if(KING_PIOBusWedgedNow())
 			  {
 			   /* KING CPU-PIO read-failure model: the bus is poisoned (a
 			    * CPU-PIO read under a hot timer IRQ failed earlier -- see
@@ -3756,6 +5040,52 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 			    * SENSE, SEEK repositioning) fails as instantly as probe 027
 			    * measured on hardware.  Only RST clears this. */
 			   PIOWedgeDropToBusFree();
+			   cd.command_buffer_pos = 0;
+			  }
+			  else if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+			  {
+			   const uint8 op = cd.command_buffer[0];
+			   const int32 cdb_len = RequiredCDBLen[op >> 4];
+
+			   if(PCFXCDTrace)
+			   {
+			    fprintf(stderr, "[CD] f%lld cdb:", (long long)(monotonic_timestamp / 358995));
+			    for(int q = 0; q < cdb_len; q++) fprintf(stderr, " %02x", cd.command_buffer[q]);
+			    fprintf(stderr, "  (%s)\n", cmd_info_ptr->pretty_name ? cmd_info_ptr->pretty_name : "UNKNOWN");
+			   }
+
+			   PCFXCmdWaitingForExec = true;
+
+			   if(op == 0x12 || op == 0x03 || op == 0x0D)
+			   {
+			    /* Immediate commands (no UA consumption, no firmware delay):
+			     * still check Control byte bits 0..5 ($498E) and LUN != 0 (for 03h). */
+			    if(cd.command_buffer[cdb_len - 1] & 0x3F)
+			     CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			    else if(op == 0x03 && (cd.command_buffer[1] & 0xE0))
+			     CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
+			    else
+			     cmd_info_ptr->func(cd.command_buffer);
+			   }
+			   else
+			   {
+			    /* Defer through PCFXRunDeferredCommand() which enforces exact firmware precedence:
+			     * UA (29h/28h) -> Unknown Opcode -> Control/LUN -> Tray/Disc -> InitTimer -> Handler. */
+			    memcpy(PCFXCmdCdb, cd.command_buffer, sizeof(PCFXCmdCdb));
+			    PCFXCmdFunc = cmd_info_ptr->pretty_name ? cmd_info_ptr->func : NULL;
+			    PCFXCmdFlags = cmd_info_ptr->pretty_name ? cmd_info_ptr->flags : 0;
+			    {
+			     const bool rd = op == 0x08 || op == 0x28 || op == 0xA8;
+			     PCFXCmdTimer = PCFX_MSToClocks((rd ? (PCFX_CDR() ? PCFX_READ_LATENCY_FIELDS : 0.0f) : PCFXLatencyFields()) * PCFX_FIELD_MS);
+			    }
+			    if(PCFXCmdTimer < 1)
+			     PCFXCmdTimer = 1;
+			   }
+			   cd.command_buffer_pos = 0;
+			  }
+			  else if(cmd_info_ptr->pretty_name == NULL)	// Command not found!
+			  {
+			   CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_COMMAND);
 			   cd.command_buffer_pos = 0;
 			  }
 			  else
@@ -3777,31 +5107,7 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 			   {
 			bool prev_ps = (cdda.CDDAStatus == CDDASTATUS_PLAYING || cdda.CDDAStatus == CDDASTATUS_SCANNING);
 
-				if(PCFXCDTrace)
-				{
-					fprintf(stderr, "[CD] f%lld cdb:", (long long)(monotonic_timestamp / 358995));
-					for(int q = 0; q < 12; q++) fprintf(stderr, " %02x", cd.command_buffer[q]);
-					fprintf(stderr, "  (%s)\n", cmd_info_ptr->pretty_name);
-				}
-				if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && cd.command_buffer[0] != 0x12 && cd.command_buffer[0] != 0x03)
-				{
-					/* Real firmware latency (see the measurements note above): the target stays in COMMAND
-					 * phase, REQ low, until it has decided what to do with the CDB. */
-					memcpy(PCFXCmdCdb, cd.command_buffer, sizeof(PCFXCmdCdb));
-					PCFXCmdFunc = cmd_info_ptr->func;
-					PCFXCmdFlags = cmd_info_ptr->flags;
-					{
-						const uint8 op = cd.command_buffer[0];
-						const bool rd = op == 0x08 || op == 0x28 || op == 0xA8;
-						PCFXCmdTimer = PCFX_MSToClocks((rd ? (PCFX_CDR() ? PCFX_READ_LATENCY_FIELDS : 0.0f) : PCFXLatencyFields()) * PCFX_FIELD_MS);
-					}
-					if(PCFXCmdTimer < 1)
-						PCFXCmdTimer = 1;	/* zero latency: run on the next scheduler step */
-				}
-				else
-				{
-					cmd_info_ptr->func(cd.command_buffer);
-				}
+				cmd_info_ptr->func(cd.command_buffer);
 
 			bool new_ps = (cdda.CDDAStatus == CDDASTATUS_PLAYING || cdda.CDDAStatus == CDDASTATUS_SCANNING);
 
@@ -3815,6 +5121,11 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 			   cd.command_buffer_pos = 0;
 			  }
 			 } // end if(cd.command_buffer_pos == RequiredCDBLen[cd.command_buffer[0] >> 4])
+			 else if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+			 {
+			  if(PCFXReqWait < 0)
+			   PCFXReqWait = PCFXNSToClocks(PCFX_CMD_INTER_BYTE_NS);
+			 }
 			 else			// Otherwise, get more data for the command!
 			  SetREQ(true);
 			}
@@ -3823,7 +5134,16 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 		  case PHASE_DATA_OUT:
 			if(REQ_signal && ACK_signal)	// Data bus is valid nowww
 			{
-			 cd.data_out[cd.data_out_pos++] = cd_bus.DB;
+			 if(cd.command_buffer[0] == 0x3B)
+			 {
+			  if(PCFXBufTransferOffset < sizeof(PCFXDriveBuf))
+			   PCFXDriveBuf[PCFXBufTransferOffset++] = DB_signal;
+			  cd.data_out_pos++;
+			 }
+			 else if(cd.data_out_pos < sizeof(cd.data_out))
+			  cd.data_out[cd.data_out_pos++] = DB_signal;
+			 else
+			  cd.data_out_pos++;
 			 SetREQ(false);
 			}
 			else if(!REQ_signal && !ACK_signal && cd.data_out_pos)
@@ -3833,7 +5153,13 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 			  cd.data_out_pos = 0;
 
 			  if(cd.command_buffer[0] == 0x15)
-			FinishMODESELECT6(cd.data_out, cd.data_out_size);
+			   FinishMODESELECT6(cd.data_out, cd.data_out_size);
+			  else if(cd.command_buffer[0] == 0x3B)
+			  {
+			   PCFXBufTransferLeft = 0;
+			   PCFXWriteBufDone = true;
+			   SendStatusAndMessage(STATUS_GOOD, 0x00);
+			  }
 			  else	// Error out here?  It shouldn't be reached:
 			   SendStatusAndMessage(STATUS_GOOD, 0x00);
 			 }
@@ -3846,19 +5172,75 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 			case PHASE_MESSAGE_OUT:
 			if(REQ_signal && ACK_signal)
 			{
+				PCFXMsgOutByte = DB_signal;
+				PCFXMsgOutGotByte = true;
 				SetREQ(false);
+			}
+			else if(!REQ_signal && !ACK_signal && PCFXMsgOutGotByte)
+			{
+				PCFXMsgOutGotByte = false;
+				const uint8 msg = PCFXMsgOutByte;
 
-				// ABORT message is 0x06, but the code isn't set up to be able to recover from a MESSAGE OUT phase back to the previous phase, so we treat any message as an ABORT.
-				// Real tests are needed on the PC-FX to determine its behavior.
-				//  (Previously, ATN emulation was a bit broken, which resulted in the wrong data on the data bus in this code path in at least "Battle Heat", but it's fixed now and 0x06 is on the data bus).
-				SCSI_FIFO_Flush(din);
-				cd.data_out_pos = cd.data_out_size = 0;
-				SectorCount = 0;
+				if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
+				{
+					/* Firmware $45EE-$4645, $484E-$4959:
+					 *  0x80..0xFF (IDENTIFY) / 0x08 (NOP): accept and proceed
+					 *  0x0C (BUS DEVICE RESET): hard-reset MCU (UNIT ATTENTION 29h)
+					 *  0x05 (INITIATOR DETECTED ERROR): reset transfer byte index and retry
+					 *  0x06 (ABORT): drop to BUS FREE without stopping background CD-DA
+					 *  anything else: MESSAGE IN 0x07 (MESSAGE REJECT), then resume */
+					if((msg >= 0x80) || msg == 0x08)
+					{
+						if(ATN_signal)
+							SetREQ(true);
+						else
+							ChangePhase(PCFXMsgOutResumePhase);
+					}
+					else if(msg == 0x0C)
+					{
+						VirtualReset();
+					}
+					else if(msg == 0x05)
+					{
+						if(PCFXMsgOutResumePhase == PHASE_COMMAND)
+							cd.command_buffer_pos = 0;
+						else if(PCFXMsgOutResumePhase == PHASE_DATA_OUT)
+							cd.data_out_pos = 0;
+						ChangePhase(PCFXMsgOutResumePhase);
+					}
+					else if(msg == 0x06)
+					{
+						SCSI_FIFO_Flush(din);
+						cd.data_out_pos = cd.data_out_size = 0;
+						cd.command_buffer_pos = 0;
+						SectorCount = 0;
+						CDReadTimer = 0;
+						PCFXCmdTimer = 0;
+						PCFXDeferCCTimer = 0;
+						PCFXBlockingAudioPlay = false;
+						PCFX_ClearSeekDelay();
+						ChangePhase(PHASE_BUS_FREE);
+					}
+					else
+					{
+						cd.message_pending = 0x07;	/* MESSAGE REJECT */
+						cd.message_sent = false;
+						cd_bus.DB = 0x07;
+						PCFXMsgInRejectResume = true;
+						ChangePhase(PHASE_MESSAGE_IN);
+					}
+				}
+				else
+				{
+					SCSI_FIFO_Flush(din);
+					cd.data_out_pos = cd.data_out_size = 0;
+					SectorCount = 0;
 
-				CDReadTimer = 0;
-				PCFX_ClearSeekDelay();
-				cdda.CDDAStatus = CDDASTATUS_STOPPED;
-				ChangePhase(PHASE_BUS_FREE);
+					CDReadTimer = 0;
+					PCFX_ClearSeekDelay();
+					cdda.CDDAStatus = CDDASTATUS_STOPPED;
+					ChangePhase(PHASE_BUS_FREE);
+				}
 			}
 			break;
 
@@ -3891,6 +5273,19 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 			 //puts("REQ and ACK false");
 			  if(din->in_count == 0)	// aaand we're done!
 			 {
+			  if(cd.command_buffer[0] == 0x3C && PCFXBufTransferLeft > 0)
+			  {
+			   uint32 chunk = PCFXBufTransferLeft;
+			   if(chunk > din->size)
+			    chunk = din->size;
+			   SCSI_FIFO_Write(din, &PCFXDriveBuf[PCFXBufTransferOffset], chunk);
+			   PCFXBufTransferOffset += chunk;
+			   PCFXBufTransferLeft -= chunk;
+			   if(PCFXBufTransferLeft == 0)
+			    cd.data_transfer_done = true;
+			  }
+			  else
+			  {
 			  CDIRQCallback(0x8000 | SCSICD_IRQ_DATA_TRANSFER_READY);
 
 			  if(cd.data_transfer_done)
@@ -3930,6 +5325,7 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 			   cd.data_transfer_done = false;
 			   CDIRQCallback(SCSICD_IRQ_DATA_TRANSFER_DONE);
 			  }
+			  }
 			 }
 			 else
 			 {
@@ -3951,6 +5347,11 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 			break;
 
 		  case PHASE_MESSAGE_IN:
+		   if(PCFXReqWait == 0 && !REQ_signal && !ACK_signal && !cd.message_sent)
+		   {
+			PCFXReqWait = -1;
+			SetREQ(true);
+		   }
 		   if(REQ_signal && ACK_signal)
 		   {
 			SetREQ(false);
@@ -3959,6 +5360,13 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 
 		   if(!REQ_signal && !ACK_signal && cd.message_sent)
 		   {
+			if(PCFXMsgInRejectResume)
+			{
+			 PCFXMsgInRejectResume = false;
+			 cd.message_sent = false;
+			 ChangePhase(PCFXMsgOutResumePhase);
+			 break;
+			}
 			if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
 			{
 			 if(PCFXBsyHoldTimer < 0)
@@ -4258,6 +5666,16 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 
 	if(load)
 	{
+		cd_bus.DB_initiator = 0;
+		PCFXInitiatorID = 7;
+		PCFXCmdWaitingForExec = false;
+		PCFXMsgInRejectResume = false;
+		PCFXMsgOutGotByte = false;
+		PCFXBlockingAudioPlay = false;
+		UpdateMPCache(0x0E);
+		UpdateMPCache(0x28);
+		UpdateMPCache(0x29);
+		UpdateMPCache(0x2B);
 		din->in_count &= din->size - 1;
 		din->read_pos &= din->size - 1;
 		din->write_pos = (din->read_pos + din->in_count) & (din->size - 1);

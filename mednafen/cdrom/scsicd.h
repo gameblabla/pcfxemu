@@ -16,8 +16,9 @@ extern "C" {
 
 typedef struct
 {
- // Data bus(FIXME: we should have a variable for the target and the initiator, and OR them together to be truly accurate).
+ // Data bus: wired-OR of target and initiator outputs.
  uint8_t DB;
+ uint8_t DB_initiator;
 
  uint32_t signals;
 
@@ -53,7 +54,7 @@ extern scsicd_bus_t cd_bus; // Don't access this structure directly by name outs
 #define CD_signal ((bool)(cd_bus.signals & SCSICD_CD_mask))
 #define ATN_signal ((bool)(cd_bus.signals & SCSICD_kingATN_mask))
 
-#define DB_signal ((uint8_t)cd_bus.DB)
+#define DB_signal ((uint8_t)(cd_bus.DB | cd_bus.DB_initiator))
 
 #define SCSICD_GetDB() DB_signal
 #define SCSICD_GetBSY() BSY_signal

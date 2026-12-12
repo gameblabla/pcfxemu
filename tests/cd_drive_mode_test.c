@@ -46,9 +46,12 @@ static int scsi(const uint8_t *cdb, unsigned cdblen, const uint8_t *out, unsigne
 	int status = -1;
 
 	if(inlen) *inlen = 0;
+	SCSICD_SetDB(0x84);	/* initiator 7 | target 2 */
 	SCSICD_SetSEL(true);
-	run(8);
+	for(unsigned g = 0; g < 10000 && !SCSICD_GetBSY(); g++)
+		run(100);
 	SCSICD_SetSEL(false);
+	SCSICD_SetDB(0);
 
 	for(unsigned guard = 0; guard < 4000000; guard++)
 	{
@@ -84,6 +87,7 @@ static int scsi(const uint8_t *cdb, unsigned cdblen, const uint8_t *out, unsigne
 		SCSICD_SetACK(true);
 		run(8);
 		SCSICD_SetACK(false);
+		SCSICD_SetDB(0);
 		run(8);
 	}
 	if(inlen) *inlen = ii < inmax ? ii : inmax;
@@ -338,8 +342,10 @@ int main(void)
 	assert(vendor_select(0x03, 0) == 0 && read_capacity_bl() == 2340);
 	assert(vendor_select(0x00, 0) == 0);
 	{
-		uint8_t bad[10] = { 0, 0, 0, 0, 0x08, 0, 0, 0, 0, 0 };	/* reserved bit 3 set */
-		assert(mode_select(0, bad, 10) != 0);
+		uint8_t bad_b5[10] = { 0, 0, 0, 0, 0x00, 0x20, 0, 0, 0, 0 };	/* byte 5 bit 5 set (firmware $6964) */
+		assert(mode_select(0, bad_b5, 10) != 0);
+		uint8_t bad_hdr[10] = { 1, 0, 0, 0, 0x00, 0, 0, 0, 0, 0 };	/* header byte 0 != 0 (firmware $6959) */
+		assert(mode_select(0, bad_hdr, 10) != 0);
 		uint8_t bad_retry[10] = { 0, 0, 0, 0, 0x00, 0, 0, 0, 0, 0x1F };
 		assert(mode_select(0, bad_retry, 10) != 0);
 	}
@@ -475,14 +481,14 @@ int main(void)
 		uint32_t t0, us;
 
 		/* 13a: BSY remains asserted 149..166 us after MESSAGE IN ACK falls (hwtest4 Page 8 (c)). */
-		SCSICD_SetSEL(true); run(8); SCSICD_SetSEL(false);
+		SCSICD_SetDB(0x84); SCSICD_SetSEL(true); run(8); SCSICD_SetSEL(false); SCSICD_SetDB(0);
 		for(unsigned guard = 0; guard < 100000; guard++)
 		{
 			run(100);
 			if(!SCSICD_GetREQ()) continue;
 			const uint32_t ph = cd_bus.signals & PH_MASK;
 			if(ph == SCSICD_CD_mask) { SCSICD_SetDB(ci < 6 ? tur[ci++] : 0); }
-			SCSICD_SetACK(true); run(8); SCSICD_SetACK(false); run(8);
+			SCSICD_SetACK(true); run(8); SCSICD_SetACK(false); SCSICD_SetDB(0); run(8);
 			if(ph == PH_MASK) break;	/* MESSAGE IN ACK done */
 		}
 		assert(SCSICD_GetBSY());
@@ -500,7 +506,7 @@ int main(void)
 		 *   3. STATUS REQ rises ~70 us after entering STATUS (total 1110..3185 us from last ACK),
 		 *      firing SCSICD_IRQ_MAGICAL_REQ exactly once. */
 		ci = 0;
-		SCSICD_SetSEL(true); run(8); SCSICD_SetSEL(false);
+		SCSICD_SetDB(0x84); SCSICD_SetSEL(true); run(8); SCSICD_SetSEL(false); SCSICD_SetDB(0);
 		for(unsigned guard = 0; guard < 2000000; guard++)
 		{
 			run(200);
@@ -508,7 +514,7 @@ int main(void)
 			const uint32_t ph = cd_bus.signals & PH_MASK;
 			if(ph == SCSICD_CD_mask) { SCSICD_SetDB(ci < 10 ? cdb[ci++] : 0); }
 			else if(ph == SCSICD_IO_mask) { got++; }
-			SCSICD_SetACK(true); run(8); SCSICD_SetACK(false); run(8);
+			SCSICD_SetACK(true); run(8); SCSICD_SetACK(false); SCSICD_SetDB(0); run(8);
 			if(got == 2048) break;
 		}
 		assert(got == 2048);
@@ -544,6 +550,280 @@ int main(void)
 		SCSICD_SetACK(true); run(8); SCSICD_SetACK(false); run(8);
 		while(SCSICD_GetBSY()) run(20);
 		puts("ok  DATA IN holds 1040..3115 us -> STATUS (REQ=0, no glitch IRQ) -> +70 us STATUS REQ (1110..3185 us total)");
+	}
+
+	/* ---------- 14. Memory-safety / OOB & bounds (PATI 48h, SCAN D2h, Page 2Bh) ---------- */
+	{
+		load("split.cue");
+		uint8_t sbuf[32];
+		unsigned sn;
+		/* PATI: OOB EndTrack=200 and EndTrack < StartTrack must return CHECK CONDITION (22h) without OOB */
+		uint8_t pati_oob[10] = { 0x48, 0, 0, 0, 1, 1, 0, 200, 1, 0 };
+		assert(scsi(pati_oob, 10, NULL, 0, NULL, 0, NULL) != 0);
+		uint8_t rs18[6] = { 0x03, 0, 0, 0, 18, 0 };
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sn == 18);
+		assert((sbuf[2] & 0x0F) == 5 && sbuf[12] == 0x22 && sbuf[8] == 0x10 && sbuf[9] == 0x22 && sbuf[13] == 0x00);
+
+		uint8_t pati_rev[10] = { 0x48, 0, 0, 0, 2, 1, 0, 1, 1, 0 };
+		assert(scsi(pati_rev, 10, NULL, 0, NULL, 0, NULL) != 0);
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[12] == 0x22);
+
+		/* PATI: EndTrack == last_track + 1 (5) is legal */
+		uint8_t pati_lo[10] = { 0x48, 0, 0, 0, 1, 1, 0, 5, 1, 0 };
+		assert(scsi(pati_lo, 10, NULL, 0, NULL, 0, NULL) == 0);
+		/* Stop audio via START/STOP UNIT Start=0 */
+		uint8_t stop_unit[6] = { 0x1B, 0, 0, 0, 0, 0 };
+		assert(scsi(stop_unit, 6, NULL, 0, NULL, 0, NULL) == 0);
+
+		/* AUDIO SCAN (D2h): stopped -> NOT AUDIO PLAY STATE (2Ch) */
+		uint8_t scan_stopped[10] = { 0xD2, 0x00, 0x00, 0, 0, 100, 0, 0, 0, 0x00 };
+		assert(scsi(scan_stopped, 10, NULL, 0, NULL, 0, NULL) != 0);
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[12] == 0x2C);
+
+		/* Start audio at track 1 (paused via D8h), then test D2h OOB TNO=0xFF and valid low-speed fwd scan (cdb[1]=0x00) */
+		uint8_t d8_pause[10] = { 0xD8, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0x80 };
+		assert(scsi(d8_pause, 10, NULL, 0, NULL, 0, NULL) == 0);
+		uint8_t scan_oob[10] = { 0xD2, 0x00, 0xFF, 0, 0, 0, 0, 0, 0, 0x80 };
+		assert(scsi(scan_oob, 10, NULL, 0, NULL, 0, NULL) != 0);
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[12] == 0x22);
+		uint8_t scan_low_fwd[10] = { 0xD2, 0x00, 0x00, 0, 0, 200, 0, 0, 0, 0x00 };
+		assert(scsi(scan_low_fwd, 10, NULL, 0, NULL, 0, NULL) == 0);
+		/* Verify DDh reports Playing (0), not Paused (2) */
+		uint8_t dd10[10] = { 0xDD, 10, 0, 0, 0, 0, 0, 0, 0, 0 };
+		assert(scsi(dd10, 10, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sn == 10 && sbuf[0] == 0);
+
+		/* Mode Page 2Bh: pitch -100 (0x9C) must be rejected with 2Ah (no div-by-zero); -10/+10 accepted */
+		uint8_t p2b_bad[7] = { 0, 0, 0, 0, 0x2B, 0x01, 0x9C };
+		assert(mode_select(1, p2b_bad, 7) != 0);
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[12] == 0x2A);
+		uint8_t p2b_ok[7] = { 0, 0, 0, 0, 0x2B, 0x01, 0xF6 };	/* -10 */
+		assert(mode_select(1, p2b_ok, 7) == 0);
+		p2b_ok[6] = 0x00;
+		assert(mode_select(1, p2b_ok, 7) == 0);
+		puts("ok  PATI OOB/bounds, AUDIO SCAN OOB & low-speed fwd, Page 2Bh pitch bounds");
+	}
+
+	/* ---------- 15. REQUEST SENSE (03h) format, alloc length, clearing, UA ---------- */
+	{
+		uint8_t sbuf[32];
+		unsigned sn;
+		/* Media error at LBA 720 sets Valid bit (0xF0) and LBA in bytes 3..6 */
+		assert(do_read(720, 1, buf, sizeof(buf), &n) != 0);
+		/* 0Dh NOP must NOT clear pending sense */
+		uint8_t nop[6] = { 0x0D, 0, 0, 0, 0, 0 };
+		assert(scsi(nop, 6, NULL, 0, NULL, 0, NULL) == 0);
+		/* Allocation length 0 -> 4 bytes; verify 0xF0 and sense key 3 */
+		uint8_t rs0[6] = { 0x03, 0, 0, 0, 0, 0 };
+		assert(scsi(rs0, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sn == 4);
+		assert(sbuf[0] == 0xF0 && (sbuf[2] & 0x0F) == 3);
+
+		/* Another media error -> check full 18-byte sense (LBA 720 = 0x000002D0, byte 8=0x10, byte 9=0x11, byte 13=0x00) */
+		assert(do_read(720, 1, buf, sizeof(buf), &n) != 0);
+		uint8_t rs14[6] = { 0x03, 0, 0, 0, 14, 0 };
+		assert(scsi(rs14, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sn == 14);
+		assert(sbuf[0] == 0xF0 && sbuf[3] == 0 && sbuf[4] == 0 && sbuf[5] == 0x02 && sbuf[6] == 0xD0);
+		assert(sbuf[8] == 0x10 && sbuf[9] == 0x11 && sbuf[12] == 0x11 && sbuf[13] == 0x00);
+
+		/* Stale sense cleared after a GOOD command (TUR) */
+		assert(do_read(720, 1, buf, sizeof(buf), &n) != 0);
+		uint8_t tur[6] = { 0 };
+		assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) == 0);
+		uint8_t rs18[6] = { 0x03, 0, 0, 0, 18, 0 };
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sn == 18);
+		assert(sbuf[2] == 0 && sbuf[12] == 0);
+
+		/* REQUEST SENSE as first command after bus reset reports 06/29h with GOOD and clears UA */
+		pulse_rst(RST_BIOS_CLOCKS);
+		/* 0Dh NOP must NOT consume UA */
+		assert(scsi(nop, 6, NULL, 0, NULL, 0, NULL) == 0);
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sn == 18);
+		assert((sbuf[2] & 0x0F) == 6 && sbuf[12] == 0x29 && sbuf[8] == 0x10 && sbuf[9] == 0x29);
+		settle();
+		assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) == 0);	/* UA already cleared! */
+		puts("ok  REQUEST SENSE alloc len (0->4, 14, 18), NEC fields, GOOD clearing, UA on 03h");
+	}
+
+	/* ---------- 16. Selection IDs, RESERVE/RELEASE, ATN/MESSAGES, LUN & Control byte ---------- */
+	{
+		uint8_t sbuf[64];
+		unsigned sn;
+		uint8_t rs18[6] = { 0x03, 0, 0, 0, 18, 0 };
+
+		/* Wrong target bit (0x80) and >1 initiator bits (0xC4) must NOT assert BSY */
+		SCSICD_SetDB(0x80); SCSICD_SetSEL(true); run(100); assert(!SCSICD_GetBSY()); SCSICD_SetSEL(false); SCSICD_SetDB(0); run(20);
+		SCSICD_SetDB(0xC4); SCSICD_SetSEL(true); run(100); assert(!SCSICD_GetBSY()); SCSICD_SetSEL(false); SCSICD_SetDB(0); run(20);
+
+		/* 0 initiator bits (0x04): RESERVE (16h) returns 2Fh INITIATOR'S ID UNDEFINED */
+		{
+			uint8_t res[6] = { 0x16, 0, 0, 0, 0, 0 };
+			unsigned ci = 0; int st = -1;
+			SCSICD_SetDB(0x04); SCSICD_SetSEL(true); run(8); SCSICD_SetSEL(false); SCSICD_SetDB(0);
+			assert(SCSICD_GetBSY());
+			for(unsigned g = 0; g < 1000000; g++) {
+				run(400);
+				if(!SCSICD_GetBSY() && st >= 0) break;
+				if(!SCSICD_GetREQ()) continue;
+				uint32_t ph = cd_bus.signals & PH_MASK;
+				if(ph == SCSICD_CD_mask) SCSICD_SetDB(ci < 6 ? res[ci++] : 0);
+				else if(ph == (SCSICD_IO_mask | SCSICD_CD_mask)) st = SCSICD_GetDB();
+				SCSICD_SetACK(true); run(8); SCSICD_SetACK(false); SCSICD_SetDB(0); run(8);
+			}
+			assert(st != 0);
+			assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[12] == 0x2F);
+		}
+		/* Normal selection (0x84): RESERVE/RELEASE succeed */
+		uint8_t res[6] = { 0x16, 0, 0, 0, 0, 0 }, rel[6] = { 0x17, 0, 0, 0, 0, 0 };
+		assert(scsi(res, 6, NULL, 0, NULL, 0, NULL) == 0);
+		assert(scsi(rel, 6, NULL, 0, NULL, 0, NULL) == 0);
+
+		/* INQUIRY with LUN != 0 returns 0x7F in byte 0 */
+		uint8_t inq_lun[6] = { 0x12, 0x20, 0, 0, 36, 0 };
+		assert(scsi(inq_lun, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sn == 36 && sbuf[0] == 0x7F);
+
+		/* Other command with LUN != 0 or control byte bits 0..5 != 0 -> 22h */
+		uint8_t tur_lun[6] = { 0x00, 0x20, 0, 0, 0, 0 };
+		assert(scsi(tur_lun, 6, NULL, 0, NULL, 0, NULL) != 0);
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[12] == 0x22);
+		uint8_t tur_ctrl[6] = { 0x00, 0, 0, 0, 0, 0x01 };
+		assert(scsi(tur_ctrl, 6, NULL, 0, NULL, 0, NULL) != 0);
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[12] == 0x22);
+
+		/* ATN during selection + IDENTIFY (0x80) enters MESSAGE OUT then COMMAND and succeeds */
+		{
+			uint8_t tur[6] = { 0 };
+			unsigned ci = 0; int st = -1; bool saw_msg_out = false;
+			SCSICD_SetDB(0x84); SCSICD_SetATN(true); SCSICD_SetSEL(true); run(8); SCSICD_SetSEL(false); SCSICD_SetDB(0);
+			assert(SCSICD_GetBSY());
+			assert((cd_bus.signals & PH_MASK) == (SCSICD_MSG_mask | SCSICD_CD_mask)); /* MESSAGE OUT */
+			saw_msg_out = true;
+			SCSICD_SetDB(0x80); SCSICD_SetATN(false);
+			SCSICD_SetACK(true); run(8); SCSICD_SetACK(false); SCSICD_SetDB(0); run(8);
+			for(unsigned g = 0; g < 1000000; g++) {
+				run(400);
+				if(!SCSICD_GetBSY() && st >= 0) break;
+				if(!SCSICD_GetREQ()) continue;
+				uint32_t ph = cd_bus.signals & PH_MASK;
+				if(ph == SCSICD_CD_mask) SCSICD_SetDB(ci < 6 ? tur[ci++] : 0);
+				else if(ph == (SCSICD_IO_mask | SCSICD_CD_mask)) st = SCSICD_GetDB();
+				SCSICD_SetACK(true); run(8); SCSICD_SetACK(false); SCSICD_SetDB(0); run(8);
+			}
+			assert(saw_msg_out && st == 0);
+		}
+		puts("ok  Selection IDs, RESERVE 2Fh, LUN/Control validation, ATN+IDENTIFY MESSAGE OUT");
+	}
+
+	/* ---------- 17. Density 0x82 raw CD-DA reads, Disc ID 10h, PF=0 EJ=01 dynamic, Page 28h/29h/2Ah ---------- */
+	{
+		uint8_t sbuf[32];
+		unsigned sn;
+		uint8_t rs18[6] = { 0x03, 0, 0, 0, 18, 0 };
+
+		/* Density 0x82 / 2352 accepted by MODE SELECT */
+		assert(scsi2_select(0x82, 2352) == 0 && read_capacity_bl() == 2352);
+		/* Stopped audio -> 24h INVALID COMMAND SEQUENCE */
+		assert(do_read(0, 1, buf, sizeof(buf), &n) != 0);
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[12] == 0x24);
+		/* VERIFY and PREFETCH return 24h while density 0x82 active */
+		uint8_t vfy[10] = { 0x2F, 0, 0, 0, 600 >> 8, 600 & 0xFF, 0, 0, 1, 0 };
+		assert(scsi(vfy, 10, NULL, 0, NULL, 0, NULL) != 0);
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[12] == 0x24);
+		/* Enter audio pause via D8h, then read 2352 raw CD-DA bytes from LBA 0 (filled with 0x11) */
+		uint8_t d8_pause[10] = { 0xD8, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0x80 };
+		assert(scsi(d8_pause, 10, NULL, 0, NULL, 0, NULL) == 0);
+		assert(do_read(0, 1, buf, sizeof(buf), &n) == 0 && n == 2352 && buf[0] == 0x11 && buf[2351] == 0x11);
+		/* Restore default mode */
+		assert(vendor_select(0x00, 15) == 0);
+
+		/* PF=0 EJ=01 XA=0 dynamic sizing: 2048 on Mode 1 (600), 2336 on Mode 2 (680) */
+		assert(vendor_select(0x01, 15) == 0);
+		assert(do_read(600, 1, buf, sizeof(buf), &n) == 0 && n == 2048 && buf[0] == 0x40);
+		assert(do_read(680, 1, buf, sizeof(buf), &n) == 0 && n == 2336 && memcmp(buf, "PCFV0001", 8) == 0);
+		assert(vendor_select(0x00, 15) == 0);
+
+		/* Page 28h custom offset/length: read 16 bytes starting at offset 16 of LBA 600 */
+		uint8_t p28[10] = { 0, 0, 0, 0, 0x28, 0x04, 0x00, 16, 0x00, 16 };
+		assert(mode_select(1, p28, 10) == 0);
+		assert(do_read(600, 1, buf, sizeof(buf), &n) == 0 && n == 16 && buf[0] == 0x40 && buf[1] == 0x41);
+		p28[7] = 0; p28[9] = 0;
+		assert(mode_select(1, p28, 10) == 0);
+
+		/* Disc ID 10h (CD-i) also selects XA defaults */
+		make_split_disc("cdi.cue", "REM PCFX_DISC_ID 10\n");
+		load("cdi.cue");
+		assert(disc_id() == 0x10);
+		assert(do_read(600, 1, buf, sizeof(buf), &n) == 0 && n == 2048 && buf[0] == 0x48);
+		load("split.cue");
+		puts("ok  Density 82h raw CD-DA read, PF=0 EJ=01 dynamic sizing, Page 28h, Disc ID 10h");
+	}
+
+	/* ---------- 18. Per-command fixes (TYPE addr, READ CAP/HEADER/SUBQ, 3Bh/3Ch, VERIFY, PREFETCH, DBh, 1Bh) ---------- */
+	{
+		uint8_t sbuf[64];
+		unsigned sn;
+		uint8_t rs18[6] = { 0x03, 0, 0, 0, 18, 0 };
+
+		/* NEC TYPE=10b (BCD TNO=02) on READ(10) reads LBA 600 */
+		uint8_t rd_tno[10] = { 0x28, 0, 0x02, 0, 0, 0, 0, 0, 1, 0x80 };
+		assert(scsi(rd_tno, 10, NULL, 0, buf, sizeof(buf), &sn) == 0 && sn == 2048 && buf[0] == 0x40);
+		/* TYPE=11b rejected with 22h */
+		rd_tno[9] = 0xC0;
+		assert(scsi(rd_tno, 10, NULL, 0, buf, sizeof(buf), &sn) != 0);
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[12] == 0x22);
+
+		/* Up-front start + length > leadout rejected with 25h without streaming partial data */
+		assert(do_read(715, 20, buf, sizeof(buf), &n) != 0 && n == 0);
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[12] == 0x25);
+
+		/* READ CAPACITY (25h) does NOT stop CD-DA; DDh Still (1) vs Pause (2) and alloc=0 */
+		uint8_t d8_pause[10] = { 0xD8, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0x80 };
+		assert(scsi(d8_pause, 10, NULL, 0, NULL, 0, NULL) == 0);
+		assert(read_capacity_bl() == 2048);
+		uint8_t dd10[10] = { 0xDD, 10, 0, 0, 0, 0, 0, 0, 0, 0 };
+		assert(scsi(dd10, 10, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[0] == 2);	/* Pause from D8h */
+		uint8_t da_still[10] = { 0xDA, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+		assert(scsi(da_still, 10, NULL, 0, NULL, 0, NULL) == 0);
+		assert(scsi(dd10, 10, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[0] == 1);	/* Still from DAh */
+		uint8_t dd0[10] = { 0xDD, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+		assert(scsi(dd0, 10, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sn == 0);
+
+		/* READ HEADER (44h) respects AllocSize=4 */
+		uint8_t rh4[10] = { 0x44, 0, 0, 0, 600 >> 8, 600 & 0xFF, 0, 0, 4, 0 };
+		assert(scsi(rh4, 10, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sn == 4 && sbuf[0] == 1);
+
+		/* START/STOP UNIT (1Bh) LoEj=1 -> 27h; SET STOP-TIME (DBh) validation */
+		uint8_t loej[6] = { 0x1B, 0, 0, 0, 0x02, 0 };
+		assert(scsi(loej, 6, NULL, 0, NULL, 0, NULL) != 0);
+		assert(scsi(rs18, 6, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sbuf[12] == 0x27);
+		uint8_t sst_bad[10] = { 0xDB, 0x20, 0x00, 0, 0, 0, 0, 0, 0, 0 };
+		assert(scsi(sst_bad, 10, NULL, 0, NULL, 0, NULL) != 0);
+		uint8_t sst_ok[10] = { 0xDB, 0x05, 0x30, 0, 0, 0, 0, 0, 0, 0 };
+		assert(scsi(sst_ok, 10, NULL, 0, NULL, 0, NULL) == 0);
+
+		/* WRITE BUFFER (3Bh) / READ BUFFER (3Ch): requires Page 29h != 0 and 3Bh before 3Ch */
+		uint8_t wbuf_cdb[10] = { 0x3B, 0x01, 0x00, 0, 0, 16, 0, 0, 8, 0 };
+		uint8_t rbuf_cdb[10] = { 0x3C, 0x01, 0x00, 0, 0, 16, 0, 0, 8, 0 };
+		uint8_t pat[8] = { 0xDE, 0xAD, 0xBE, 0xEF, 0x12, 0x34, 0x56, 0x78 };
+		assert(scsi(wbuf_cdb, 10, pat, 8, NULL, 0, NULL) != 0);	/* Page 29h == 0 -> 24h */
+		uint8_t p29_1[7] = { 0, 0, 0, 0, 0x29, 0x01, 0x01 };
+		assert(mode_select(1, p29_1, 7) == 0);
+		assert(scsi(rbuf_cdb, 10, NULL, 0, sbuf, sizeof(sbuf), &sn) != 0);	/* 3Ch before 3Bh -> 24h */
+		assert(scsi(wbuf_cdb, 10, pat, 8, NULL, 0, NULL) == 0);
+		assert(scsi(rbuf_cdb, 10, NULL, 0, sbuf, sizeof(sbuf), &sn) == 0 && sn == 8 && memcmp(sbuf, pat, 8) == 0);
+		p29_1[6] = 0x00;
+		assert(mode_select(1, p29_1, 7) == 0);
+
+		/* VERIFY (2Fh) checks sectors on disc (passes on 600, catches bad EDC on 720) */
+		uint8_t vfy_ok[10] = { 0x2F, 0, 0, 0, 600 >> 8, 600 & 0xFF, 0, 0, 2, 0 };
+		assert(scsi(vfy_ok, 10, NULL, 0, NULL, 0, NULL) == 0);
+		uint8_t vfy_bad[10] = { 0x2F, 0, 0, 0, 720 >> 8, 720 & 0xFF, 0, 0, 1, 0 };
+		assert(scsi(vfy_bad, 10, NULL, 0, NULL, 0, NULL) != 0);
+
+		/* PRE-FETCH (34h): CONDITION MET (0x04) for small len, rejects cdb[1] != 0 */
+		uint8_t pf_ok[10] = { 0x34, 0, 0, 0, 600 >> 8, 600 & 0xFF, 0, 0, 4, 0 };
+		assert(scsi(pf_ok, 10, NULL, 0, NULL, 0, NULL) == 0x04);
+		pf_ok[1] = 0x02;
+		assert(scsi(pf_ok, 10, NULL, 0, NULL, 0, NULL) != 0);
+		puts("ok  TYPE addressing, up-front EOV, READ CAP/HEADER/SUBQ, 3Bh/3Ch, VERIFY, PREFETCH, 1Bh/DBh");
 	}
 
 	printf("PASS cd_drive_mode_test (%s)\n", dir);
