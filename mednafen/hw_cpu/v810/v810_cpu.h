@@ -109,9 +109,11 @@ void V810_SetIOWriteHandlers(void MDFN_FASTCALL (*write8)(v810_timestamp_t *, ui
 uint8 *V810_SetFastMap(uint32 addresses[], uint32 length, unsigned int num_addresses);
 /* when the last flag writer's flags, and the last two written registers, are ready (v810_cpu.c, V810_FLAG_STALL / V810_AGEN_WAIT) */
 extern v810_timestamp_t v810_flags_ready, v810_wready_ts[2];
+void V810_ICacheRebase(v810_timestamp_t d);
 static inline void V810_ResetTS(v810_timestamp_t new_base_timestamp)
 {
  const v810_timestamp_t d = v810_timestamp - new_base_timestamp;
+ V810_ICacheRebase(d);
  next_event_ts -= d;
  v810_flags_ready -= d; v810_wready_ts[0] -= d; v810_wready_ts[1] -= d;
  v810_timestamp = new_base_timestamp;

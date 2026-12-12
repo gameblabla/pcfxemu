@@ -551,6 +551,8 @@ typedef struct
         uint8 RBAsyncFirst, RBAsyncSkip, RBAsyncScanState, RBAsyncMarker;
         uint8 RBAsyncSizeHigh, RBAsyncPage;
         uint32 RBAsyncAddress;
+        uint32 RBStripBytes;           /* declared byte length of current RAINBOW strip for K-BUS contention */
+        uint8 RBStripMBank;            /* physical KRAM bank A/B ((word_addr >> 17) & 1) of current strip */
         /* v20: RLE token cursor and pixel location survive grant stalls and
          * mid-block save/load.  The actual decoder output lives in RAINBOW. */
         uint32 RBAsyncRLECursor, RBAsyncRLEEnd, RBAsyncRLEX;
@@ -2092,6 +2094,8 @@ static void KING_RainbowAsyncScan(void)
       * and HuC6272 §3.4.2(4) requires three additional zero guard
       * words after the block. Grant all eight bytes before decoding. */
      king->RBAsyncTarget=king->RBAsyncScanIndex+(uint32)length+8u;
+     king->RBStripBytes=king->RBAsyncTarget;
+     king->RBStripMBank=(uint8)((king->RBAsyncAddress>>17)&1u);
      king->RBAsyncScanState=5;
     }
     else if(king->RBAsyncMarker==0xff)
@@ -2261,6 +2265,8 @@ static void KING_RainbowAsyncStart(bool first, bool skip, uint32 now)
  king->RBHStarted=0;
  king->RBAsyncScanIndex=king->RBAsyncTarget=0;
  king->RBAsyncScanState=0;
+ if(first) king->RBStripBytes=0;
+ king->RBStripMBank=(uint8)(((king->RBAsyncProducerPos>>1)>>17)&1u);
  king->RBAsyncHeaderRemaining=512;
  king->RBAsyncSkipRemaining=0;
  KING_RainbowAsyncScan();
@@ -3241,6 +3247,59 @@ static bool KING_BGFetchAtK(unsigned mbank, uint32 t, bool *grant)
 }
 static bool KING_BGFetchAt(unsigned mbank, uint32 t, bool *grant) { return KING_BGFetchAtK(mbank, t, grant); }
 
+/* FE_game hwtest6 pages 7 (RBWIN) & 8 (KBUS) (console 2026-12-12):
+ * RAINBOW compressed-stream reads contend with CPU KRAM writes on the stream's physical bank A/B
+ * (bit 17 of the 18-bit word address) regardless of logical KRAM page (p0A == p1A; p1B unaffected).
+ * Contention peaks at strip start (initial quant/FIFO burst) and tapers as the strip's bytes finish
+ * (s300 done by +2 rasters, s800 by +8, s1600..s2400 by +10), and composes with BG0 on bank A
+ * (s1600 r30: 687 ns BG0 off, 883 ns BG0 on; r242: 567 / 731; r258: 567). */
+static bool KING_RainbowBusyAtK(unsigned mbank, uint32 delta, uint32 fp0)
+{
+ if(king->RAINBOWBusyCount <= 0 || !king->RBStripBytes) return false;
+ if((mbank & 1u) != (king->RBStripMBank & 1u)) return false;
+ const int strip_line = 16 - king->RAINBOWBusyCount;
+ if(strip_line < 0 || strip_line >= 16) return false;
+ const uint32 bytes = king->RBStripBytes;
+ /* 16-dot pattern aligned to the fetch grid: 2 BG0-overlapping slots (0, 8) + 1 non-BG0 slot (4)
+  * at busy=3 gives ~675 ns/w with BG0 off and ~880 ns/w with BG0 on (hwtest6 p8b: 687 / 883). */
+ static const uint8 order[16] = { 0, 8, 4, 12, 1, 9, 5, 13, 2, 10, 6, 14, 3, 11, 7, 15 };
+ unsigned busy = 0;
+ if(bytes <= 450u)
+ {
+  if(strip_line == 0) busy = 9;
+ }
+ else if(bytes <= 1200u)
+ {
+  if(strip_line == 0) busy = 11;
+  else if(strip_line <= 6) busy = 3;
+ }
+ else if(bytes <= 1900u)
+ {
+  if(strip_line == 0) busy = 12;
+  else if(strip_line <= 8) busy = 3;
+ }
+ else
+ {
+  if(strip_line == 0) busy = 14;
+  else if(strip_line <= 4) busy = 9;
+  else if(strip_line <= 8) busy = 3;
+ }
+ if(!busy) return false;
+ const unsigned dot = (((fp0 + delta) % KING_LINE_CLK) / 4u) & 15u;
+ for(unsigned k = 0; k < busy; k++)
+  if(order[k] == dot) return true;
+ return false;
+}
+
+/* FE_game hwtest6 page 8 (a) (console 2026-12-12): an active SCSI DMA into KRAM contends mildly
+ * (~20-35 ns/word) with CPU KRAM writes on the DMA's physical bank A/B. */
+static bool KING_SCSIBusyAtK(unsigned mbank, uint32 grant_time)
+{
+ if(!king->dma_receive_active) return false;
+ if((mbank & 1u) != ((king->DMATransferAddr >> 17) & 1u)) return false;
+ return ((grant_time / 4u) & 15u) == 11u;
+}
+
 static v810_timestamp_t KING_KBusGrantDeadline(v810_timestamp_t accepted,
                                                v810_timestamp_t now,
                                                unsigned bank, unsigned required_grants,
@@ -3258,6 +3317,8 @@ static v810_timestamp_t KING_KBusGrantDeadline(v810_timestamp_t accepted,
   bool grant_dot;
   if(KING_BGFetchAtK(mbank, delta, &grant_dot) && !(spaced && grant_dot)) continue;
   const uint32 grant_time = now + delta;
+  if(KING_RainbowBusyAtK(mbank, delta, fp)) continue;
+  if(KING_SCSIBusyAtK(mbank, grant_time)) continue;
   const unsigned i = (grant_time / 4u) & (KING_KBUS_SLOTS - 1u);
   const bool peripheral = king->KBusSlotSource[bank & 1u][i] && king->KBusSlotTime[bank & 1u][i] == grant_time;
   if(!peripheral) grants++;
@@ -5157,6 +5218,7 @@ static void DrawActive(void)
     king->RAINBOWBusyCount--;
    if(!king->RAINBOWBusyCount)
    {
+    if(!king->RAINBOWBlockCount) king->RBStripBytes = 0;
     RAINBOW_SwapBuffers();
     /* Now the old 16-raster block is finished. Activate any deferred
        REG 41/43 settings before considering the next block. */

@@ -282,7 +282,7 @@
 
 	    (void)arg2;		// arg2 is unused.
 
-            ADDCLOCK(3);
+            ADDCLOCK(V810_TAKEN_CLK);
             RB_SETPC((P_REG[arg1] & 0xFFFFFFFE));
 	    if(RB_AccurateMode)
 	     BRANCH_ALIGN_CHECK(PC);
@@ -347,8 +347,11 @@
 
 
 	BEGIN_OP(SETF);
-		ADDCLOCK(1);
-		/* SETF has no flag stall: FE_game hwtest page 12 (console 2026-12-01) S1 cmp+setf 23.0 clk per 8 pairs vs S2 cmp+mov 22.0. */
+		/* FE_game hwtest6 page 3 & hwtest page 12 (console 2026-12-12): SETF is 1 clk with no flag stall,
+		 * except the first SETF executed after a taken branch costs +1 clk (S1=23, S2=22, S3=15, S5=23;
+		 * hwtest6 SETF n=0..16: 6, 8, 9, 11, 15, 23; SETF+NOP: 6, 9, 11, 15, 23, 39). */
+		ADDCLOCK(1 + v810_setf_post_branch);
+		v810_setf_post_branch = 0;
 		V810_PROF_FLAGSTALL(0);
 
 		P_REG[arg2] = 0;
@@ -447,8 +450,9 @@
 	BEGIN_OP(LDSR);		// Loads a Sys Reg with the value in specified PR
              /* FE_game hwtest4 (console 2026-12-12): 'stsr psw; ldsr psw; bne (taken)' 15.0 clk, with a nop before the bne 16.0 (page 3);
               * a call of 'ldsr r6, chcw; nop; nop; jmp [lp]' with CHCW = 2, 32.8 against 16.8 at 1 clk (page 2);
-              * Page 8 (b): 'stsr eipc; ldsr eipc' 2.1 clk (1 clk for LDSR), 'stsr adtre; ldsr adtre' 15.9 clk (15 clk for LDSR). */
-             ADDCLOCK((arg1 & 0x1F) == PSW ? 11 : (arg1 & 0x1F) == CHCW ? 17 : (arg1 & 0x1F) == ADDTRE ? 15 : 1);
+              * Page 8 (b): 'stsr eipc; ldsr eipc' 2.1 clk (1 clk for LDSR), 'stsr adtre; ldsr adtre' 15.9 clk (15 clk for LDSR).
+              * hwtest6 page 2 (console 2026-12-12): JMP loop with ldsr EIPC + ldsr EIPSW is 16.00 clk (EIPSW = 3 clk). */
+             ADDCLOCK((arg1 & 0x1F) == PSW ? 11 : (arg1 & 0x1F) == CHCW ? 17 : (arg1 & 0x1F) == ADDTRE ? 15 : (arg1 & 0x1F) == EIPSW ? 3 : 1);
 
 	     V810_SetSREG(&timestamp, arg1 & 0x1F, P_REG[arg2 & 0x1F]);
 	END_OP();
@@ -487,7 +491,7 @@
 		if(cond) 				\
 		{ 					\
 		 V810_PROF_BRANCH(1);			\
-		 ADDCLOCK(3);				\
+		 ADDCLOCK(V810_TAKEN_CLK);		\
 		 RB_PCRELCHANGE(sign_9(arg1) & 0xFFFFFFFE);	\
 		 if(RB_AccurateMode)			\
 		  BRANCH_ALIGN_CHECK(PC);		\
@@ -524,7 +528,7 @@
 	BEGIN_OP(BR);
 		// Unconditional: does not read a flag, so no flag-use stall (unlike Bcc).
 		V810_PROF_BRANCH(1);
-		ADDCLOCK(3);
+		ADDCLOCK(V810_TAKEN_CLK);
 		RB_PCRELCHANGE(sign_9(arg1) & 0xFFFFFFFE);
 		if(RB_AccurateMode)
 		 BRANCH_ALIGN_CHECK(PC);
@@ -568,7 +572,7 @@
 	END_OP();
 
 	BEGIN_OP(JR);
-            ADDCLOCK(3);
+            ADDCLOCK(V810_TAKEN_CLK);
             RB_PCRELCHANGE(sign_26(arg1) & 0xFFFFFFFE);
             if(RB_AccurateMode)
              BRANCH_ALIGN_CHECK(PC);
@@ -576,7 +580,7 @@
 	END_OP();
 
 	BEGIN_OP(JAL);
-            ADDCLOCK(3);
+            ADDCLOCK(V810_TAKEN_CLK);
 	    P_REG[31] = RB_GETPC() + 4;
             RB_PCRELCHANGE(sign_26(arg1) & 0xFFFFFFFE);
             if(RB_AccurateMode)
@@ -902,7 +906,8 @@
 	BEGIN_OP(RETI);
             (void)arg1;         // arg1 is unused.
 
-            ADDCLOCK(10);
+            /* FE_game hwtest6 page 2 (console 2026-12-12): RETI loop 22.00 clk vs JMP loop 16.00 clk -> RETI = 9 clk (3 + 6). */
+            ADDCLOCK(9);
 
             //Return from Trap/Interupt
             if(!(S_REG[PSW] & PSW_NP)) { if((v810_irq_bits & 1) && (S_REG[CHCW] & 0x2)) ADDCLOCK(v810_fit_irq_post); v810_irq_bits >>= 1; }
@@ -913,6 +918,7 @@
                 RB_SETPC(S_REG[EIPC] & 0xFFFFFFFE);
                 S_REG[PSW] = S_REG[EIPSW];
             }
+            if(!(S_REG[CHCW] & 0x2)) v810_unc_word = ~0u;
 	    V810_RecalcIPendingCache();
 
             RB_ADDBT(old_PC, RB_GETPC(), 0);
@@ -943,7 +949,9 @@
 	END_OP_SKIPLO();
 
 	BEGIN_OP(DIVU);
-            ADDCLOCK(36);
+            /* FE_game hwtest6 page 10 (console 2026-12-12): DIVU is 37.0 clk for every non-zero operand pair (no early-out). */
+            ADDCLOCK(37);
+            v810_div_end = timestamp;
             if(P_REG[arg1] == 0) // Divide by zero!
 	    {
 	     RB_DECPCBY2();
@@ -971,9 +979,11 @@
              // printf("Div: %08x %08x\n", P_REG[arg1], P_REG[arg2]);
              //}
 
-            /* FE_game hwtest4 Page 8 (b) (console 2026-12-12): 'div r15, r13; bne' with 0/1 takes 15.0 clk
-             * (same with a nop before bne: 12 clk zero-dividend early-out + 2 clk flag stall + 1 clk bne). */
-            ADDCLOCK((P_REG[arg1] != 0 && P_REG[arg2] == 0) ? 12 : 38);
+            /* FE_game hwtest6 page 10 (console 2026-12-12): DIV takes 12.0 clk when divisor is +1 or -1
+             * (7/1, 0/1, -7/1, 0x80000000/-1 all 12.0 clk), and 39 clk (38.9 measured) for all other divisors
+             * regardless of dividend width (0x7FFF/3, 0xFFFF/3, 0x10000/3, 0x7FFFFFFF/3, -1/3, 1000000/1000). */
+            ADDCLOCK((v810_fit_div_short && (P_REG[arg1] == 1u || P_REG[arg1] == 0xFFFFFFFFu)) ? 12 : 39);
+            v810_div_end = timestamp;
             if((uint32)P_REG[arg1] == 0) // Divide by zero!
 	    {
 	     RB_DECPCBY2();
@@ -1128,13 +1138,11 @@
 	 S_REG[EIPSW] = S_REG[PSW];
 	 { extern void PCFXIRQ_Accepted(int, uint32, int32); PCFXIRQ_Accepted(iNum, S_REG[EIPC], timestamp_rl); }
 
-	 /* DIAG12 K19 (console, 2026-11-13): a KING raster IRQ through the BIOS vector with a game-shaped handler costs
-	  * 153 clk warm and 433 cold with the cache on, 195 with it off.  The fetch/DRAM model alone gives 101 / 373 / 205:
-	  * the cache-on cases are 52-60 clk short, a FITTED constant.  FE_game hwtest3 page 4 (console 2026-12-08) shows where it
-	  * goes: the handler's first instruction reads the timer 1 tick (15 clk) after it fired (2 under loads, 5 cold), so only
-	  * V810_IRQ_ENTRY_CACHED (16) comes before the vector and the rest (v810_fit_irq_post, 36) at the interrupt's RETI. */
-	 if(S_REG[CHCW] & 0x2)
-	  timestamp_rl += V810_IRQ_ENTRY_CACHED;
+	 /* FE_game hwtest6 page 2 (console 2026-12-12): line-timer IRQ costs 39.6 clk warm (@0/@4/@8/@12/@16, entry 1.01 ticks),
+	  * 436.4 clk cold (entry 5.12 ticks), 72.7 clk cache off (entry 3.03 ticks).  The entry latency applies both with cache
+	  * on and off, and RETI carries no extra post-interrupt penalty (v810_fit_irq_post = 0). */
+	 timestamp_rl += V810_IRQ_ENTRY_CACHED;
+	 if(!(S_REG[CHCW] & 0x2)) v810_unc_word = ~0u;
 	 { extern uint32 KING_IRQEntryWait(int32); timestamp_rl += KING_IRQEntryWait(timestamp_rl); }	/* behind queued KRAM writes (king.c) */
 	 v810_irq_bits = (v810_irq_bits << 1) | 1;
 

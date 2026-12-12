@@ -339,8 +339,10 @@ static const uint8 op_writes_flags[256] = {
 int v810_ifetch_flag = 0;                 /* 1 while the access in flight is an instruction fetch (read by core.c) */
 /* Fit knobs: PCFXEMU_FIT_<NAME>=n overrides one constant at reset (for fitting the model to a console's numbers; FE_game
  * docs/PCFX-HWTEST3.md has the harness).  The defaults are the fitted values. */
-int v810_fit_refill = 6, v810_fit_unc_seq = 0, v810_fit_unc_data = 1, v810_fit_unc_io = 6, v810_fit_unc_branch = 2, v810_fit_irq_pre = 16,
-    v810_fit_irq_post = 36, v810_fit_rom_wait = 2;
+int v810_fit_refill = 6, v810_fit_unc_seq = 0, v810_fit_unc_data = 1, v810_fit_unc_io = 6, v810_fit_unc_branch = 0, v810_fit_irq_pre = 14,
+    v810_fit_irq_post = 0, v810_fit_rom_wait = 2;
+int v810_fit_fill_lat = 11, v810_fit_fill_word = 1, v810_fit_fill_ahead = 0, v810_fit_fill_bre = 0, v810_fit_fill_ad = 0;   /* I-cache bursts, see V810_IFill */
+int v810_fit_div_short = 1;               /* DIV / DIVU of a 16-bit dividend in 12 clk (v810_oploop.inc op_DIV); 0: only a zero dividend */
 int v810_bus_data = 0;                    /* the last bus cycle: 0 a fetch, 1 a RAM load or store, 2 an I/O access (core.c sets it) */
 static uint32 v810_irq_bits = 0;          /* a bit per open EIPC entry, newest lowest: 1 an interrupt (its RETI pays irq_post), 0 an exception */
 static void v810_fit_init(void)
@@ -348,14 +350,23 @@ static void v810_fit_init(void)
  static const struct { const char *n; int *v; } K[] = {
   { "PCFXEMU_FIT_REFILL", &v810_fit_refill }, { "PCFXEMU_FIT_UNC_SEQ", &v810_fit_unc_seq }, { "PCFXEMU_FIT_UNC_DATA", &v810_fit_unc_data },
   { "PCFXEMU_FIT_UNC_IO", &v810_fit_unc_io }, { "PCFXEMU_FIT_UNC_BRANCH", &v810_fit_unc_branch }, { "PCFXEMU_FIT_IRQ_PRE", &v810_fit_irq_pre },
-  { "PCFXEMU_FIT_IRQ_POST", &v810_fit_irq_post }, { "PCFXEMU_FIT_ROM_WAIT", &v810_fit_rom_wait } };
+  { "PCFXEMU_FIT_IRQ_POST", &v810_fit_irq_post }, { "PCFXEMU_FIT_ROM_WAIT", &v810_fit_rom_wait },
+  { "PCFXEMU_FIT_FILL_LAT", &v810_fit_fill_lat }, { "PCFXEMU_FIT_FILL_WORD", &v810_fit_fill_word }, { "PCFXEMU_FIT_FILL_AHEAD", &v810_fit_fill_ahead },
+  { "PCFXEMU_FIT_FILL_BRE", &v810_fit_fill_bre }, { "PCFXEMU_FIT_FILL_AD", &v810_fit_fill_ad },
+  { "PCFXEMU_FIT_DIV_SHORT", &v810_fit_div_short } };
  unsigned i;
  for(i = 0; i < sizeof(K) / sizeof(K[0]); i++) { const char *e = getenv(K[i].n); if(e && *e) *K[i].v = atoi(e); }
 }
 #define V810_REFILL v810_fit_refill
 #define V810_UNC_WORD (v810_bus_data == 2 ? v810_fit_unc_io : v810_bus_data ? v810_fit_unc_data : v810_fit_unc_seq)
 static uint32 v810_unc_word = ~0u;        /* address of the code word in the (uncached) fetch buffer */
+static uint32 v810_unc_qaddr = ~0u;       /* 4-word (16-byte) cache-off prefetch queue base address */
+static uint32 v810_unc_qdata[4];
+static v810_timestamp_t v810_unc_qts[4];
+static v810_timestamp_t v810_unc_busfree = -0x20000000;
+static int v810_unc_qlen = 0;
 static int v810_bt2;                      /* the last taken branch went to a 4n+2 target (cache on); charged at the fetch */
+static int v810_setf_post_branch;         /* first SETF after a taken branch costs +1 clk (hwtest6 page 3, hwtest page 12 S1/S3/S5) */
 
 static inline uint32 V810_FILLWORD(v810_timestamp_t *timestamp, uint32 a)
 {
@@ -363,6 +374,75 @@ static inline uint32 V810_FILLWORD(v810_timestamp_t *timestamp, uint32 a)
   return MemRead32(timestamp, a);
  (*timestamp)++;
  return MemRead16(timestamp, a) | (MemRead16(timestamp, a | 2) << 16);
+}
+
+/* I-cache fill, FE_game hwtest5 page 1 (console 2026-12-12, hwtest5/Screenshot 20-29-27..35):
+ *  (a) a miss fetches the missed word and the 3 words after it (16 bytes from the target, not aligned), each into its own
+ *      subblock and across lines and entries, whether they run or not: a jmp at a slot's byte 0 left words 0..3 valid, at
+ *      byte 4 words 1..4 ('bXa'), at byte 60 words 15..18; a br over words 1..3 still filled them.
+ *  (c) misses that run on: a w-word block called alternately with a copy at the same entries costs (cold - warm) 14.4 clk
+ *      for its first 4 words (jmp target, w 0..2), then 10.3 for every further 4 words of nops and 11.2 of 32-bit moveas.
+ *      DIAG12 K16 (2026-11-13: 9-line blocks of jr .+8 or nop;nop;jr .+4, 18 line misses a pass under the old model)
+ *      has 113 / 104 clk a pass more than its control: 10 fills.
+ * So a fill is one burst: the first word arrives V810_FILL_LAT clk after the request (+ a DRAM page change), each next
+ * V810_FILL_WORD later, and the CPU runs each word as it arrives (v810_ic_arrive).  A fetch that finds the word
+ * V810_FILL_AHEAD words on not cached starts that fill (sequential code fetches ahead of the CPU: the next 4 words'
+ * request goes out while the last word of these runs), after the burst in flight. */
+#define V810_FILL_LAT v810_fit_fill_lat
+#define V810_FILL_WORD v810_fit_fill_word
+#define V810_FILL_AHEAD v810_fit_fill_ahead
+static v810_timestamp_t v810_ic_arrive[128][2];  /* when a subblock's word of the burst in flight arrives */
+static v810_timestamp_t v810_ic_busfree;         /* when the last burst's last word arrives */
+#define V810_IC_PAST (-0x20000000)
+static int v810_ic_brtarget;                     /* the next fetch is a taken branch's target */
+/* A taken branch costs 3 clk, but 1 when it starts the clock a DIV / DIVU ends: its target is fetched while the divide
+ * runs.  FE_game hwtest5 page 1 (b), cache on (console 2026-12-12): 'div; br over a word; k movea; add; bne' is 18.99 + k
+ * clk, 'div; k movea; add; bne' 18.00 + k. */
+static v810_timestamp_t v810_div_end = V810_IC_PAST;
+#define V810_TAKEN_CLK (timestamp == v810_div_end ? 1 : 3)
+void V810_ICacheRebase(v810_timestamp_t d)
+{
+ for(int i = 0; i < 128; i++)
+  for(int j = 0; j < 2; j++)
+   v810_ic_arrive[i][j] = (v810_ic_arrive[i][j] - d < V810_IC_PAST) ? V810_IC_PAST : v810_ic_arrive[i][j] - d;
+ v810_ic_busfree = (v810_ic_busfree - d < V810_IC_PAST) ? V810_IC_PAST : v810_ic_busfree - d;
+ for(int i = 0; i < 4; i++)
+  v810_unc_qts[i] = (v810_unc_qts[i] - d < V810_IC_PAST) ? V810_IC_PAST : v810_unc_qts[i] - d;
+ v810_unc_busfree = (v810_unc_busfree - d < V810_IC_PAST) ? V810_IC_PAST : v810_unc_busfree - d;
+ v810_div_end = V810_IC_PAST;
+}
+static void V810_ICacheTimesReset(void)
+{
+ for(int i = 0; i < 128; i++) v810_ic_arrive[i][0] = v810_ic_arrive[i][1] = V810_IC_PAST;
+ v810_ic_busfree = V810_IC_PAST;
+ v810_unc_qaddr = ~0u;
+ v810_unc_qlen = 0;
+ v810_unc_busfree = V810_IC_PAST;
+}
+
+/* one 4-word burst from word address wa, its request going out at `start` (or when the burst before it ends) */
+static void V810_IFill(v810_timestamp_t start, uint32 wa)
+{
+ v810_timestamp_t t = start > v810_ic_busfree ? start : v810_ic_busfree;
+ v810_ifetch_flag = 1;
+ for(int i = 0; i < 4; i++, wa += 4)
+ {
+  const int CI = (wa >> 3) & 0x7F, SBI = (wa >> 2) & 1;
+  const v810_timestamp_t t0 = t;
+  const uint32 d = V810_FILLWORD(&t, wa);       /* its DRAM page change / ROM wait */
+  t += (i ? V810_FILL_WORD : V810_FILL_LAT);
+  (void)t0;
+  if(Cache[CI].tag != (wa >> 10))
+  {
+   Cache[CI].tag = wa >> 10;
+   Cache[CI].data_valid[0] = Cache[CI].data_valid[1] = FALSE;
+  }
+  Cache[CI].data[SBI] = d;
+  Cache[CI].data_valid[SBI] = TRUE;
+  v810_ic_arrive[CI][SBI] = t;
+ }
+ v810_ifetch_flag = 0;
+ v810_ic_busfree = t;
 }
 
 static inline uint32 V810_RDCACHE(v810_timestamp_t *timestamp, uint32 addr)
@@ -375,30 +455,36 @@ static inline uint32 V810_RDCACHE(v810_timestamp_t *timestamp, uint32 addr)
 #ifdef V810_PROFILE
   v810_prof_cache(V810_PROF_HIT, addr);
 #endif
-  return(Cache[CI].data[SBI]);
+  if(MDFN_UNLIKELY(v810_ic_arrive[CI][SBI] > *timestamp))
+   *timestamp = v810_ic_arrive[CI][SBI];
  }
+ else
+ {
 #ifdef V810_PROFILE
- const v810_timestamp_t kt_t0 = *timestamp;
- v810_prof_cache(Cache[CI].tag == (addr >> 10) ? V810_PROF_MISS_SUB : V810_PROF_MISS_TAG, addr);
- v810p_ram_ifetch = 1;
+  const v810_timestamp_t kt_t0 = *timestamp;
+  v810_prof_cache(Cache[CI].tag == (addr >> 10) ? V810_PROF_MISS_SUB : V810_PROF_MISS_TAG, addr);
+  v810p_ram_ifetch = 1;
 #endif
- /* line fill from the missed word to the end of the block: a miss on the first word fills both, a miss on the second only
-  * that one.  FE_game hwtest4 page 2 (console 2026-12-12): a function entered at an entry's second word left that tag with
-  * only valid bit 23 (0080005F), one entered at the first word both (00C0005F). */
- const bool same_tag = Cache[CI].tag == (addr >> 10);
- Cache[CI].tag = addr >> 10;
- (*timestamp) += V810_REFILL;
- v810_ifetch_flag = 1;
- Cache[CI].data[SBI] = V810_FILLWORD(timestamp, addr & ~0x3);
- if(!SBI)
-  Cache[CI].data[1] = V810_FILLWORD(timestamp, (addr & ~0x7) | 4);
- v810_ifetch_flag = 0;
+  V810_IFill(*timestamp - (v810_ic_brtarget ? v810_fit_fill_bre : 0), addr & ~3u);
+  /* FE_game hwtest6 page 5 LOOP (console 2026-12-12): a cold miss at a halfword-unaligned address (addr & 2)
+   * fills two consecutive 4-word bursts (words w..w+7: XXXX / bXXXa), whereas word-aligned misses fill 4 words (XX / bXa). */
+  if(addr & 2u)
+   V810_IFill(v810_ic_busfree, (addr & ~3u) + 16u);
+  if(v810_ic_arrive[CI][SBI] > *timestamp)
+   *timestamp = v810_ic_arrive[CI][SBI];
 #ifdef V810_PROFILE
- v810p_ram_ifetch = 0;
- v810kt_ic += (uint32)(*timestamp - kt_t0);
+  v810p_ram_ifetch = 0;
+  v810kt_ic += (uint32)(*timestamp - kt_t0);
 #endif
- Cache[CI].data_valid[1] = TRUE;
- Cache[CI].data_valid[0] = SBI ? (same_tag && Cache[CI].data_valid[0]) : TRUE;
+ }
+ if(V810_FILL_AHEAD > 0)
+ {
+  const uint32 na = (addr & ~3u) + 4 * V810_FILL_AHEAD;
+  const int NCI = (na >> 3) & 0x7F, NSBI = (na >> 2) & 1;
+  if(Cache[NCI].tag != (na >> 10) || !Cache[NCI].data_valid[NSBI])
+   V810_IFill(*timestamp + v810_fit_fill_ad, na);
+ }
+ v810_ic_brtarget = 0;
  return(Cache[CI].data[SBI]);
 }
 
@@ -417,15 +503,70 @@ static inline uint16 V810_RDOP(v810_timestamp_t *timestamp, uint32 addr, uint32 
 #ifdef V810_PROFILE
   const v810_timestamp_t kt_t0 = *timestamp;
 #endif
-  if((addr & ~3u) != v810_unc_word)
+  /* FE_game hwtest6 page 4 QOFF (console 2026-12-12): with the I-cache off, the V810 still has a
+   * 4-word (16-byte) prefetch queue fed at 2 clk/word from RAM while the bus is free (e.g. during DIV). */
+  const uint32 wa = addr & ~3u;
+  uint32 d32;
+  if(v810_unc_word == ~0u) { v810_unc_qaddr = ~0u; v810_unc_qlen = 0; }
+  /* Advance prefetch queue using bus idle time before any data access or current timestamp */
+  if(v810_unc_qlen > 0 && v810_bus_data == 0)
   {
-   (*timestamp) += V810_UNC_WORD;
-   v810_unc_word = addr & ~3u;
+   while(v810_unc_qlen < 4 && v810_unc_busfree <= *timestamp)
+   {
+    const uint32 pa = v810_unc_qaddr + (uint32)v810_unc_qlen * 4u;
+    if((pa >= 0x00200000u && pa < 0xFFF00000u)) break;
+    v810_timestamp_t t = v810_unc_busfree;
+    v810_ifetch_flag = 1;
+    v810_unc_qdata[v810_unc_qlen] = V810_FILLWORD(&t, pa);
+    v810_ifetch_flag = 0;
+    t += 2;
+    v810_unc_qts[v810_unc_qlen] = t;
+    v810_unc_busfree = t;
+    v810_unc_qlen++;
+   }
+   /* While the 4-word queue is full, the bus cannot prefetch ahead of *timestamp. */
+   if(v810_unc_qlen == 4 && v810_unc_busfree < *timestamp)
+    v810_unc_busfree = *timestamp;
+  }
+  else if(v810_bus_data != 0)
+  {
+   if(v810_unc_busfree < *timestamp) v810_unc_busfree = *timestamp;
+  }
+  if(v810_unc_qlen > 0 && wa >= v810_unc_qaddr && wa < v810_unc_qaddr + (uint32)v810_unc_qlen * 4u)
+  {
+   const int idx = (int)((wa - v810_unc_qaddr) >> 2);
+   if(idx > 0)
+   {
+    for(int j = idx; j < v810_unc_qlen; j++)
+    {
+     v810_unc_qdata[j - idx] = v810_unc_qdata[j];
+     v810_unc_qts[j - idx] = v810_unc_qts[j];
+    }
+    v810_unc_qaddr += (uint32)idx * 4u;
+    v810_unc_qlen -= idx;
+   }
+   if(v810_unc_qts[0] > *timestamp) *timestamp = v810_unc_qts[0];
+   d32 = v810_unc_qdata[0];
+  }
+  else
+  {
+   const int sequential = (v810_unc_qlen > 0 && wa == v810_unc_qaddr + (uint32)v810_unc_qlen * 4u);
+   v810_timestamp_t t = (*timestamp > v810_unc_busfree) ? *timestamp : v810_unc_busfree;
+   if(v810_bus_data) t += V810_UNC_WORD;
+   v810_ifetch_flag = 1;
+   d32 = V810_FILLWORD(&t, wa);
+   v810_ifetch_flag = 0;
+   t += sequential ? 2 : 2;
+   v810_unc_qaddr = wa;
+   v810_unc_qdata[0] = d32;
+   v810_unc_qts[0] = t;
+   v810_unc_qlen = 1;
+   v810_unc_busfree = t;
+   if(t > *timestamp) *timestamp = t;
    v810_bus_data = 0;
   }
-  v810_ifetch_flag = 1;
-  ret = MemRead16(timestamp, addr);
-  v810_ifetch_flag = 0;
+  v810_unc_word = wa;
+  ret = d32 >> ((addr & 2) * 8);
 #ifdef V810_PROFILE
   v810kt_unc += (uint32)(*timestamp - kt_t0);
 #endif
@@ -442,7 +583,7 @@ static inline uint16 V810_RDOP(v810_timestamp_t *timestamp, uint32 addr, uint32 
 #else
 #define KT_UNC_BRANCH()
 #endif
-#define BRANCH_ALIGN_CHECK(x)	{ if(S_REG[CHCW] & 0x2) v810_bt2 = ((x) & 0x2) != 0; else { v810_unc_word = ~0u; ADDCLOCK(V810_UNC_BRANCH); KT_UNC_BRANCH() } }
+#define BRANCH_ALIGN_CHECK(x)	{ v810_setf_post_branch = 1; if(S_REG[CHCW] & 0x2) { v810_bt2 = ((x) & 0x2) != 0; v810_ic_brtarget = 1; } else { v810_unc_word = ~0u; ADDCLOCK(V810_UNC_BRANCH); KT_UNC_BRANCH() } }
 
 // Reinitialize the defaults in the CPU
 void V810_Reset() 
@@ -482,7 +623,9 @@ void V810_Reset()
 	 op_flag_lat[i] = (uint8)(lat + 1);
 	}
 	v810_bt2 = 0;
+	v810_setf_post_branch = 0;
 	v810_unc_word = ~0u;
+	V810_ICacheTimesReset();
 
 	in_bstr = FALSE;
 
@@ -1479,7 +1622,7 @@ int V810_StateAction(StateMem *sm, int load, int data_only)
   SFEND
  };
 
- if(load) { v810_flagset = 0; v810_bt2 = 0; v810_unc_word = ~0u; }  /* fallback for pre-v8 states with no flag history */
+ if(load) { v810_flagset = 0; v810_bt2 = 0; v810_setf_post_branch = 0; v810_unc_word = ~0u; V810_ICacheTimesReset(); }  /* fallback for pre-v8 states with no flag history */
  int ret = MDFNSS_StateAction(sm, load, data_only, StateRegs, "V810", false);
 
  if(load)
