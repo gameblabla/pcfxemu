@@ -52,13 +52,15 @@ int main(void)
  /* R02 (CPW) is write-only: real console reads 0x0000 before and after writes of 5555/AAAA (hwtest4 REGS(a), 2026-12-12). */
  assert(vce_read(0x02) == 0x0000);
 
- /* Status bit 14 (O/E) follows field length: 1 in 262-line fields, 0 in 263-line fields across all 4 scan modes (hwtest4 REGS(b)). */
- fx_vce.active_picture_mode = 0; fx_vce.odd_field = false; assert((FXVCE_Read16(0) & 0x4000u) == 0x0000u); /* 263p */
- fx_vce.active_picture_mode = 1; fx_vce.odd_field = false; assert((FXVCE_Read16(0) & 0x4000u) == 0x4000u); /* 262p */
- fx_vce.active_picture_mode = 2; fx_vce.odd_field = false; assert((FXVCE_Read16(0) & 0x4000u) == 0x4000u); /* 480i 262-line field */
- fx_vce.active_picture_mode = 2; fx_vce.odd_field = true;  assert((FXVCE_Read16(0) & 0x4000u) == 0x0000u); /* 480i 263-line field */
- fx_vce.active_picture_mode = 3; fx_vce.odd_field = false; assert((FXVCE_Read16(0) & 0x4000u) == 0x4000u); /* 480i+half 262-line field */
- fx_vce.active_picture_mode = 3; fx_vce.odd_field = true;  assert((FXVCE_Read16(0) & 0x4000u) == 0x0000u); /* 480i+half 263-line field */
+ /* Status bit 14 (O/E) follows field length: 1 in 262-line fields, 0 in 263-line fields across all 4 scan modes (hwtest4 REGS(b)).
+    In interlace modes (2 and 3), odd_field == true IS the 262-line O/E=1 field (lower rows) and odd_field == false IS the 263-line O/E=0 field (upper rows),
+    so SR bit 14 and MixLayers/deinterlacer vertical field parity never diverge. */
+ fx_vce.active_picture_mode = 0; fx_vce.odd_field = false; assert(FXVCE_FieldLines(0, false) == 263u && (FXVCE_Read16(0) & 0x4000u) == 0x0000u); /* 263p */
+ fx_vce.active_picture_mode = 1; fx_vce.odd_field = false; assert(FXVCE_FieldLines(1, false) == 262u && (FXVCE_Read16(0) & 0x4000u) == 0x4000u); /* 262p */
+ fx_vce.active_picture_mode = 2; fx_vce.odd_field = true;  assert(FXVCE_FieldLines(2, true)  == 262u && (FXVCE_Read16(0) & 0x4000u) == 0x4000u); /* 480i odd (262-line) field */
+ fx_vce.active_picture_mode = 2; fx_vce.odd_field = false; assert(FXVCE_FieldLines(2, false) == 263u && (FXVCE_Read16(0) & 0x4000u) == 0x0000u); /* 480i even (263-line) field */
+ fx_vce.active_picture_mode = 3; fx_vce.odd_field = true;  assert(FXVCE_FieldLines(3, true)  == 262u && (FXVCE_Read16(0) & 0x4000u) == 0x4000u); /* 480i+half odd (262-line) field */
+ fx_vce.active_picture_mode = 3; fx_vce.odd_field = false; assert(FXVCE_FieldLines(3, false) == 263u && (FXVCE_Read16(0) & 0x4000u) == 0x0000u); /* 480i+half even (263-line) field */
 
  /* Mode 3 half-dot shift: shifted lines shift right +0.5 dot with black left half-dot; unshifted lines mask leftmost 0.5 dot. */
  {

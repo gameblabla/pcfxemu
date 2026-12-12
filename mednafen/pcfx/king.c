@@ -1337,6 +1337,19 @@ v810_timestamp_t KING_LineZeroTS;    /* when the current line's active part (KIN
 #define TETSU_FOLLOW_LEAD        16
 static v810_timestamp_t TETSULastRead;
 
+/* Field length in scanlines across all four HuC6261 R00 DCC scan modes:
+   - Non-interlace: mode 0 = 263 lines (O/E = 0), mode 1 = 262 lines (O/E = 1).
+   - Interlace (modes 2 & 3): odd field (O/E = 1, lower rows) = 262 lines,
+     even field (O/E = 0, upper rows) = 263 lines.
+   Verified on real PC-FX hardware (FE_game hwtest4 page 4 (b) 2026-12-12: SR bit 14
+   is 1 in every 262-line field and 0 in every 263-line field; fe_verify.mkv 2026-12-01:
+   SR bit 14 = 1 displays on the lower/odd scanlines). */
+static inline unsigned FXVCE_FieldLines(unsigned mode, bool odd_field)
+{
+ mode &= 3u;
+ return (mode & 2u) ? (odd_field ? 262u : 263u) : ((mode & 1u) ? 262u : 263u);
+}
+
 uint16 FXVCE_ReadStatus16(const v810_timestamp_t timestamp, uint32 A)
 {
  uint16 v = FXVCE_Read16(A);
@@ -1349,8 +1362,7 @@ uint16 FXVCE_ReadStatus16(const v810_timestamp_t timestamp, uint32 A)
   const uint32 since_counter = (KING_LinePos() + KING_LINE_CLK - 1072u - KING_COUNTER_DELAY) % KING_LINE_CLK;
   if(KING_LINE_CLK - since_counter <= TETSU_FOLLOW_LEAD)
   {
-   const unsigned mode = fx_vce.active_picture_mode & 3u;
-   const unsigned lines = (mode & 2u) ? (fx_vce.odd_field ? 263u : 262u) : ((mode & 1u) ? 262u : 263u);
+   const unsigned lines = FXVCE_FieldLines(fx_vce.active_picture_mode, fx_vce.odd_field);
    v = (uint16)((v & ~0x3FE0u) | (((fx_vce.raster_counter + 1u) % lines) << 5));
   }
  }
@@ -1361,7 +1373,7 @@ uint16 FXVCE_Read16(uint32 A)
 {
   // bit  4-0: Register number
   // bit 13-5: Raster counter
-  // bit 14: In interlace mode and when on odd fields set bit.
+  // bit 14: O/E — set in every 262-line field (odd field in 480i, 262p), clear in 263-line fields.
   // bit 15: "0" during blanking(h or v), "1" during active screen area
   //	Raster counter increments a few cycles after the start of hblank.
 
@@ -1372,11 +1384,7 @@ uint16 FXVCE_Read16(uint32 A)
 	fullret |= fx_vce.AR;
 	/* bit 14 is set in a 262-line field and clear in a 263-line one, in every scan mode: FE_game hwtest4 page 4 (b) (console
 	   2026-12-12): 263 lines 00000000, 262 lines 11111111, 480i and 480i+half set exactly in their 262-line fields */
-	{
-	 const unsigned mode_ = fx_vce.active_picture_mode & 3u;
-	 const unsigned lines_ = (mode_ & 2u) ? (fx_vce.odd_field ? 263u : 262u) : ((mode_ & 1u) ? 262u : 263u);
-	 fullret |= lines_ == 262u ? 0x4000 : 0x0000;
-	}
+	fullret |= (FXVCE_FieldLines(fx_vce.active_picture_mode, fx_vce.odd_field) == 262u) ? 0x4000 : 0x0000;
         fullret |= fx_vce.raster_counter << 5;
 
 	if(fx_vce.in_hblank || fx_vce.raster_counter < 22 || fx_vce.raster_counter == 262) 
@@ -5949,24 +5957,23 @@ static void MDFN_FASTCALL KING_RunGfx(int32 clocks)
     case HPHASE_HBLANK_PART3:
                         /* HuC6261 C6261 §2.6: 525 scanlines over two NTSC
                            interlace fields, with odd/even status on SR bit 14.
-                           Mode 2 alternates 263/262 scanlines.  Mode 3 also
-                           adds half-dot shift on alternate scanlines. */
+                           Mode 2 alternates 262 (odd, O/E=1) / 263 (even, O/E=0)
+                           scanlines. Mode 3 also adds half-dot shift on alternate
+                           scanlines. */
                         const unsigned mode = fx_vce.active_picture_mode & 3u;
-                        const unsigned lines = (mode & 2u)
-                          ? (fx_vce.odd_field ? 263u : 262u)
-                          : ((mode & 1u) ? 262u : 263u);
+                        const unsigned lines = FXVCE_FieldLines(mode, fx_vce.odd_field);
                         fx_vce.raster_counter = (fx_vce.raster_counter + 1u) % lines;
                         if(fx_vce.raster_counter == 0)
                         {
                           VCE_LatchVerticalControl();
-                          /* The manual specifies O/E=odd for the FIRST field
-                             after entering interlace, then odd/even alternation. */
-                          if(!(mode & 2u) && (fx_vce.active_picture_mode & 2u))
-                           fx_vce.odd_field = true;
-                          else if(mode & 2u)
-                           fx_vce.odd_field = !fx_vce.odd_field;
-                          else
+                          /* The manual specifies O/E=odd (262 lines) for the FIRST
+                             field after entering interlace, then odd/even alternation. */
+                          if(!(fx_vce.active_picture_mode & 2u))
                            fx_vce.odd_field = false;
+                          else if(!(mode & 2u))
+                           fx_vce.odd_field = true;
+                          else
+                           fx_vce.odd_field = !fx_vce.odd_field;
                         }
 
                         if(fx_vce.raster_counter == 0)
