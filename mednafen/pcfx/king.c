@@ -2671,11 +2671,10 @@ static uint16 KING_Read16_impl(const v810_timestamp_t timestamp, uint32 A)
 	       if(king->SubChannelInterrupt)
 		ret |= 0x1000;
 	
-	       // Gaaah, this is probably a hack...Anime Freak FX Vol 4 gets confused and crashes
-	       // if both bits are set at once.
 	       if(king->DMAInterrupt && (king->DMAStatus & 0x2))
 		ret |= 0x2000;
-	       else if(king->CDInterrupt)
+
+	       if(king->CDInterrupt)
 		ret |= 0x4000;
 
 	       if(king->RasterIRQPending)
@@ -2778,10 +2777,7 @@ static uint16 KING_Read16_impl(const v810_timestamp_t timestamp, uint32 A)
 			  if(king->DRQ)
  			   ret |= 0x40;
 			
-		         // Gaaah, this is probably a hack...Anime Freak FX Vol 4 gets confused and crashes
-	                 // if both bits are set at once.
-			 if(!king->DMAInterrupt)
-			  ret |= king->CDInterrupt ? 0x10 : 0x00;
+			 ret |= king->CDInterrupt ? 0x10 : 0x00;
 
                          if(SCSICD_GetIO() == ((king->Reg03 >> 0) & 1) && 
 			    SCSICD_GetCD() == ((king->Reg03 >> 1) & 1) && 
