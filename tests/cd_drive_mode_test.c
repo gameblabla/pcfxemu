@@ -19,7 +19,12 @@
 #include "../mednafen/cdrom/cdromif.h"
 #include "../mednafen/cdrom/CDUtility.h"
 
-static void irq_cb(int v) { (void)v; }
+static unsigned g_magical_req_irqs;
+static void irq_cb(int v)
+{
+	if(v == SCSICD_IRQ_MAGICAL_REQ)
+		g_magical_req_irqs++;
+}
 static void ssc_cb(uint8_t a, int b) { (void)a; (void)b; }
 
 static uint32_t ts;
@@ -488,7 +493,12 @@ int main(void)
 		assert(us >= 145 && us <= 175);
 		puts("ok  BSY holds 149..166 us after MESSAGE IN ACK before BUS FREE (hwtest4 Page 8 (c))");
 
-		/* 13b: Status-phase REQ asserts 1110..3185 us after last DATA IN byte ACK falls. */
+		/* 13b: Real PC-FX two-stage DATA IN -> STATUS transition (DSLogic 50 MHz capture &
+		 * uPD78C10 firmware in DOCUMENTATION/PCFX_SCSI_Research/, hwtest4 Page 8 (c), FE_game hwtest2 M7):
+		 *   1. After last DATA IN byte ACK falls, bus stays in DATA IN (REQ=0) for ~1040..3115 us.
+		 *   2. C/D rises to STATUS with REQ STILL 0 (and NO phantom SCSICD_IRQ_MAGICAL_REQ).
+		 *   3. STATUS REQ rises ~70 us after entering STATUS (total 1110..3185 us from last ACK),
+		 *      firing SCSICD_IRQ_MAGICAL_REQ exactly once. */
 		ci = 0;
 		SCSICD_SetSEL(true); run(8); SCSICD_SetSEL(false);
 		for(unsigned guard = 0; guard < 2000000; guard++)
@@ -502,11 +512,30 @@ int main(void)
 			if(got == 2048) break;
 		}
 		assert(got == 2048);
-		assert((cd_bus.signals & PH_MASK) == (SCSICD_IO_mask | SCSICD_CD_mask));
+		g_magical_req_irqs = 0;
+		/* Stage 1: immediately after last DATA IN ACK falls, bus is still in DATA IN with REQ=0. */
+		assert((cd_bus.signals & PH_MASK) == SCSICD_IO_mask);
 		assert(!SCSICD_GetREQ());
 		t0 = ts;
-		while(!SCSICD_GetREQ() && (ts - t0) < 200000) run(200);
-		assert(SCSICD_GetREQ());
+		while((cd_bus.signals & PH_MASK) == SCSICD_IO_mask && (ts - t0) < 200000)
+		{
+			assert(!SCSICD_GetREQ());
+			run(200);
+		}
+		/* Stage 2: entered STATUS phase with REQ still low and zero phantom REQ IRQs. */
+		assert((cd_bus.signals & PH_MASK) == (SCSICD_IO_mask | SCSICD_CD_mask));
+		assert(!SCSICD_GetREQ());
+		assert(g_magical_req_irqs == 0);
+		{
+			const uint32_t t_st = ts;
+			const uint32_t hold_us = (uint32_t)((uint64_t)(t_st - t0) * 1000000ULL / 21477273ULL);
+			assert(hold_us >= 1020 && hold_us <= 3140);
+			while(!SCSICD_GetREQ() && (ts - t_st) < 50000) run(100);
+			assert(SCSICD_GetREQ());
+			assert(g_magical_req_irqs == 1);
+			const uint32_t setup_us = (uint32_t)((uint64_t)(ts - t_st) * 1000000ULL / 21477273ULL);
+			assert(setup_us >= 60 && setup_us <= 85);
+		}
 		us = (uint32_t)((uint64_t)(ts - t0) * 1000000ULL / 21477273ULL);
 		assert(us >= 1090 && us <= 3220);
 		/* Finish status + message in + bus free */
@@ -514,7 +543,7 @@ int main(void)
 		while(!SCSICD_GetREQ()) run(20);
 		SCSICD_SetACK(true); run(8); SCSICD_SetACK(false); run(8);
 		while(SCSICD_GetBSY()) run(20);
-		puts("ok  status-phase REQ asserts 1110..3185 us after last DATA IN byte ACK (hwtest4 Page 8 (c))");
+		puts("ok  DATA IN holds 1040..3115 us -> STATUS (REQ=0, no glitch IRQ) -> +70 us STATUS REQ (1110..3185 us total)");
 	}
 
 	printf("PASS cd_drive_mode_test (%s)\n", dir);

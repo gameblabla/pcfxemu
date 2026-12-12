@@ -321,6 +321,8 @@ static bool PCFXRstDone;		/* the current RST assertion has already reset the dri
 static int64 PCFXIdleClocks;
 static int64 PCFXSpinStart;		/* monotonic time the motor last started */
 static int32 PCFXReqWait;		/* DATA IN / STATUS: clocks until the drive raises REQ (-1: none due) */
+static int32 PCFXStatusPhaseTimer;	/* DATA IN: clocks after last byte ACK before C/D rises to STATUS (-1: none) */
+static int32 PCFXStatusReqPending;	/* clocks REQ stays low after entering STATUS before asserting (~70 us) */
 static int32 PCFXBsyHoldTimer;		/* MESSAGE IN: clocks BSY stays asserted after ACK falls before BUS FREE (-1: none) */
 /* Selection while CD-DA plays: the drive answers SEL (BSY, then the COMMAND phase) only at its next CD-DA sector
  * (1/75 s), so a host that selects it waits 0..13.3 ms.  Not measured on the bus: fitted to FE_game's campfire
@@ -368,21 +370,23 @@ static bool PCFXEccStalled;
  * lines late (the 90-field black band); the same answer read a byte at a time with interrupts on between (M2) was clean.  ~8.8 ms for 10 bytes
  * (window start + ~139 lines): the drive raises REQ for each byte PCFX_SUBQ_BYTE_NS after ACK falls (PCFXEMU_SUBQ_BYTE_US overrides, in us). */
 #define PCFX_SUBQ_BYTE_NS        880000
-/* After a read's last data byte the drive puts the STATUS phase on the bus at once but raises REQ for the status byte only later: FE_game hwtest2
- * page 2, M7 (console 2026-12-08 05-52-13.mkv): the game's live read disarms the DMA engine and drains the bus (libgamefx eris_scsi_finish_dma,
- * whose eris_scsi_eat_data_in waits for REQ) with interrupts off, right after the phase leaves DATA IN; every late line interrupt of the mode (5 in
- * ~18 reads, up to 90 ticks of 15 clk, and 11 missed: a whole line) was taken right behind that block.  The emulator raised REQ with the phase and saw
- * none.  The delay varies on the console (a fixed one meets the line timer at the same point every read): here it is drawn from
- * PCFX_STATUS_REQ_MIN_NS .. _MAX_NS by a fixed-seed generator, so runs stay repeatable.  PCFXEMU_STATUS_REQ_US=lo,hi overrides (0,0: at once, as
- * before). */
-/* Measured directly on real PC-FX with hardware timer tnow() (FE_game hwtest4 Page 8 (c), 2026-12-12,
- * pressed Blue Breaker): status phase REQ asserts 1110..3185 us (avg 2122 us) after the last DATA IN
- * byte ACK falls (PCFXEMU_STATUS_REQ_US=lo,hi overrides). */
-#define PCFX_STATUS_REQ_MIN_NS   1110000
-#define PCFX_STATUS_REQ_MAX_NS   3185000
-/* Measured on real PC-FX with hardware timer tnow() (FE_game hwtest4 Page 8 (c), 2026-12-12):
- * BSY remains asserted 149..166 us (avg 151 us) after MESSAGE IN ACK falls before BUS FREE.
- * Selecting during this window without waiting for BUS FREE fails (the B08 pitfall). */
+/* Real PC-FX hardware (50 MHz DSLogic boot capture & uPD78C10 Rev A/B firmware in
+ * DOCUMENTATION/PCFX_SCSI_Research/, plus hwtest4 Page 8 (c) and FE_game hwtest2 M7):
+ * After the last DATA IN byte's ACK falls, the bus stays in DATA IN (C/D=0, I/O=1, MSG=0,
+ * REQ=0) until the MCU's main loop polls DMA completion ($495A -> $5F02), clears/copies
+ * sense data, and writes ($900B) = $5E to enter STATUS (1100/1799/2491 us in DSLogic
+ * READ(10) captures).  Then $486E loads ($A08B) and triggers ($A089), asserting REQ=1
+ * ~70 us later (69.8..70.0 us across all DSLogic captures; matches FE_game hwtest2 M7's
+ * ~63..70 us interrupts-off wait in eris_scsi_finish_dma after leaving DATA IN).
+ * Total last-DATA-IN-ACK -> STATUS-REQ is 1110..3185 us (hwtest4 Page 8 (c), avg 2122 us;
+ * DSLogic READ(10)s: 1170, 1869, 2561 us).  PCFXEMU_STATUS_REQ_US=lo,hi overrides (0,0: immediate). */
+#define PCFX_STATUS_REQ_MIN_NS        1110000
+#define PCFX_STATUS_REQ_MAX_NS        3185000
+#define PCFX_STATUS_PHASE_TO_REQ_NS     70000
+/* Measured on real PC-FX with hardware timer tnow() (FE_game hwtest4 Page 8 (c), 2026-12-12;
+ * DSLogic boot capture: 140..157 us): BSY remains asserted 149..166 us (avg 151 us) after
+ * MESSAGE IN ACK falls before BUS FREE.  Selecting during this window without waiting for
+ * BUS FREE fails (the B08 pitfall). */
 #define PCFX_BSY_FREE_MIN_NS     149000
 #define PCFX_BSY_FREE_MAX_NS     166000
 static uint32 PCFXStatusReqSeed = 0x2545F491u;
@@ -398,6 +402,11 @@ static int32 PCFXStatusReqClocks(void)
 	}
 	PCFXStatusReqSeed = PCFXStatusReqSeed * 1664525u + 1013904223u;
 	return (int32)((int64)System_Clock * (lo + (int64)((PCFXStatusReqSeed >> 8) % (uint32)(hi - lo + 1))) / 1000000000);
+}
+static int32 PCFXStatusPhaseToReqClocks(int32 total_clocks)
+{
+	const int32 setup = (int32)((int64)System_Clock * PCFX_STATUS_PHASE_TO_REQ_NS / 1000000000);
+	return total_clocks < setup ? total_clocks : setup;
 }
 static int32 PCFXBsyFreeClocks(void)
 {
@@ -628,6 +637,8 @@ static void VirtualReset(void)
 		PCFXIdleClocks = (int64)1 << 40;	/* motor state unknown after a reset: first read pays the spin-up */
 		PCFXSpinStart = 0;
 		PCFXReqWait = -1;
+		PCFXStatusPhaseTimer = -1;
+		PCFXStatusReqPending = 0;
 		PCFXBsyHoldTimer = -1;
 		PCFXRAValid = false;
 		PCFXBufferedLeft = 0;
@@ -784,6 +795,9 @@ static void ChangePhase(const unsigned int new_phase)
 	switch(new_phase)
 	{
 	  case PHASE_BUS_FREE:
+			PCFXReqWait = -1;
+			PCFXStatusPhaseTimer = -1;
+			PCFXStatusReqPending = 0;
 			PCFXBsyHoldTimer = -1;
 			SetBSY(false);
 			SetMSG(false);
@@ -795,6 +809,8 @@ static void ChangePhase(const unsigned int new_phase)
 			break;
 
 	  case PHASE_DATA_IN:		// Us to them
+			PCFXStatusPhaseTimer = -1;
+			PCFXStatusReqPending = 0;
 			SetBSY(true);
 				SetMSG(false);
 				SetCD(false);
@@ -843,6 +859,9 @@ static void ChangePhase(const unsigned int new_phase)
 			break;
 
 	  case PHASE_MESSAGE_OUT:	// Them to us
+			PCFXReqWait = -1;
+			PCFXStatusPhaseTimer = -1;
+			PCFXStatusReqPending = 0;
 			SetBSY(true);
 			SetMSG(true);
 			SetCD(true);
@@ -1038,6 +1057,9 @@ void SCSICD_SetDisc(bool new_tray_open, CDIF *cdif, bool no_emu_side_effects)
 static void CommandCCError_Impl(int key, int asc, int ascq)
 {
 	PCFX_ClearSeekDelay();
+	PCFXReqWait = -1;
+	PCFXStatusPhaseTimer = -1;
+	PCFXStatusReqPending = 0;
 	cd.key_pending = key;
 	cd.asc_pending = asc;
 	cd.ascq_pending = ascq;
@@ -3268,6 +3290,8 @@ static inline void RunPCFXLatency(int32 run_time)
 		PCFXIdleClocks += run_time;
 	if(PCFXReqWait > 0)
 		PCFXReqWait = PCFXReqWait > run_time ? PCFXReqWait - run_time : 0;
+	if(PCFXStatusPhaseTimer > 0)
+		PCFXStatusPhaseTimer = PCFXStatusPhaseTimer > run_time ? PCFXStatusPhaseTimer - run_time : 0;
 	if(PCFXBsyHoldTimer > 0)
 		PCFXBsyHoldTimer = PCFXBsyHoldTimer > run_time ? PCFXBsyHoldTimer - run_time : 0;
 	if(PCFXInitTimer > 0)
@@ -3873,8 +3897,34 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 			  {
 			   if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
 			   {
-			    const int32 w = PCFXStatusReqClocks();
-			    if(w > 0) PCFXReqWait = w;	/* the status byte's REQ comes later (PCFX_STATUS_REQ_*) */
+			    if(PCFXStatusPhaseTimer < 0)
+			    {
+			     const int32 total = PCFXStatusReqClocks();
+			     if(total > 0)
+			     {
+			      const int32 setup = PCFXStatusPhaseToReqClocks(total);
+			      const int32 hold = total - setup;
+			      if(hold > 0)
+			      {
+			       /* Real drive stays in DATA IN (REQ=0) until the MCU polls DMA completion
+			        * and writes ($900B)=$5E, then asserts REQ ~70 us later. */
+			       PCFXStatusPhaseTimer = hold;
+			       PCFXStatusReqPending = setup;
+			       break;
+			      }
+			      PCFXReqWait = setup;
+			     }
+			     else
+			      PCFXReqWait = -1;
+			    }
+			    else if(PCFXStatusPhaseTimer > 0)
+			     break;
+			    else
+			    {
+			     PCFXStatusPhaseTimer = -1;
+			     PCFXReqWait = PCFXStatusReqPending > 0 ? PCFXStatusReqPending : -1;
+			     PCFXStatusReqPending = 0;
+			    }
 			   }
 			   SendStatusAndMessage(STATUS_GOOD, 0x00);
 			   cd.data_transfer_done = false;
@@ -3939,6 +3989,9 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 
 	if(PCFXReqWait > 0 && PCFXReqWait < next_time)
 		next_time = PCFXReqWait;
+
+	if(PCFXStatusPhaseTimer > 0 && PCFXStatusPhaseTimer < next_time)
+		next_time = PCFXStatusPhaseTimer;
 
 	if(PCFXBsyHoldTimer > 0 && PCFXBsyHoldTimer < next_time)
 		next_time = PCFXBsyHoldTimer;
@@ -4160,6 +4213,8 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 			SFVARN(PCFXRstHeld, "pfx_rsth"),
 			SFVARN(PCFXRstDone, "pfx_rstd"),
 			SFVARN(PCFXStatusReqSeed, "pfx_srseed"),
+			SFVARN(PCFXStatusPhaseTimer, "pfx_stph"),
+			SFVARN(PCFXStatusReqPending, "pfx_streqp"),
 			SFEND
 		};
 		char lname[64];
@@ -4170,6 +4225,8 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 			 * optional section do not inherit boot-time PCFXUnitAttention/PCFXInitTimer. */
 			PCFXBsyHoldTimer = -1;
 			PCFXStatusReqSeed = 0x2545F491u;
+			PCFXStatusPhaseTimer = -1;
+			PCFXStatusReqPending = 0;
 			PCFXCmdTimer = 0;
 			PCFXCmdFunc = NULL;
 			PCFXCmdFlags = 0;
