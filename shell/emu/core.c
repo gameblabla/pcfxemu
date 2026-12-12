@@ -500,7 +500,7 @@ static void FitDrainInit(void)
   if((A & RAM_PageNOTMask) != RAM_LPA)	\
   {					\
    (*timestamp) += RAM_PAGE_PEN;	\
-   if(!v810_ifetch_flag) KT_SIDE(pen, RAM_PAGE_PEN) \
+   if(!v810_ifetch_flag) { KT_SIDE(pen, RAM_PAGE_PEN) } \
    RAM_LPA = A & RAM_PageNOTMask;	\
    RAMLP_PROFILE_PEN			\
   }					\

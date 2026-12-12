@@ -57,7 +57,7 @@ void V810_KTParams(int32_t par[8]);                              /* refill, unc 
 #define KT_SIDE(field, v) { if(v810kt_on) v810kt_side.field += (uint32_t)(v); }
 #define KT_SIDE_SET(field, v) { if(v810kt_on) v810kt_side.field = (uint32_t)(v); }
 #else
-#define KT_SIDE(field, v)
-#define KT_SIDE_SET(field, v)
+#define KT_SIDE(field, v) {}
+#define KT_SIDE_SET(field, v) {}
 #endif
 #endif
