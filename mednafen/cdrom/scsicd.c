@@ -808,7 +808,13 @@ static void ChangePhase(const unsigned int new_phase)
 			SetMSG(false);
 			SetCD(true);
 			SetIO(true);
-			SetREQ(true);
+			/* Do not pulse REQ high before a deferred status REQ (PCFXReqWait > 0):
+			 * SetREQ(true) fires SCSICD_IRQ_MAGICAL_REQ -> KING Phase Mismatch IRQ
+			 * immediately, waking ISR handlers while REQ is still low. */
+			if(PCFXReqWait <= 0)
+			 SetREQ(true);
+			else
+			 SetREQ(false);
 			break;
 
 	  case PHASE_MESSAGE_IN:	// Us to them
@@ -3865,12 +3871,12 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 
 			  if(cd.data_transfer_done)
 			  {
-			   SendStatusAndMessage(STATUS_GOOD, 0x00);
 			   if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
 			   {
 			    const int32 w = PCFXStatusReqClocks();
-			    if(w > 0) { SetREQ(false); PCFXReqWait = w; }	/* the status byte's REQ comes later (PCFX_STATUS_REQ_*) */
+			    if(w > 0) PCFXReqWait = w;	/* the status byte's REQ comes later (PCFX_STATUS_REQ_*) */
 			   }
+			   SendStatusAndMessage(STATUS_GOOD, 0x00);
 			   cd.data_transfer_done = false;
 			   CDIRQCallback(SCSICD_IRQ_DATA_TRANSFER_DONE);
 			  }
@@ -4153,6 +4159,7 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 			SFVARN(PCFXBsyHoldTimer, "pfx_bsyh"),
 			SFVARN(PCFXRstHeld, "pfx_rsth"),
 			SFVARN(PCFXRstDone, "pfx_rstd"),
+			SFVARN(PCFXStatusReqSeed, "pfx_srseed"),
 			SFEND
 		};
 		char lname[64];
@@ -4162,6 +4169,7 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 			/* Clear transient/reset-model state first so older savestates lacking this
 			 * optional section do not inherit boot-time PCFXUnitAttention/PCFXInitTimer. */
 			PCFXBsyHoldTimer = -1;
+			PCFXStatusReqSeed = 0x2545F491u;
 			PCFXCmdTimer = 0;
 			PCFXCmdFunc = NULL;
 			PCFXCmdFlags = 0;
