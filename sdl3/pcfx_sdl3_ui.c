@@ -415,6 +415,8 @@ static bool make_dir(const char* p)
 {
     if(!p || !p[0] || dir_exists(p))
         return true;
+    if(!make_parent_dirs(p))
+        return false;
     return mkdir(p, 0775) == 0 || dir_exists(p);
 }
 
@@ -1132,6 +1134,7 @@ static void state_path(char* out, size_t out_size, const struct App* app, int sl
 static void save_state_slot(struct App* app, int slot)
 {
     char path[PATH_MAX];
+    make_dir(app->state_dir);
     state_path(path, sizeof(path), app, slot);
     if(pcfx_headless_save_state(app->emu, path))
         set_message(app, "Saved state slot %d", slot);
@@ -2603,6 +2606,8 @@ int main(int argc, char** argv)
     struct App app;
     bool bios_dir_explicit = false;
     bool save_dir_explicit = false;
+    char config_bios_dir[PATH_MAX];
+    char config_save_dir[PATH_MAX];
     char home_dir[PATH_MAX];
     int i;
     PCFX_HeadlessConfig cfg;
@@ -2634,6 +2639,8 @@ int main(int argc, char** argv)
     home_pcfxemu_dir(home_dir, sizeof(home_dir));
     make_dir(home_dir);
     load_sdl3_config(&app, home_dir);
+    copy_str(config_bios_dir, sizeof(config_bios_dir), app.bios_dir);
+    copy_str(config_save_dir, sizeof(config_save_dir), app.save_dir);
 
     for(i = 1; i < argc; i++)
     {
@@ -2796,7 +2803,7 @@ int main(int argc, char** argv)
 
     home_pcfxemu_dir(home_dir, sizeof(home_dir));
     make_dir(home_dir);
-    if(!save_dir_explicit && !app.save_dir[0])
+    if(!save_dir_explicit && (!app.save_dir[0] || !make_dir(app.save_dir)))
         copy_str(app.save_dir, sizeof(app.save_dir), home_dir);
     if(!bios_dir_explicit && app.bios_dir[0] && !pcfx_bios_exists_in_dir(app.bios_dir))
     {
@@ -3047,6 +3054,10 @@ int main(int argc, char** argv)
         SDL_Delay(1);
     }
 
+    if(bios_dir_explicit)
+        copy_str(app.bios_dir, sizeof(app.bios_dir), config_bios_dir);
+    if(save_dir_explicit)
+        copy_str(app.save_dir, sizeof(app.save_dir), config_save_dir[0] ? config_save_dir : home_dir);
     save_sdl3_config(&app, home_dir);
 
     release_mouse_capture(&app);

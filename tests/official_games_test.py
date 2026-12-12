@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+"""Official PC-FX / PC-FXGA game regression suite.
+
+Verifies real commercial discs boot past the BIOS and stay clear of known regressions:
+  * Makeruna! Makendou Z     -- cold boot + START through title into new game; checks post-reset
+                                SCSI recovery (no END OF VOLUME reset loop) and non-black dialogue scene.
+  * Team Innocent            -- cold boot to FILE SELECT; plus optional slot1 (RAINBOW Control bit 0
+                                blanking) and slot0 (single-frame dark monitor flash on A press).
+  * Miraculum                -- cold boot to title screen.
+  * AJW Queen of Queens      -- cold boot + START to mode select menu.
+  * N-nyuu (PC-FXGA)         -- cold boot (--pcfxga --auto-run) to title screen.
+  * Same Game FX (PC-FXGA)   -- cold boot (--pcfxga) to 3D title screen.
+
+Missing disc images or savestates are skipped cleanly so the script is safe on hosts without
+the full retail library.
+
+Usage: tests/run_official_games_test.sh [filter...]
+Env:   PCFXEMU, PCFX_BIOS_DIR, PCFX_GAMES_DIR, PCFX_STATES_DIR
+"""
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
+EMU = os.environ.get('PCFXEMU', os.path.join(ROOT, 'pcfx-headless'))
+BIOS = os.environ.get('PCFX_BIOS_DIR', os.path.expanduser('~/.pcfxemu'))
+GAMES = os.environ.get('PCFX_GAMES_DIR', '/home/anonymous/Documents/DEV/pc/Games')
+STATES = os.environ.get('PCFX_STATES_DIR', os.path.expanduser('~/.pcfxemu/states'))
+
+
+def read_png_rgba(path):
+    """Decode an 8-bit RGBA non-interlaced PNG produced by pcfx-headless --screenshot."""
+    data = open(path, 'rb').read()
+    assert data[:8] == b'\x89PNG\r\n\x1a\n', 'not a PNG: %s' % path
+    pos, idat, w, h = 8, b'', 0, 0
+    while pos < len(data):
+        n, kind = struct.unpack('>I4s', data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + n]
+        if kind == b'IHDR':
+            w, h, depth, ctype = struct.unpack('>IIBB', body[:10])
+            assert depth == 8 and ctype == 6, 'expected 8-bit RGBA'
+        elif kind == b'IDAT':
+            idat += body
+        pos += 12 + n
+    raw, bpp, stride = zlib.decompress(idat), 4, w * 4
+    rows, prev, i = [], bytearray(stride), 0
+    for _ in range(h):
+        f, line = raw[i], bytearray(raw[i + 1:i + 1 + stride])
+        i += 1 + stride
+        for x in range(stride):
+            a = line[x - bpp] if x >= bpp else 0
+            b = prev[x]
+            c = prev[x - bpp] if x >= bpp else 0
+            if f == 1:
+                line[x] = (line[x] + a) & 255
+            elif f == 2:
+                line[x] = (line[x] + b) & 255
+            elif f == 3:
+                line[x] = (line[x] + ((a + b) >> 1)) & 255
+            elif f == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[x] = (line[x] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(line)
+        prev = line
+    return w, h, rows
+
+
+def png_stats(path):
+    w, h, rows = read_png_rgba(path)
+    total = w * h
+    dark = white = 0
+    colors = set()
+    for row in rows:
+        for x in range(0, w * 4, 4):
+            r, g, b = row[x], row[x + 1], row[x + 2]
+            s = r + g + b
+            if s < 48:
+                dark += 1
+            elif s > 700:
+                white += 1
+            colors.add((r, g, b))
+    return dark / total, white / total, len(colors)
+
+
+def y4m_frame_lumas(path, y_fraction=1.0):
+    lumas = []
+    with open(path, 'rb') as fp:
+        hdr = fp.readline().decode('ascii')
+        w = int([t[1:] for t in hdr.split() if t.startswith('W')][0])
+        h = int([t[1:] for t in hdr.split() if t.startswith('H')][0])
+        fsz = w * h
+        crop_len = int(h * y_fraction) * w
+        while fp.readline():
+            y = fp.read(fsz)
+            fp.read(fsz * 2)
+            if len(y) < fsz:
+                break
+            lumas.append(sum(y[:crop_len]) / crop_len)
+    return lumas
+
+
+def write_periodic_cmds(path, button, start, stop, step, hold=12):
+    with open(path, 'w') as fp:
+        for f in range(start, stop, step):
+            fp.write('%d %s\n%d NONE\n' % (f, button, f + hold))
+
+
+def find_state(filename):
+    for base in (STATES, os.path.join(ROOT, 'savessaves')):
+        p = os.path.join(base, filename)
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def main():
+    if not os.path.exists(EMU):
+        sys.exit('missing emulator binary: %s' % EMU)
+
+    filters = [a.lower() for a in sys.argv[1:]]
+    ran = skipped = 0
+    failures = []
+
+    def want(tag):
+        return not filters or any(f in tag.lower() for f in filters)
+
+    def check(name, detail, ok):
+        print('%s  %-34s %s' % ('ok  ' if ok else 'FAIL', name, detail))
+        if not ok:
+            failures.append(name)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        start_cmd = os.path.join(tmp, 'start.cmd')
+        write_periodic_cmds(start_cmd, 'START', 300, 4800, 300, hold=12)
+
+        # 1. Makeruna! Makendou Z: SCSI reset recovery + starting a new game
+        if want('makendou'):
+            disc = os.path.join(GAMES, 'Makeruna! Makendou Z (Japan).chd')
+            if not os.path.exists(disc):
+                print('SKIP  makendou (missing %s)' % disc)
+                skipped += 1
+            else:
+                ran += 1
+                png = os.path.join(tmp, 'makendou.png')
+                env = os.environ.copy()
+                env['PCFXEMU_CD_TRACE'] = '1'
+                proc = subprocess.run(
+                    [EMU, '--bios-dir', BIOS, '--save-dir', os.path.join(tmp, 'makendou'),
+                     '--pcfx', '--commands', start_cmd, '--frames', '4500', '--screenshot', png, disc],
+                    env=env, capture_output=True, text=True, timeout=600)
+                eov_count = proc.stderr.count('END OF VOLUME')
+                dark, white, uniq = png_stats(png)
+                ok = (proc.returncode == 0 and eov_count == 0 and
+                      dark < 0.50 and white < 0.30 and uniq >= 25)
+                check('makendou new game (f4500)',
+                      'rc=%d eov=%d dark=%.3f white=%.3f uniq=%d' % (proc.returncode, eov_count, dark, white, uniq),
+                      ok)
+
+        # 2. Team Innocent: cold boot + slot1 RAINBOW blanking + slot0 A-press flash
+        ti_disc = os.path.join(GAMES, 'teaminnocent.chd')
+        if want('teaminnocent'):
+            if not os.path.exists(ti_disc):
+                print('SKIP  teaminnocent (missing %s)' % ti_disc)
+                skipped += 1
+            else:
+                ran += 1
+                png = os.path.join(tmp, 'ti_boot.png')
+                proc = subprocess.run(
+                    [EMU, '--bios-dir', BIOS, '--save-dir', os.path.join(tmp, 'ti_boot'),
+                     '--pcfx', '--commands', start_cmd, '--frames', '2400', '--screenshot', png, ti_disc],
+                    capture_output=True, text=True, timeout=600)
+                dark, white, uniq = png_stats(png)
+                ok = (proc.returncode == 0 and dark < 0.50 and white < 0.30 and uniq >= 200)
+                check('teaminnocent boot (f2400)',
+                      'rc=%d dark=%.3f white=%.3f uniq=%d' % (proc.returncode, dark, white, uniq),
+                      ok)
+
+                s1 = find_state('teaminnocent_slot1.mcr')
+                if s1:
+                    ran += 1
+                    y4m = os.path.join(tmp, 'ti_s1.y4m')
+                    proc = subprocess.run(
+                        [EMU, '--bios-dir', BIOS, '--save-dir', os.path.join(tmp, 'ti_s1'),
+                         '--pcfx', '--state-in', s1, '--frames', '600', '--y4m', y4m, ti_disc],
+                        capture_output=True, text=True, timeout=600)
+                    lumas = y4m_frame_lumas(y4m)
+                    peak = max(lumas[120:]) if len(lumas) > 120 else 0.0
+                    ok = (proc.returncode == 0 and peak > 18.0)
+                    check('teaminnocent slot1 RAINBOW',
+                          'rc=%d peak_luma=%.1f (want >18.0)' % (proc.returncode, peak),
+                          ok)
+                else:
+                    print('SKIP  teaminnocent_slot1 (missing state)')
+                    skipped += 1
+
+                s0 = find_state('teaminnocent_slot0.mcr')
+                if s0:
+                    ran += 1
+                    a_cmd = os.path.join(tmp, 'ti_a.cmd')
+                    write_periodic_cmds(a_cmd, 'A', 30, 300, 60, hold=6)
+                    y4m = os.path.join(tmp, 'ti_s0.y4m')
+                    proc = subprocess.run(
+                        [EMU, '--bios-dir', BIOS, '--save-dir', os.path.join(tmp, 'ti_s0'),
+                         '--pcfx', '--state-in', s0, '--commands', a_cmd,
+                         '--frames', '320', '--y4m', y4m, ti_disc],
+                        capture_output=True, text=True, timeout=600)
+                    lumas = y4m_frame_lumas(y4m, y_fraction=0.70)
+                    low = min(lumas) if lumas else 0.0
+                    ok = (proc.returncode == 0 and low >= 25.0)
+                    check('teaminnocent slot0 no flash',
+                          'rc=%d min_top_luma=%.1f (want >=25.0)' % (proc.returncode, low),
+                          ok)
+                else:
+                    print('SKIP  teaminnocent_slot0 (missing state)')
+                    skipped += 1
+
+        # 3-6. Other official PC-FX / PC-FXGA discs: boot past BIOS to title/menu
+        boot_cases = [
+            ('miraculum', 'Miraculum - The Last Revelation (Japan).cue',
+             ['--pcfx'], 3400, 0.50, 0.30, 50),
+            ('queenofqueens', 'AJW Queen of Queens (Disc A) [Paul Daniel English Patch v1.7].chd',
+             ['--pcfx', '--commands', start_cmd], 2700, 0.60, 0.30, 20),
+            ('nnyuu', 'N-nyuu_pcfxga.chd',
+             ['--pcfxga', '--auto-run'], 2600, 0.50, 0.30, 20),
+            ('samegame', os.path.join('Same Game FX', 'samegame.chd'),
+             ['--pcfxga', '--commands', start_cmd], 1800, 0.60, 0.30, 500),
+        ]
+        for tag, relpath, extra, frames, max_dark, max_white, min_uniq in boot_cases:
+            if not want(tag):
+                continue
+            disc = os.path.join(GAMES, relpath)
+            if not os.path.exists(disc):
+                print('SKIP  %s (missing %s)' % (tag, disc))
+                skipped += 1
+                continue
+            ran += 1
+            png = os.path.join(tmp, '%s.png' % tag)
+            proc = subprocess.run(
+                [EMU, '--bios-dir', BIOS, '--save-dir', os.path.join(tmp, tag),
+                 '--frames', str(frames), '--screenshot', png] + extra + [disc],
+                capture_output=True, text=True, timeout=600)
+            dark, white, uniq = png_stats(png)
+            ok = (proc.returncode == 0 and dark < max_dark and white < max_white and uniq >= min_uniq)
+            check('%s boot (f%d)' % (tag, frames),
+                  'rc=%d dark=%.3f white=%.3f uniq=%d' % (proc.returncode, dark, white, uniq),
+                  ok)
+
+    print('official_games_test: ran=%d skipped=%d failed=%d' % (ran, skipped, len(failures)))
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -243,21 +243,27 @@ static void load(const char *cue)
 	SCSICD_SetDisc(true, NULL, true);
 	SCSICD_SetDisc(false, c, false);
 	SCSICD_Power(ts);
-	/* clear UNIT ATTENTION from the disc change */
+	/* clear UNIT ATTENTION from the reset, then wait for drive init (NOT READY -> GOOD) */
 	uint8_t tur[6] = { 0 };
-	scsi(tur, 6, NULL, 0, NULL, 0, NULL);
-	assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) == 0);
+	assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) != 0);
+	assert(sense_key() == 6);	/* UNIT ATTENTION (29h) */
+	assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) != 0);
+	assert(sense_key() == 2);	/* NOT READY / DRIVE NOT READY (04h) while initialising */
 	settle();
+	assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) == 0);
 }
 
 static void reset_bus(void)
 {
 	uint8_t tur[6] = { 0 };
 	SCSICD_SetRST(true); run(64); SCSICD_SetRST(false); run(64);
-	/* real drive (measured): UNIT ATTENTION on the first command, then ~1 s of END OF VOLUME for
-	 * address-bearing commands; the initiator waits that out before using the drive again */
-	scsi(tur, 6, NULL, 0, NULL, 0, NULL);
+	/* real drive (firmware 01F9h + DIAG5): UNIT ATTENTION on the first command, then ~1 s of
+	 * DRIVE NOT READY on TEST UNIT READY / READ TOC and END OF VOLUME on address-bearing commands;
+	 * poll TEST UNIT READY until the drive becomes ready (as retail games do). */
+	assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) != 0 && sense_key() == 6);
+	assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) != 0 && sense_key() == 2);
 	settle();
+	assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) == 0);
 }
 
 int main(void)
@@ -376,11 +382,27 @@ int main(void)
 	assert(do_read(720, 1, buf, sizeof(buf), &n) != 0);	/* Mode 1 is judged regardless of EJ */
 	puts("ok  Mode 1 judged by ECC/EDC even in 2336 mode");
 
-	/* ---------- 9. bus reset restores defaults ---------- */
+	/* ---------- 9. bus reset restores defaults and reports NOT READY / EOV until ready ---------- */
 	assert(vendor_select(0x06, 3) == 0 && read_capacity_bl() == 2336);
-	reset_bus();
+	{
+		/* Verify post-reset sequence: 1st cmd -> UNIT ATTENTION (6), then while initialising:
+		 * READ(10) -> ILLEGAL REQUEST / END OF VOLUME (5), TEST UNIT READY -> NOT READY (2),
+		 * and once TUR turns GOOD, READ(10) succeeds on the first try without resetting again. */
+		uint8_t tur[6] = { 0 };
+		SCSICD_SetRST(true); run(64); SCSICD_SetRST(false); run(64);
+		assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) != 0 && sense_key() == 6);
+		assert(do_read(600, 1, buf, sizeof(buf), &n) != 0 && sense_key() == 5);
+		int polls = 0;
+		while(scsi(tur, 6, NULL, 0, NULL, 0, NULL) != 0)
+		{
+			assert(sense_key() == 2);
+			assert(++polls < 30);
+		}
+		assert(polls > 0);
+		assert(do_read(600, 1, buf, sizeof(buf), &n) == 0 && n == 2048);
+	}
 	assert(read_capacity_bl() == 2048);
-	puts("ok  SCSI bus reset restores the default mode");
+	puts("ok  SCSI bus reset restores the default mode and gates TUR/READ consistently");
 
 	/* ---------- 10. DISC ID 20h (CD-ROM XA) changes the default ---------- */
 	make_split_disc("xa.cue", "REM PCFX_DISC_ID 20\n");

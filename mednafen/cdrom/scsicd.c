@@ -310,6 +310,7 @@ static int64 monotonic_timestamp;
 static int32 PCFXCmdTimer;
 static uint8 PCFXCmdCdb[16];
 static void (*PCFXCmdFunc)(const uint8 *);
+static uint8 PCFXCmdFlags;
 static bool PCFXCmdIsRequestSense;
 static int32 PCFXDeferCCTimer;
 static int PCFXDeferKey, PCFXDeferAsc, PCFXDeferAscq;
@@ -569,6 +570,7 @@ static void VirtualReset(void)
 	cdda.CDDADivAcc = (int64)System_Clock * 65536 / 44100;
 	CDReadTimer = 0;
 	PCFXCmdTimer = 0;
+	PCFXCmdFlags = 0;
 	PCFXDeferCCTimer = 0;
 	PCFXEccStalled = false;
 	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
@@ -701,6 +703,7 @@ static void GenSubQFromSubPW(void)
 
 
 // NEC sub-errors(ASC), no ASCQ.
+#define NSE_DRIVE_NOT_READY		0x04		// Used with SENSEKEY_NOT_READY - drive initialising after power-on / bus reset
 #define NSE_NO_DISC			0x0B		// Used with SENSEKEY_NOT_READY	- This condition occurs when tray is closed with no disc present.
 #define NSE_TRAY_OPEN			0x0D		// Used with SENSEKEY_NOT_READY 
 #define NSE_SEEK_ERROR			0x15
@@ -3166,6 +3169,15 @@ static void PCFXRunDeferredCommand(void)
 		CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_END_OF_VOLUME);
 		return;
 	}
+	if((PCFXCmdFlags & SCF_REQUIRES_MEDIUM) && cmd != 0xDC && cmd != 0x2F && cmd != 0xAF && PCFXInitTimer > 0)
+	{
+		/* NEC uPD78C10 drive firmware (CALL 01F9h -> 618Eh) and SCSICMD_E 1-2: while the drive is still
+		 * initialising after power-on/reset (before TOC read completes and C400h leaves 00h), TEST UNIT READY,
+		 * READ TOC, GET DIR INFO, READ CAPACITY, etc. return CHECK CONDITION / NOT READY / DRIVE NOT READY (02/04h). */
+		PCFXCDTRACE("drive still initialising after reset: DRIVE NOT READY");
+		CommandCCError(SENSEKEY_NOT_READY, NSE_DRIVE_NOT_READY);
+		return;
+	}
 
 	{
 		const bool prev_ps = (cdda.CDDAStatus == CDDASTATUS_PLAYING || cdda.CDDAStatus == CDDASTATUS_SCANNING);
@@ -3661,6 +3673,7 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 					 * phase, REQ low, until it has decided what to do with the CDB. */
 					memcpy(PCFXCmdCdb, cd.command_buffer, sizeof(PCFXCmdCdb));
 					PCFXCmdFunc = cmd_info_ptr->func;
+					PCFXCmdFlags = cmd_info_ptr->flags;
 					{
 						const uint8 op = cd.command_buffer[0];
 						const bool rd = op == 0x08 || op == 0x28 || op == 0xA8;
@@ -4014,6 +4027,53 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 		MDFNSS_StateAction(sm, load, data_only, ModeRegs, mname, true);
 		if(load)
 			PCFXModeRefresh();
+	}
+
+	{
+		SFORMAT LatRegs[] =
+		{
+			SFVARN(PCFXCmdTimer, "pfx_cmdt"),
+			SFARRAYN(PCFXCmdCdb, sizeof(PCFXCmdCdb), "pfx_cdb"),
+			SFVARN(PCFXDeferCCTimer, "pfx_dcct"),
+			SFVARN(PCFXDeferKey, "pfx_dkey"),
+			SFVARN(PCFXDeferAsc, "pfx_dasc"),
+			SFVARN(PCFXDeferAscq, "pfx_dascq"),
+			SFVARN(PCFXUnitAttention, "pfx_ua"),
+			SFVARN(PCFXInitTimer, "pfx_initt"),
+			SFVARN(PCFXIdleClocks, "pfx_idle"),
+			SFVARN(PCFXEccStalled, "pfx_eccs"),
+			SFEND
+		};
+		char lname[64];
+		snprintf(lname, sizeof(lname), "%s_LAT", sname);
+		if(load)
+		{
+			/* Clear transient/reset-model state first so older savestates lacking this
+			 * optional section do not inherit boot-time PCFXUnitAttention/PCFXInitTimer. */
+			PCFXCmdTimer = 0;
+			PCFXCmdFunc = NULL;
+			PCFXCmdFlags = 0;
+			memset(PCFXCmdCdb, 0, sizeof(PCFXCmdCdb));
+			PCFXDeferCCTimer = 0;
+			PCFXDeferKey = PCFXDeferAsc = PCFXDeferAscq = 0;
+			PCFXUnitAttention = false;
+			PCFXInitTimer = 0;
+			PCFXEccStalled = false;
+		}
+		MDFNSS_StateAction(sm, load, data_only, LatRegs, lname, true);
+		if(load && PCFXCmdTimer > 0)
+		{
+			const SCSICH *p = PCFXCommandDefs;
+			while(p->pretty_name && p->cmd != PCFXCmdCdb[0])
+				p++;
+			if(p->pretty_name)
+			{
+				PCFXCmdFunc = p->func;
+				PCFXCmdFlags = p->flags;
+			}
+			else
+				PCFXCmdTimer = 0;
+		}
 	}
 
 	if(load)
