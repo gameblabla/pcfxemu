@@ -23,7 +23,12 @@ static unsigned g_magical_req_irqs;
 static void irq_cb(int v)
 {
 	if(v == SCSICD_IRQ_MAGICAL_REQ)
+	{
+		/* REQ must already be visible on the bus when the rising-edge IRQ fires
+		 * (KING_CDIRQ checks SCSICD_GetREQ()). */
+		assert(SCSICD_GetREQ());
 		g_magical_req_irqs++;
+	}
 }
 static void ssc_cb(uint8_t a, int b) { (void)a; (void)b; }
 

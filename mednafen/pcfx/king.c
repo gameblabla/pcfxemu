@@ -1565,6 +1565,11 @@ static inline bool SCSI_PhaseMatch(void)
 
 static inline void SCSI_CheckPhaseMismatchIRQ(void)
 {
+ /* NCR 5380 / HuC6272 Phase Mismatch IRQ (SCSIBK.I):
+  * Latched on -REQ assertion (rising edge of REQ) while DMA Mode (REG 0x02 bit 1)
+  * is set and the bus phase disagrees with REG 0x03. It is NOT re-latched by
+  * writing REG 0x02 (e.g. SED=1,DMA=1 teardown after REG 0x07 ack in Zeroigar)
+  * or REG 0x03 while REQ is already asserted. */
  if((king->Reg02 & 0x2) && SCSICD_GetREQ() && !SCSI_PhaseMatch())
  {
   KINGDBG("Phase mismatch interrupt asserted.\n");
@@ -2987,7 +2992,6 @@ static inline void SCSI_Reg2_Write(uint8 V, bool delay_run)
  }
 
  king->Reg02 = V;
- SCSI_CheckPhaseMismatchIRQ();
 }
 
 static inline void SCSI_Reg3_Write(uint8 V, bool delay_run)
@@ -2995,7 +2999,6 @@ static inline void SCSI_Reg3_Write(uint8 V, bool delay_run)
  KINGDBG("Set phase match SCSI bus bits: IO: %d, CD: %d, MSG: %d\n", (int)(bool)(V & 1), (int)(bool)(V & 2), (int)(bool)(V & 4));
  king->Reg03 = V & 0x7;
  SCSI_UpdateDB();
- SCSI_CheckPhaseMismatchIRQ();
 
  if(!delay_run)
  {

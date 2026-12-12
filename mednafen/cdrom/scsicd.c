@@ -223,10 +223,12 @@ static TOC toc;
 
 static inline void SetREQ(bool set)
 {
- if(set && !REQ_signal)
-  CDIRQCallback(SCSICD_IRQ_MAGICAL_REQ);
+ const bool rising = (set && !REQ_signal);
 
  SetIOP(SCSICD_REQ_mask, set);
+
+ if(rising)
+  CDIRQCallback(SCSICD_IRQ_MAGICAL_REQ);
 }
 
 #define SetkingACK(set)		SetIOP(SCSICD_kingACK_mask, set)
