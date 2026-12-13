@@ -33,8 +33,8 @@
 	KRAM mode page mapping is implemented; K-BUS arbitration and refresh remain approximate.
 */
 
-#ifdef __MMX__
 #include "pcfx_env.h"
+#ifdef __MMX__
 #include <mmintrin.h>
 #endif
 #include <stdint.h>
