@@ -33,6 +33,8 @@ typedef struct
 	uint32_t from_field, fields, rsv[2];
 	uint32_t tag[128];
 	uint8_t valid[128][2];
+	/* since 2026-12-13 (header 1328 bytes, was 1300): the cache-off prefetch queue at the first instruction, times relative to it */
+	uint32_t uq_addr; int32_t uq_len, uq_busfree, uq_ts[4];
 } kt_hdr_t;
 
 #pragma pack(push, 1)
@@ -77,6 +79,8 @@ static void kt_header(int32_t ts)
 	PCFX_KTParams(h.ppar);
 	V810_KTParams(h.vpar);
 	h.ram_lpa = PCFX_KTRamLPA();
+	PCFX_KTBusHold(ts, h.rsv);
+	V810_KTUncQueue(ts, &h.uq_addr, &h.uq_len, &h.uq_busfree, h.uq_ts);   /* rsv[0] hold phase at the first instruction, rsv[1] hold parameters (0: none recorded) */
 	V810_KTSnapshot(h.tag, h.valid, &h.unc_word, &h.bus_data, &h.bt2);
 	h.from_field = kt_from; h.fields = kt_fields;
 	fwrite(&h, sizeof(h), 1, kt_f);

@@ -1645,6 +1645,11 @@ int V810_StateAction(StateMem *sm, int load, int data_only)
 }
 
 #ifdef V810_PROFILE
+void V810_KTUncQueue(int32_t ts, uint32_t *qaddr, int32_t *qlen, int32_t *busfree, int32_t qts[4])
+{
+	*qaddr = v810_unc_qaddr; *qlen = v810_unc_qlen; *busfree = (int32_t)(v810_unc_busfree - ts);
+	for(int i = 0; i < 4; i++) qts[i] = (int32_t)(v810_unc_qts[i] - ts);
+}
 void V810_KTSnapshot(uint32_t tag[128], uint8_t valid[128][2], uint32_t *unc_word, int *bus_data, int *bt2)
 {
 	for(int i = 0; i < 128; i++) { tag[i] = Cache[i].tag; valid[i][0] = Cache[i].data_valid[0]; valid[i][1] = Cache[i].data_valid[1]; }

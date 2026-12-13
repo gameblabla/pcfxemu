@@ -20,10 +20,12 @@ V810_KTRACE_OUT=roam.kt V810_KTRACE_FROM=3000 V810_KTRACE_FIELDS=4 \
 - Format v2 (2026-12-13): the instruction record grew to 24 bytes (`u16` fetch / cache-off / flag / branch-target / load-address
   clk, `i8` base and written register). Format v1 files are refused by `v810sim` (`not a V8KT v2 trace`).
 - The header has the start state (icache tags, the open DRAM page, the cache-off fetch word, KING's bus state) and the fit
-  parameters in force, so a replay starts exactly where the emulator was.
+  parameters in force, so a replay starts exactly where the emulator was. Since 2026-12-13 also the once-a-line bus hold (`rsv[0]`
+  its phase at the first instruction, `rsv[1]` W | mask << 8 | close << 20 | 1 << 31) and the cache-off prefetch queue (address,
+  length, bus-free time and word times, relative to the first instruction; header 1,328 bytes, was 1,300). Older headers still load.
 - Format: `mednafen/hw_cpu/v810/v810_ktrace.c`. The v2 additions only record (under `V810_PROFILE`; the other build compiles with
   them as empty macros). Not yet re-checked against an older build byte for byte: do that before relying on a profile's timing
   against the non-profile build.
-- The replay (`v810sim`) reproduces the trace's clock to within the KING-bus residue on roam fields 3000..3007 (4 KING writes,
-  20 clk of 2.87 M; 2026-12-13). Its fetch and load-address waits are the trace's and the writer model's, checked exact. Emulator
+- The replay (`v810sim`) reproduces the trace's clock exactly on roam fields 3000..3007 (2,866,482 clk; 2026-12-13), and its
+  cache-off fetch model matches all 309,993 cache-off instructions of a RAM test disc. Its fetch and load-address waits are the trace's and the writer model's, checked exact. Emulator
   model only, not retail hardware timing.

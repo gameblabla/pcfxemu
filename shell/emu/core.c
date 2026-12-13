@@ -2874,5 +2874,13 @@ int main(int argc, char* argv[])
 
 #ifdef V810_PROFILE
 uint32_t PCFX_KTRamLPA(void) { return RAM_LPA; }
+/* the once-a-line bus hold at ts: hb[0] = clk into the hold period (PCFX_BusHoldAt's 'into', 0..1364), hb[1] = BusHoldW | mask << 8
+ * | close << 20 | 1 << 31 (present); v810sim replays RAMHOLD for cache-off fetches from it */
+void PCFX_KTBusHold(v810_timestamp_t ts, uint32_t hb[2])
+{
+ if(BusHoldR < 0) BusHoldInit();
+ int32 into = (int32)(ts - KING_LineZeroTS - BusHoldR) % 1365; if(into < 0) into += 1365;
+ hb[0] = (uint32_t)into; hb[1] = (uint32_t)(BusHoldW & 0xFF) | ((uint32_t)(BusHoldMask & 0xFFF) << 8) | ((uint32_t)(BusHoldClose & 1) << 20) | 0x80000000u;
+}
 void PCFX_KTParams(int32_t par[4]) { if(BusHoldR < 0) BusHoldInit(); if(FitLdDrain < 0) FitDrainInit(); par[0] = IODrain; par[1] = FitLdWin; par[2] = FitLdAdj; par[3] = FitLdDrain; }
 #endif

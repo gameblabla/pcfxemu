@@ -49,8 +49,10 @@ void v810kt_cache_op(int op, uint32_t start, uint32_t count);  /* v810_cpu.c: CH
 void v810kt_wrap(int which, void *p8, void *p16, void *p32);   /* v810_cpu.c: 0 mem read, 1 mem write, 2 io read, 3 io write */
 
 /* accessors for the start-of-trace snapshot (v810_cpu.c, core.c, king.c) */
+void V810_KTUncQueue(int32_t ts, uint32_t *qaddr, int32_t *qlen, int32_t *busfree, int32_t qts[4]); /* cache-off queue, times - ts */
 void V810_KTSnapshot(uint32_t tag[128], uint8_t valid[128][2], uint32_t *unc_word, int *bus_data, int *bt2);
 uint32_t PCFX_KTRamLPA(void);
+void PCFX_KTBusHold(int32_t ts, uint32_t hb[2]);                 /* bus hold phase at ts, W | mask << 8 | close << 20 | 1 << 31 */
 void KING_KTState(int32_t ts, int32_t rel[4], int32_t par[4]);   /* rel: prev-until, busy-until, KRAM busy, write issued; par: iow, ior, sys, ioissue */
 void PCFX_KTParams(int32_t par[4]);                              /* IODrain, LdWin, LdAdj, LdDrain */
 void V810_KTParams(int32_t par[8]);                              /* refill, unc seq/data/io/branch, irq pre/post, rom wait */
