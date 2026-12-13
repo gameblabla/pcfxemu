@@ -346,13 +346,6 @@ static inline void VDC_SetWSHook(VDC *vdc, bool (*wsh)(int32))
         vdc->WSHook = wsh;
 }
 
-static inline uint32 VDC_GetCachedDisplayWidth(const VDC *vdc)
-{
-        uint32 ret = (vdc->HDW_cache + 1) * 8;
-        if(ret > 512) ret = 512;
-        return ret;
-}
-
 #ifdef __cplusplus
 }
 #endif

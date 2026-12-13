@@ -1,7 +1,6 @@
     if(fx_vce.dot_clock) // No cellophane in 7.16MHz pixel mode
     {
      const unsigned int outw = GetHighDotClockOutputWidth();
-     const unsigned int vdcw = GetHighDotClockVDCWidth();
      for(unsigned int x = 0; x < outw; x++)
      {
       /* C6261, sections 2.7 and 2.10: HuC6270 = 3 TETSU cycles,
@@ -9,8 +8,7 @@
        * independently composited source-pixel boundaries: that invents
        * colors and destroys the single-master-cycle edge pulses under test.
        * Horizontal blanking and phase are supplied by the source devices. */
-      unsigned int vdc_x = outw == 1024 ? x / 3u : (x * vdcw) / outw;
-      if(vdc_x > 511) vdc_x = 511;
+      const unsigned int vdc_x = HighDotClockVDCX(x, outw);
       const uint32 king_bg = outw == 1024 ? (bg_linebuffer + 8)[x / 4u]
                                                : (outw == 256 ? (bg_linebuffer + 8)[x] : SampleKING256Sharp(bg_linebuffer + 8, x, outw));
       const uint32 king_rb = outw == 1024 ? rainbow_linebuffer[x / 4u]
