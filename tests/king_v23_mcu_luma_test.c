@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include "../mednafen/pcfx/pcfx_env.c"
 #include "../mednafen/pcfx/rainbow_mcu_luma.h"
 static unsigned callbacks;
 static void completed(void *opaque,const RBH_State *s,unsigned col)

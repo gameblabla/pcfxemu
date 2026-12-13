@@ -2,6 +2,7 @@
  * PC-FX CD-ROM seek delay.  Two disc media profiles: pressed (retail, default) and CD-R (burned discs, the lab model);
  * see PCFX_GetCDMedia().  The PCE spiral/zone model supplies the head-travel curve for both.
  */
+#include "../pcfx/pcfx_env.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include <stdbool.h>
@@ -125,8 +126,7 @@ int PCFX_GetCDMedia(void)
 {
     if(cd_media < 0)
     {
-        const char *e = getenv("PCFXEMU_CD_MEDIA");
-        cd_media = (e && (e[0] == 'c' || e[0] == 'C')) ? PCFX_CD_MEDIA_CDR : PCFX_CD_MEDIA_PRESSED;
+        cd_media = pcfx_env.cd_media_cdr ? PCFX_CD_MEDIA_CDR : PCFX_CD_MEDIA_PRESSED;
     }
     return cd_media;
 }
@@ -182,8 +182,7 @@ float PCFX_CDSeekMS(int start_sector, int target_sector)
     static int model = -1;
     if(model < 0)
     {
-        const char *e = getenv("PCFXEMU_CD_SEEK_OLD");
-        model = (e && e[0] && e[0] != '0') ? 0 : 1;
+        model = pcfx_env.cd_seek_old ? 0 : 1;
     }
     if(!model)
         return PCFX_CDSeekMS_Old(start_sector, target_sector);
@@ -195,7 +194,7 @@ float PCFX_CDSeekMS(int start_sector, int target_sector)
     else
         fields = seek_interp(seek_back, (int)(sizeof(seek_back) / sizeof(seek_back[0])), (float)(-delta));
     static float scale = -1.0f;
-    if(scale < 0.0f) { const char *e = getenv("PCFXEMU_CD_SEEK_SCALE"); scale = (e && e[0]) ? (float)atof(e) / 100.0f : 0.90f; }
+    if(scale < 0.0f) scale = pcfx_env.cd_seek_scale;
     return fields * scale * (1000.0f / 60.0f);
 }
 

@@ -15,6 +15,7 @@
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
 
+#include "../pcfx/pcfx_env.h"
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
@@ -399,7 +400,7 @@ static uint8 PCFXSelWait, PCFXSelOK;
 static bool PCFXSelTick(void)
 {
 	static int v = -1;
-	if(v < 0) { const char *e = getenv("PCFX_CD_SEL_TICK"); v = !(e && e[0] == '0'); }
+	if(v < 0) v = pcfx_env.cd_sel_tick;
 	return v != 0;
 }
 static uint32 PCFXRAStart;		/* read-ahead: the first sector after the last read, ... */
@@ -483,9 +484,8 @@ static int32 PCFXStatusReqClocks(void)
 	static int64 lo = -1, hi = -1;
 	if(lo < 0)
 	{
-		const char *e = getenv("PCFXEMU_STATUS_REQ_US");
 		int a = PCFX_STATUS_REQ_MIN_NS / 1000, b = PCFX_STATUS_REQ_MAX_NS / 1000;
-		if(e && e[0] && sscanf(e, "%d,%d", &a, &b) < 2) b = a;
+		if(pcfx_env.status_req_us[0] >= 0) { a = pcfx_env.status_req_us[0]; b = pcfx_env.status_req_us[1]; }
 		lo = (int64)(a < 0 ? 0 : a) * 1000; hi = (int64)(b < a ? a : b) * 1000;
 	}
 	PCFXStatusReqSeed = PCFXStatusReqSeed * 1664525u + 1013904223u;
@@ -506,9 +506,8 @@ static int32 PCFXBsyFreeClocks(void)
 	static int64 lo = -1, hi = -1;
 	if(lo < 0)
 	{
-		const char *e = getenv("PCFXEMU_BSY_FREE_US");
 		int a = PCFX_BSY_FREE_MIN_NS / 1000, b = PCFX_BSY_FREE_MAX_NS / 1000;
-		if(e && e[0] && sscanf(e, "%d,%d", &a, &b) < 2) b = a;
+		if(pcfx_env.bsy_free_us[0] >= 0) { a = pcfx_env.bsy_free_us[0]; b = pcfx_env.bsy_free_us[1]; }
 		lo = (int64)(a < 0 ? 0 : a) * 1000; hi = (int64)(b < a ? a : b) * 1000;
 	}
 	if(hi <= 0) return 0;
@@ -518,7 +517,7 @@ static int32 PCFXBsyFreeClocks(void)
 static int32 PCFXReqDelayClocks(uint8 op)
 {
 	static int64 subq_ns = -1;
-	if(subq_ns < 0) { const char *e = getenv("PCFXEMU_SUBQ_BYTE_US"); subq_ns = (e && e[0]) ? (int64)atoi(e) * 1000 : PCFX_SUBQ_BYTE_NS; }
+	if(subq_ns < 0) subq_ns = pcfx_env.subq_byte_us >= 0 ? (int64)pcfx_env.subq_byte_us * 1000 : PCFX_SUBQ_BYTE_NS;
 	/* PCFX_REQ_DELAY_NS comes from CD-R runs of the FE_game lab (CPU PIO 36..44 fields, spread like a burned disc starving the
 	 * drive, not like a fixed handshake).  On a pressed disc it made Queen of Queens' boot reads (CPU PIO, 531 sectors) bus-bound
 	 * at 8.7 ms a sector, 1.8 s long; Mednafen's immediate REQ matched PDG's retail console capture.  READ SUB Q keeps its own
@@ -551,15 +550,9 @@ static inline int64 PCFX_ReadAheadSectors(void)
 #define PCFX_CMD_LATENCY_PRESSED_FIELDS 0.66f
 static float PCFXLatencyFields(void)
 {
-	const char *e = getenv("PCFXEMU_CD_LATENCY");
-	if(e && e[0])
-		return (float)atof(e);
+	if(pcfx_env.cd_latency_set)
+		return pcfx_env.cd_latency;
 	return PCFX_CDR() ? PCFX_CMD_LATENCY_FIELDS : PCFX_CMD_LATENCY_PRESSED_FIELDS;
-}
-static bool PCFXEnvFlag(const char *name)
-{
-	const char *e = getenv(name);
-	return e && e[0] && e[0] != '0';
 }
 /* RESET condition (NEC CDR-75/77 SCSI specification 3-3.8; SCSICMD.TXT sense key 6H "RESETコンディション"):
  * a device creates it by holding RST true for more than 25 us (RESET HOLD TIME), and only then does the drive
@@ -572,8 +565,7 @@ static bool PCFXEnvFlag(const char *name)
 static int32 PCFX_MSToClocks(float ms);
 static int32 PCFXRstHoldClocks(void)
 {
-	const char *e = getenv("PCFXEMU_CD_RST_HOLD_US");
-	const float us = (e && e[0]) ? (float)atof(e) : PCFX_RST_HOLD_US;
+	const float us = pcfx_env.cd_rst_hold_set ? pcfx_env.cd_rst_hold_us : PCFX_RST_HOLD_US;
 	return PCFX_MSToClocks(us / 1000.0f);
 }
 /* How long the drive may sit without a READ before its motor stops.
@@ -588,9 +580,8 @@ static int32 PCFXRstHoldClocks(void)
 static int32 PCFX_MSToClocks(float ms);
 static int64 PCFXSpinDownClocks(void)
 {
-	const char *e = getenv("PCFXEMU_CD_SPINDOWN_MS");
-	if(e && e[0])
-		return PCFX_MSToClocks((float)atof(e));
+	if(pcfx_env.cd_spindown_set)
+		return PCFX_MSToClocks(pcfx_env.cd_spindown_ms);
 	if(PCFXStopTimeSet)
 		return PCFXStopTimeClocks ? PCFXStopTimeClocks : ((int64)1 << 50);
 	return PCFX_MSToClocks(PCFX_CDR() ? PCFX_SPINDOWN_MS_CDR : PCFX_SPINDOWN_MS_PRESSED);
@@ -733,8 +724,8 @@ static void VirtualReset(void)
 	PCFXEccStalled = false;
 	if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
 	{
-		PCFXUnitAttention = !PCFXEnvFlag("PCFXEMU_CD_NO_RESET_MODEL");
-		PCFXInitTimer = PCFXEnvFlag("PCFXEMU_CD_NO_RESET_MODEL") ? 0 : PCFX_MSToClocks(1000.0f);
+		PCFXUnitAttention = !pcfx_env.cd_no_reset_model;
+		PCFXInitTimer = pcfx_env.cd_no_reset_model ? 0 : PCFX_MSToClocks(1000.0f);
 		PCFXIdleClocks = (int64)1 << 40;	/* motor state unknown after a reset: first read pays the spin-up */
 		PCFXSpinStart = 0;
 		PCFXReqWait = -1;
@@ -3570,7 +3561,7 @@ static void DoREADBase(uint32 sa, uint32 sc)
 			 * the disc (FE_game hwtest4 S15, console 2026-12-12: after 2/6/9/12 s idle, LBA+1 answered in
 			 * 30..34 ms with 1st byte in 6..7 ms; also diagnostic disc D5: 6..8 ms after 5..30 s idle). */
 			if(!(buffered && SectorCount <= (uint32)PCFXBufferedLeft) &&
-			   !PCFXEnvFlag("PCFXEMU_CD_NO_SPINUP") && PCFXIdleClocks > PCFXSpinDownClocks())	/* the motor idled and stopped */
+			   !pcfx_env.cd_no_spinup && PCFXIdleClocks > PCFXSpinDownClocks())	/* the motor idled and stopped */
 			{
 				PCFXSpinStart = monotonic_timestamp;
 				land += PCFX_MSToClocks(PCFX_SPINUP_LOCK_FIELDS * PCFX_FIELD_MS);
@@ -5451,10 +5442,9 @@ void SCSICD_Init(int type, int cdda_time_div, PCFX_RawAudioMixer *audio_mixer, u
 	TrayOpen = true;
 
 	{
-		const char *e = getenv("PCFXEMU_CD_LEGACY");
-		PCFXLegacyCD = e && *e && *e != '0';
-		e = getenv("PCFXEMU_CD_TRACE");
-		PCFXCDTrace = e && *e && *e != '0';
+		PCFXEnv_Reload();	/* init time: the drive model's knobs (tests change the environment between inits) */
+		PCFXLegacyCD = pcfx_env.cd_legacy;
+		PCFXCDTrace = pcfx_env.cd_trace;
 	}
 
 	//assert(SystemClock < 30000000);	// 30 million, sanity check.

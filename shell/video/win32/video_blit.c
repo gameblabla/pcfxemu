@@ -3,6 +3,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "../../../mednafen/pcfx/pcfx_env.h"
 #include <windows.h>
 #if defined(PCFX_WIN32_HAVE_D3D11)
 #include <d3d11.h>
@@ -1472,8 +1473,7 @@ int pcfx_headless_video_field_row(int odd)
     static int odd_top = -1;
     if(odd_top < 0)
     {
-        const char* e = getenv("PCFXEMU_ODD_FIELD_TOP");
-        odd_top = e && e[0] == '1';
+        odd_top = pcfx_env.odd_field_top;
     }
     return (!!odd) ^ odd_top;
 }

@@ -14,6 +14,7 @@
  * along with this program; if not, write to the Free Software
  * Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
  */
+#include "pcfx_env.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include "pcfx.h"
@@ -60,9 +61,9 @@ void PCFXIRQ_Assert(int source, bool assert)
 {
    //assert(source >= 0 && source <= 7);
 
-   { static int tr = -1; static unsigned long n; if(tr < 0) { const char *e = getenv("PCFXEMU_IRQ_TRACE"); tr = (e && *e == '1') ? 1 : ((e && *e == '2') ? 2 : 0); }
+   { const int tr = pcfx_env.irq_trace; static unsigned long n;
      if(tr == 1 && assert && n++ < 40) fprintf(stderr, "[IRQSRC] assert src %d mask %04x prio %04x/%04x\n", source, InterruptMask, InterruptPriority[0], InterruptPriority[1]);
-     if(tr == 2 && (source == 4 || source == 5 || source == 6) && n++ >= (unsigned long)(getenv("PCFXEMU_IRQ_TRACE_FROM") ? atol(getenv("PCFXEMU_IRQ_TRACE_FROM")) : 0) && n < 100000) fprintf(stderr, "[IRQSRC] src %d %s mask %04x\n", source, assert ? "ASSERT" : "clear", InterruptMask); }
+     if(tr == 2 && (source == 4 || source == 5 || source == 6) && n++ >= pcfx_env.irq_trace_from && n < 100000) fprintf(stderr, "[IRQSRC] src %d %s mask %04x\n", source, assert ? "ASSERT" : "clear", InterruptMask); }
    InterruptAsserted &= ~(1 << (7 - source));
 
    if(assert)
@@ -101,9 +102,8 @@ void PCFXIRQ_Accepted(int level, uint32 pc, int32 timestamp)
 {
    if(late_thr == -2)
    {
-      const char *e = getenv("PCFXEMU_LATE_IRQ");
-      late_thr = (e && *e) ? atoi(e) : -1;
-      e = getenv("PCFXEMU_LATE_IRQ_LOG"); late_log = (e && *e) ? atoi(e) : 0;
+      late_thr = pcfx_env.late_irq;
+      late_log = pcfx_env.late_irq_log;
       if(late_thr >= 0) atexit(late_report);
    }
    if(late_thr < 0) return;

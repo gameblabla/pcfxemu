@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include "../mednafen/pcfx/pcfx_env.c"
 #include "../mednafen/pcfx/rainbow_huffman_stream.h"
 
 static uint8_t packed[512];

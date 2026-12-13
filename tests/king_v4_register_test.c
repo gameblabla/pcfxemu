@@ -3,6 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include "../mednafen/pcfx/pcfx_env.c"
 #include "../mednafen/pcfx/king.c"
 
 static void select_vce(unsigned r) { FXVCE_Write16(0, (uint16)r); }

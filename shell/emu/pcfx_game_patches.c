@@ -1,6 +1,7 @@
 /* Per-game compatibility patches, applied to console RAM from the shell.
    See pcfx_game_patches.h. */
 
+#include "../../mednafen/pcfx/pcfx_env.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -215,7 +216,7 @@ static const PCFXGameId *IdentifyOne(CDIF *cdif)
    return NULL;
 
   const uint64_t h = Fnv64(sec1, sizeof(sec1));
-  if(getenv("PCFX_GAMEPATCH_DEBUG"))
+  if(pcfx_env.gamepatch_debug)
   {
    fprintf(stderr, "[gamepatch] data track %u lba %d header fnv64=%016llx head:", t, (int)lba,
            (unsigned long long)h);
@@ -244,7 +245,7 @@ void PCFX_GamePatchIdentifyDiscs(CDIF *const *cdifs, unsigned count)
  for(unsigned i = 0; i < count && !LoadedGame; i++)
   if(cdifs[i])
    LoadedGame = IdentifyOne(cdifs[i]);
- if(LoadedGame && getenv("PCFX_GAMEPATCH_DEBUG"))
+ if(LoadedGame && pcfx_env.gamepatch_debug)
   fprintf(stderr, "[gamepatch] identified %s\n", LoadedGame->title);
 }
 
@@ -270,7 +271,7 @@ void PCFX_GamePatchService(uint8_t *ram, size_t ram_size)
    if(want && SiteHas(ram, ram_size, s, s->original))
    {
     memcpy(ram + s->addr, s->patched, s->len);
-    if(getenv("PCFX_GAMEPATCH_DEBUG"))
+    if(pcfx_env.gamepatch_debug)
      fprintf(stderr, "[gamepatch] %s: patched %06x\n", p->info.id, (unsigned)s->addr);
    }
    else if(!want && SiteHas(ram, ram_size, s, s->patched) && PatchApplied[i])

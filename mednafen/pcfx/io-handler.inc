@@ -187,8 +187,8 @@ static void MDFN_FASTCALL port_wbyte(v810_timestamp_t *timestamp, uint32 A, uint
 
    if(!(A & 4))
     Last_VDC_AR[(A >> 8) & 0x1] = V;
-   { static int tr = -1; static unsigned n; if(tr < 0) { const char *e = getenv("PCFXEMU_VDC_TRACE"); tr = (e && *e == '1'); }
-     if(tr && (A & 4) && (Last_VDC_AR[(A >> 8) & 0x1] & 0x1F) == 5 && (unsigned)V810_GetPC() < 0xFFF00000u && n++ < 300) fprintf(stderr, "[VDCCR] chip %d CR=%04x pc %08x\n", (A >> 8) & 1, V, (unsigned)V810_GetPC()); }
+   { static unsigned n;
+     if(pcfx_env.vdc_trace == 1 && (A & 4) && (Last_VDC_AR[(A >> 8) & 0x1] & 0x1F) == 5 && (unsigned)V810_GetPC() < 0xFFF00000u && n++ < 300) fprintf(stderr, "[VDCCR] chip %d CR=%04x pc %08x\n", (A >> 8) & 1, V, (unsigned)V810_GetPC()); }
 
    VDC_Write16(fx_vdc_chips[(A >> 8) & 0x1], (A & 4) >> 2, V);
   }
@@ -268,8 +268,8 @@ static void MDFN_FASTCALL port_whword(v810_timestamp_t *timestamp, uint32 A, uin
 
    if(!(A & 4))
     Last_VDC_AR[(A >> 8) & 0x1] = V;
-   { static int tr = -1; static unsigned n; if(tr < 0) { const char *e = getenv("PCFXEMU_VDC_TRACE"); tr = (e && *e == '1'); }
-     if(tr && (A & 4) && (Last_VDC_AR[(A >> 8) & 0x1] & 0x1F) == 5 && (unsigned)V810_GetPC() < 0xFFF00000u && n++ < 300) fprintf(stderr, "[VDCCR] chip %d CR=%04x pc %08x\n", (A >> 8) & 1, V, (unsigned)V810_GetPC()); }
+   { static unsigned n;
+     if(pcfx_env.vdc_trace == 1 && (A & 4) && (Last_VDC_AR[(A >> 8) & 0x1] & 0x1F) == 5 && (unsigned)V810_GetPC() < 0xFFF00000u && n++ < 300) fprintf(stderr, "[VDCCR] chip %d CR=%04x pc %08x\n", (A >> 8) & 1, V, (unsigned)V810_GetPC()); }
 
    VDC_Write16(fx_vdc_chips[(A >> 8) & 0x1], (A & 4) >> 2, V);
   }

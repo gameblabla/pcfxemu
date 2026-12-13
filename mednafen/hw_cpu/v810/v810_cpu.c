@@ -41,6 +41,7 @@ found freely through public domain sources.
 //////////////////////////////////////////////////////////
 // CPU routines
 
+#include "../../pcfx/pcfx_env.h"
 #include "mednafen/mednafen-types.h"
 #include "mednafen/math_ops.h"
 #include "mednafen/mednafen-endian.h"
@@ -154,8 +155,8 @@ static void V810_ColdInit(void)
 static inline void V810_RecalcIPendingCache(void)
 {
  IPendingCache = 0;
- { static int tr = -1; static unsigned long n; if(tr < 0) { const char *e = getenv("PCFXEMU_PSW_TRACE"); tr = (e && *e == '2'); }
-   if(tr && ilevel >= 0 && n++ >= (unsigned long)(getenv("PCFXEMU_PSW_TRACE_FROM") ? atol(getenv("PCFXEMU_PSW_TRACE_FROM")) : 0) && n < 100000) fprintf(stderr, "[RECALC] ilevel %d psw %08x halted %d\n", ilevel, S_REG[PSW], (int)Halted); }
+ { static unsigned long n;
+   if(pcfx_env.psw_trace == 2 && ilevel >= 0 && n++ >= pcfx_env.psw_trace_from && n < 100000) fprintf(stderr, "[RECALC] ilevel %d psw %08x halted %d\n", ilevel, S_REG[PSW], (int)Halted); }
 
  // Of course don't generate an interrupt if there's not one pending!
  if(ilevel < 0)
@@ -346,26 +347,11 @@ int v810_ifetch_flag = 0;                 /* 1 while the access in flight is an 
  *   console sets agree only with that condition: hwtest6 page 2's handler (I/O only, no RAM) 39.6 clk warm / 436.4 cold, which
  *   any unconditional penalty overshoots (41ae47b set it to 0 for that); DIAG12 K19 (stack pushes + a RAM counter) 153 / 433,
  *   -22 % / -9 % without it; the KRAM lab's P3 interrupt rows (the same kind of handler) likewise. */
-int v810_fit_refill = 6, v810_fit_unc_seq = 0, v810_fit_unc_data = 1, v810_fit_unc_io = 1, v810_fit_unc_branch = 0, v810_fit_irq_pre = 14,
-    v810_fit_irq_post = 36, v810_fit_rom_wait = 2;
-int v810_fit_fill_lat = 11, v810_fit_fill_word = 1, v810_fit_fill_ahead = 0, v810_fit_fill_bre = 0, v810_fit_fill_ad = 0;   /* I-cache bursts, see V810_IFill */
-int v810_fit_div_short = 1;               /* DIV / DIVU of a 16-bit dividend in 12 clk (v810_oploop.inc op_DIV); 0: only a zero dividend */
+/* v810_fit_* (defaults and PCFXEMU_FIT_<NAME>) live in pcfx/pcfx_env.c */
 uint32 v810_ram_data_n = 0;               /* main-RAM loads + stores so far (core.c counts them): did a handler touch RAM (op_RETI) */
 static uint32 v810_irq_ram_mark[32];      /* v810_ram_data_n when each open EIPC entry was taken, newest first (as v810_irq_bits) */
 int v810_bus_data = 0;                    /* the last bus cycle: 0 a fetch, 1 a RAM load or store, 2 an I/O access (core.c sets it) */
 static uint32 v810_irq_bits = 0;          /* a bit per open EIPC entry, newest lowest: 1 an interrupt (its RETI pays irq_post), 0 an exception */
-static void v810_fit_init(void)
-{
- static const struct { const char *n; int *v; } K[] = {
-  { "PCFXEMU_FIT_REFILL", &v810_fit_refill }, { "PCFXEMU_FIT_UNC_SEQ", &v810_fit_unc_seq }, { "PCFXEMU_FIT_UNC_DATA", &v810_fit_unc_data },
-  { "PCFXEMU_FIT_UNC_IO", &v810_fit_unc_io }, { "PCFXEMU_FIT_UNC_BRANCH", &v810_fit_unc_branch }, { "PCFXEMU_FIT_IRQ_PRE", &v810_fit_irq_pre },
-  { "PCFXEMU_FIT_IRQ_POST", &v810_fit_irq_post }, { "PCFXEMU_FIT_ROM_WAIT", &v810_fit_rom_wait },
-  { "PCFXEMU_FIT_FILL_LAT", &v810_fit_fill_lat }, { "PCFXEMU_FIT_FILL_WORD", &v810_fit_fill_word }, { "PCFXEMU_FIT_FILL_AHEAD", &v810_fit_fill_ahead },
-  { "PCFXEMU_FIT_FILL_BRE", &v810_fit_fill_bre }, { "PCFXEMU_FIT_FILL_AD", &v810_fit_fill_ad },
-  { "PCFXEMU_FIT_DIV_SHORT", &v810_fit_div_short } };
- unsigned i;
- for(i = 0; i < sizeof(K) / sizeof(K[0]); i++) { const char *e = getenv(K[i].n); if(e && *e) *K[i].v = atoi(e); }
-}
 #define V810_REFILL v810_fit_refill
 #define V810_UNC_WORD (v810_bus_data == 2 ? v810_fit_unc_io : v810_bus_data ? v810_fit_unc_data : v810_fit_unc_seq)
 static uint32 v810_unc_word = ~0u;        /* address of the code word in the (uncached) fetch buffer */
@@ -597,7 +583,7 @@ static inline uint16 V810_RDOP(v810_timestamp_t *timestamp, uint32 addr, uint32 
 // Reinitialize the defaults in the CPU
 void V810_Reset() 
 {
-	v810_fit_init();
+	PCFXEnv_Init();
 	v810_irq_bits = 0;
 	memset(&Cache, 0, sizeof(Cache));
 	memset(P_REG, 0, sizeof(P_REG));
@@ -807,8 +793,8 @@ static inline void V810_SetSREG(v810_timestamp_t *timestamp, unsigned int which,
 		break;
 
 	 case PSW:
-	      { static int tr = -1; static unsigned long n; if(tr < 0) { const char *e = getenv("PCFXEMU_PSW_TRACE"); tr = (e && *e == '1'); }
-	        if(tr && (value & 0x1000) != (S_REG[PSW] & 0x1000) && n++ < 400) fprintf(stderr, "[PSW] %08x -> %08x at pc %08x\n", S_REG[PSW], value, (unsigned)V810_GetPC()); }
+	      { static unsigned long n;
+	        if(pcfx_env.psw_trace == 1 && (value & 0x1000) != (S_REG[PSW] & 0x1000) && n++ < 400) fprintf(stderr, "[PSW] %08x -> %08x at pc %08x\n", S_REG[PSW], value, (unsigned)V810_GetPC()); }
               	S_REG[which] = value & 0xFF3FF;
 		V810_RecalcIPendingCache();
 		break;
@@ -894,8 +880,7 @@ static void v810_misalign(uint32 pc, uint32 addr, int size, const char *op)
  unsigned i;
  if(v810_misalign_mode < 0)
  {
-  const char *e = getenv("PCFXEMU_MISALIGN");
-  v810_misalign_mode = e ? atoi(e) : 0;
+  v810_misalign_mode = pcfx_env.misalign;
   if(v810_misalign_mode && v810_misalign_mode != 3) atexit(v810_misalign_report);
  }
  if(!v810_misalign_mode) return;
@@ -1662,7 +1647,7 @@ void V810_KTSnapshot(uint32_t tag[128], uint8_t valid[128][2], uint32_t *unc_wor
 }
 void V810_KTParams(int32_t par[8])
 {
-	v810_fit_init();
+	PCFXEnv_Init();
 	par[0] = v810_fit_refill; par[1] = v810_fit_unc_seq; par[2] = v810_fit_unc_data; par[3] = v810_fit_unc_io;
 	par[4] = v810_fit_unc_branch; par[5] = v810_fit_irq_pre; par[6] = v810_fit_irq_post; par[7] = v810_fit_rom_wait;
 }

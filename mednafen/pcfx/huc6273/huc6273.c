@@ -6,6 +6,7 @@
  * to leave their hardware probes and submit/display simple fixed-point geometry.
  */
 
+#include "../pcfx_env.h"
 #include "pcfx.h"
 #include "huc6273.h"
 #include <mednafen/state_helpers.h>
@@ -21,7 +22,7 @@ static inline FILE* TraceFP(void)
 #ifdef PCFX_WASM
  return NULL; /* Browser builds have no process environment/file-based trace. */
 #else
- if(g_trace_from < 0) { const char* p = getenv("HUC_LOG"); if(!p) { g_trace_from = 1<<30; return NULL; } g_trace_fp = fopen(p, "w"); g_trace_from = getenv("HUC_LOG_FROM") ? atoi(getenv("HUC_LOG_FROM")) : 0; g_trace_to = getenv("HUC_LOG_TO") ? atoi(getenv("HUC_LOG_TO")) : (1<<30); }
+ if(g_trace_from < 0) { const char* p = pcfx_env.huc_log; if(!p) { g_trace_from = 1<<30; return NULL; } g_trace_fp = fopen(p, "w"); g_trace_from = pcfx_env.huc_log_from; g_trace_to = pcfx_env.huc_log_to; }
  if(!g_trace_fp || g_trace_frame < g_trace_from || g_trace_frame > g_trace_to) return NULL;
  return g_trace_fp;
 #endif

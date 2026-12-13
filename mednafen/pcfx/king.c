@@ -34,6 +34,7 @@
 */
 
 #ifdef __MMX__
+#include "pcfx_env.h"
 #include <mmintrin.h>
 #endif
 #include <stdint.h>
@@ -1036,7 +1037,7 @@ uint8 KING_RB_Fetch(void)
    * from Huffman/RLE paths, even for the 0xFF stuffing bytes. */
   if(king->RBAsyncConsumeIndex >= king->RBAsyncLength)
   {
-   if(king->RBAsyncUnderflows<12 && getenv("PCFX_RAINBOW_STATS"))
+   if(king->RBAsyncUnderflows<12 && pcfx_env.rainbow_stats)
     fprintf(stderr,"RAINBOW async underflow: len=%u consumed=%u target=%u marker=%02x readpos=%05x stage=%u first=%u\n",
       king->RBAsyncLength,king->RBAsyncConsumeIndex,king->RBAsyncTarget,
       king->RBAsyncMarker,king->RAINBOWKRAMReadPos,king->RBAsyncScanState,king->RBAsyncFirst);
@@ -1114,13 +1115,12 @@ static bool king_dma_erratum_enabled(void)
    * defaults for these opt-in/opt-out erratum switches. */
   cached = 0;
 #else
-  const char *e = getenv("PCFX_KING_DMA_ERRATUM");
+  cached = pcfx_env.king_dma_erratum;
   /* Default OFF (opt-in via PCFX_KING_DMA_ERRATUM=1).  This models the KING
    * real-DMA-to-KRAM path, which the current doom-pcfx no longer uses -- it
    * loads via CPU PIO now (see king_pio_erratum_enabled()), so the real-DMA
    * erratum no longer reproduces doom's hang and defaulting it on only risks
    * mis-wedging games that legitimately use exact-length real-DMA transfers. */
-  cached = (e && *e && *e == '1') ? 1 : 0;
 #endif
  }
  return cached ? TRUE : FALSE;
@@ -1141,8 +1141,7 @@ static bool king_pio_erratum_enabled(void)
 #ifdef PCFX_WASM
   cached = 1;
 #else
-  const char *e = getenv("PCFX_KING_PIO_ERRATUM");
-  cached = (e && *e && *e == '0') ? 0 : 1;
+  cached = pcfx_env.king_pio_erratum;
 #endif
   /* One-time notice so it's obvious which build/mode is running. */
   fprintf(stderr, "[KING] PIO-read erratum %s (doom-pcfx boot-hang model; "
@@ -1373,7 +1372,7 @@ uint16 FXVCE_ReadStatus16(const v810_timestamp_t timestamp, uint32 A)
 {
  uint16 v = FXVCE_Read16(A);
  static int follow_on = -1;
- if(follow_on < 0) { const char *e = getenv("PCFX_TETSU_FOLLOW"); follow_on = (e && *e == '1'); }	/* off: see DOUBTFUL above; PCFX_TETSU_FOLLOW=1 puts it back */
+ if(follow_on < 0) follow_on = pcfx_env.tetsu_follow;	/* off: see DOUBTFUL above; PCFX_TETSU_FOLLOW=1 puts it back */
  const bool follows = follow_on && timestamp >= TETSULastRead && timestamp - TETSULastRead <= TETSU_FOLLOW_CLK;
  TETSULastRead = timestamp;
  if(!(A & 0x4) && follows)
@@ -1433,7 +1432,7 @@ uint16 FXVCE_Read16(uint32 A)
    * says.  PCFX_VCE_OPEN_BUS=1 selects the 0xFFFF behaviour for experiments. */
   {
    static int open_bus = -1;
-   if(open_bus < 0) { const char *e = getenv("PCFX_VCE_OPEN_BUS"); open_bus = (e && e[0] && e[0] != '0') ? 1 : 0; }
+   if(open_bus < 0) open_bus = pcfx_env.vce_open_bus;
    if(!open_bus)
    {
     switch(fx_vce.AR)
@@ -1484,9 +1483,9 @@ void KING_VCEPaletteWriteAt(const v810_timestamp_t timestamp, v810_timestamp_t l
  /* The registers the HuC6261 takes at HSYNC's end (DoHBlankVCECaching): bring KING up to the write, so that a write
   * after that point waits for the next line instead of landing on the one that starts after it. */
  if(fx_vce.AR == 0x00 || (fx_vce.AR >= 0x04 && fx_vce.AR <= 0x15)) KING_Update(timestamp);
- if(vce_dots_on < 0) { const char *e = getenv("PCFX_PALETTE_DOTS"); vce_dots_on = !(e && *e == '0'); }
+ if(vce_dots_on < 0) vce_dots_on = pcfx_env.palette_dots;
  if(!vce_dots_on || (fx_vce.AR != 0x02)) return;
- static int lg = -1; if(lg < 0) { const char *e = getenv("PCFX_PALETTE_DOTS_LOG"); lg = e && *e == '1'; }
+ const int lg = pcfx_env.palette_dots_log;
  KING_Update(timestamp);
  if(HPhase != HPHASE_ACTIVE || fx_vce.in_hblank || fx_vce.raster_counter < 22 || fx_vce.raster_counter >= 262)
  {
@@ -2020,8 +2019,7 @@ static int KING_RainbowMCUCompareEnabled(void)
  static int value=-1;
  if(value<0)
  {
-  const char *p=getenv("PCFX_RAINBOW_MCU_COMPARE");
-  value=(p && *p && strcmp(p,"0"))?1:0;
+  value=pcfx_env.rainbow_mcu_compare;
  }
  return value;
 }
@@ -2652,13 +2650,13 @@ static void ktr_dump(void)
 static unsigned ktr_frames;
 static void ktr_frame(void)
 {
- if(ktr_on < 0) { const char *e = getenv("PCFXEMU_KING_TRACE"); ktr_on = (e && *e == '1'); }
+ if(ktr_on < 0) ktr_on = pcfx_env.king_trace;
  if(!ktr_on) return;
- if(++ktr_frames == (unsigned)(getenv("PCFXEMU_KING_TRACE_FRAME") ? atoi(getenv("PCFXEMU_KING_TRACE_FRAME")) : 0)) ktr_dump();
+ if(++ktr_frames == pcfx_env.king_trace_frame) ktr_dump();
 }
 static void ktr_log(char rw, const v810_timestamp_t ts, uint32 A, uint16 V)
 {
- if(ktr_on < 0) { const char *e = getenv("PCFXEMU_KING_TRACE"); ktr_on = (e && *e == '1'); }
+ if(ktr_on < 0) ktr_on = pcfx_env.king_trace;
  if(!ktr_on) return;
  if((A & 0x704) == 0x600 && (A & 2) && rw == 'R') { if(V == ktr_last602) return; ktr_last602 = V; }
  else if((A & 0x704) == 0x600 && !(A & 2) && rw == 'R') return;
@@ -2677,7 +2675,7 @@ static void ktr_log(char rw, const v810_timestamp_t ts, uint32 A, uint16 V)
 static int KING_SALatchClk = -2;
 static int KING_SALatch(void)
 {
- if(KING_SALatchClk == -2) { const char *e = getenv("PCFX_KING_SA_LATCH"); KING_SALatchClk = (e && *e) ? atoi(e) : 0; }	/* 0: HSYNC's end */
+ if(KING_SALatchClk == -2) KING_SALatchClk = pcfx_env.sa_latch;	/* 0: HSYNC's end */
  return KING_SALatchClk;
 }
 static uint16 KING_ScrollAffineReg(unsigned i)
@@ -2715,7 +2713,7 @@ static bool KING_BeforeLatch(uint32 delta);
 static FILE *atr_f; static int atr_on = -1; static unsigned atr_field;
 static void atr_log(const v810_timestamp_t ts, unsigned ar, uint16 V)
 {
- if(atr_on < 0) { const char *e = getenv("PCFXEMU_AFFINE_TRACE"); atr_on = 0; if(e && *e) { atr_f = fopen(e, "w"); atr_on = atr_f != NULL; } }
+ if(atr_on < 0) { const char *e = pcfx_env.affine_trace; atr_on = 0; if(e && *e) { atr_f = fopen(e, "w"); atr_on = atr_f != NULL; } }
  if(!atr_on) return;
  if(ar == 0x12 || (ar >= 0x30 && ar <= 0x3D) || (ar >= 0x20 && ar <= 0x2F) || ar == 0x0E || ar == 0x10 || ar == 0x11 || ar == 0x13)
   fprintf(atr_f, "%u %3u %10d %02x %04x pc=%08x pos=%u\n", atr_field, (unsigned)fx_vce.raster_counter, (int)ts, ar, V, (unsigned)V810_GetPC(), (unsigned)KING_LinePos());
@@ -3128,7 +3126,7 @@ static void kbt_report(unsigned long long frames)
     (unsigned long long)kbt_phase_hblank[1],
     (unsigned long long)kbt_phase_disabled_mprog[0],
     (unsigned long long)kbt_phase_disabled_mprog[1]);
- const char *phase_csv = getenv("PCFX_KBUS_PHASE_CSV");
+ const char *phase_csv = pcfx_env.kbus_phase_csv;
  if(phase_csv && *phase_csv)
  {
   FILE *fp = fopen(phase_csv, "w");
@@ -3171,7 +3169,7 @@ static void kbt_report(unsigned long long frames)
       (unsigned long long)kbt_pc_latch_wait[best],
       (unsigned long long)kbt_pc_contention[best]);
  }
- const char *csv=getenv("PCFX_KBUS_PC_CSV");
+ const char *csv=pcfx_env.kbus_pc_csv;
  if(csv && *csv)
  {
   FILE *fp=fopen(csv,"w");
@@ -3218,9 +3216,7 @@ static void kbt_report(unsigned long long frames)
 static int iobus_fit_w = -1, iobus_fit_i = 0, iobus_fit_r = 4;
 static void iobus_fit_init(void)
 {
- const char *e = getenv("PCFXEMU_FIT_IOW"); iobus_fit_w = (e && *e) ? atoi(e) : 6;
- e = getenv("PCFXEMU_FIT_IOI"); iobus_fit_i = (e && *e) ? atoi(e) : 0;
- e = getenv("PCFXEMU_FIT_IOR"); iobus_fit_r = (e && *e) ? atoi(e) : 4;
+ iobus_fit_w = pcfx_env.fit_iow; iobus_fit_i = pcfx_env.fit_ioi; iobus_fit_r = pcfx_env.fit_ior;
 }
 #define IOBUS_WRITE_CLK          (iobus_fit_w < 0 ? (iobus_fit_init(), iobus_fit_w) : iobus_fit_w)     /* see KING_IOBusWrite */
 #define IOBUS_ISSUE_CLK          (iobus_fit_w < 0 ? (iobus_fit_init(), iobus_fit_i) : iobus_fit_i)
@@ -3234,8 +3230,7 @@ static void iobus_fit_init(void)
 static int vdc_fit_w = -1, vdc_fit_r = 0;
 static void vdc_fit_init(void)
 {
- const char *e = getenv("PCFXEMU_FIT_VDCW"); vdc_fit_w = (e && *e) ? atoi(e) : 16;
- e = getenv("PCFXEMU_FIT_VDCR"); vdc_fit_r = (e && *e) ? atoi(e) : 17;
+ vdc_fit_w = pcfx_env.fit_vdcw; vdc_fit_r = pcfx_env.fit_vdcr;
 }
 /* the VDC (0, 1) whose data port A is, or -1: the I/O ports 0x404 / 0x504 and the memory windows 0xA4/0xB4, 0xA8/0xB8 */
 static int KING_VDCDataPort(uint32 A)
@@ -3292,7 +3287,7 @@ static bool KING_FetchHoldsBank(uint16 mp, unsigned mbank)
   * could not meet the HuC6271's 16-raster decode window that the console's logo meets. */
  if(!((king->bgmode >> (bg * 4u)) & 0xFu)) return false;
  static int hrot = -1;
- if(hrot < 0) { const char *e = getenv("PCFX_HIDDEN_ROT_FETCH"); hrot = !(e && *e == '0'); }
+ if(hrot < 0) hrot = pcfx_env.hidden_rot_fetch;
  if(!((king->priority >> (bg * 3u)) & 7u) && !(hrot && (mp & 0x20u))) return false;
  const unsigned type = (mp >> 3) & 3u;
  const uint32 addr = (type == 2u ? king->BGBATAddr[bg] : king->BGCGAddr[bg]) * 1024u;
@@ -3436,8 +3431,8 @@ static v810_timestamp_t KING_IOHold(const v810_timestamp_t timestamp, v810_times
 {
  if(IOHoldA < 0)
  {
-  const char *e = getenv("PCFX_IOHOLD_A"); IOHoldA = (e && *e) ? atoi(e) : 330;
-  e = getenv("PCFX_IOHOLD_B"); IOHoldB = (e && *e) ? atoi(e) : 0;	/* off: replaced by core.c's bus hold */
+  IOHoldA = pcfx_env.iohold_a;
+  IOHoldB = pcfx_env.iohold_b;	/* off: replaced by core.c's bus hold */
  }
  if(IOHoldB <= 0) return start;
  KING_Update(timestamp);
@@ -3526,7 +3521,7 @@ uint32 KING_IOBusRead(const v810_timestamp_t timestamp, uint32 A)
 uint32 KING_IRQEntryWait(const v810_timestamp_t timestamp)
 {
  static int fit = -1000;
- if(fit == -1000) { const char *e = getenv("PCFXEMU_FIT_IRQ_KRAMW"); fit = (e && *e) ? atoi(e) : 36; }
+ if(fit == -1000) fit = pcfx_env.fit_irq_kramw;
  if(fit < 0 || king->IOSinceKRAMWrite) return 0;
  const uint32 d = KING_IOBusDrain(timestamp);
  return d ? d + (uint32)fit : 0u;
@@ -3583,7 +3578,7 @@ uint32 KING_KRAMWriteWaitCycles(const v810_timestamp_t timestamp, uint32 A)
  ready = KING_IOHold(timestamp, ready);
 
  {
-  static int st=-1; if(st<0){ const char*e=getenv("PCFXEMU_KRAMW_STATS"); st=(e&&*e=='1'); if(st) atexit(kst_dump);} 
+  static int st=-1; if(st<0){ st=pcfx_env.kramw_stats; if(st) atexit(kst_dump);} 
   if(st){ const unsigned b=(king->KRAMWA>>17)&1u; const unsigned a=(HPhase == HPHASE_ACTIVE && !fx_vce.in_hblank && fx_vce.raster_counter>=22 && fx_vce.raster_counter<262); kst_w[b][a]++; kst_wait[b][a]+=wait; if(kst_w[0][1]==3000000){ fprintf(stderr,"[KRAMW] MPROGControl %04x priority %04x bgmode %04x MPROG:", king->MPROGControl, king->priority, king->bgmode); for(int i=0;i<16;i++) fprintf(stderr," %03x", king->MPROGData[i]); fprintf(stderr,"\n"); } }
  }
  king->KRAMWriteBusyUntil = KING_KRAMSlotDrainDeadline(ready, timestamp,
@@ -3955,7 +3950,7 @@ void KING_Write16(const v810_timestamp_t timestamp, uint32 A, uint16 V)
 		 else
 		 {
 		  if((V810_GetSR(5) & 0x4000u) && fx_vce.raster_counter >= 22 && fx_vce.raster_counter < 262) KING_SALateWrites++;   /* (PSW.EP: from an interrupt handler, in the picture: a per-line handler's row) */
-		  if(getenv("PCFX_SA_DEBUG")) fprintf(stderr, "[SA] late %02x line %u pos %u lands +%d\n", king->AR, (unsigned)fx_vce.raster_counter, (unsigned)KING_LinePos(), (int)(king->IOWriteLands - timestamp));
+		  if(pcfx_env.sa_debug) fprintf(stderr, "[SA] late %02x line %u pos %u lands +%d\n", king->AR, (unsigned)fx_vce.raster_counter, (unsigned)KING_LinePos(), (int)(king->IOWriteLands - timestamp));
 		 }
 		}
 		break;
@@ -4216,34 +4211,34 @@ bool KING_Init(void)
 
 void KING_Close(void)
 {
- if(getenv("PCFX_RAINBOW_STATS") && strcmp(getenv("PCFX_RAINBOW_STATS"),"0"))
+ if(pcfx_env.rainbow_stats)
   fprintf(stderr,"RAINBOW read-ahead: requests=%llu granted=%llu consumed=%llu eager-words=%llu\n",
    (unsigned long long)rainbow_ahead_requests,(unsigned long long)rainbow_ahead_grants,
    (unsigned long long)rainbow_ahead_hits,(unsigned long long)rainbow_eager_words);
- if(getenv("PCFX_RAINBOW_STATS") && strcmp(getenv("PCFX_RAINBOW_STATS"),"0"))
+ if(pcfx_env.rainbow_stats)
   fprintf(stderr,"RAINBOW reads before pending prefetch grant=%llu (synchronous fallback)\n",
           (unsigned long long)rainbow_read_ahead_underflows);
- if(getenv("PCFX_RAINBOW_STATS") && strcmp(getenv("PCFX_RAINBOW_STATS"),"0"))
+ if(pcfx_env.rainbow_stats)
   fprintf(stderr,"RAINBOW strips dropped at the 16-raster deadline=%llu\n",
           (unsigned long long)rainbow_dropped_at_deadline);
- if(getenv("PCFX_RAINBOW_STATS") && strcmp(getenv("PCFX_RAINBOW_STATS"),"0") && king)
+ if(pcfx_env.rainbow_stats && king)
   fprintf(stderr,"RAINBOW async: granted-words=%u grant-retries=%u decoder-underflows=%u buffered-bytes=%u active=%u\n",
           king->RBAsyncWords,king->RBAsyncWaits,king->RBAsyncUnderflows,
           king->RBAsyncLength,king->RBAsyncActive);
- if(getenv("PCFX_RAINBOW_STATS") && strcmp(getenv("PCFX_RAINBOW_STATS"),"0") && king)
+ if(pcfx_env.rainbow_stats && king)
   fprintf(stderr,"RAINBOW Huffman tracker: complete=%u current_columns=%u stalls=%u bad=%u\n",
          king->RBHCompletedBlocks,king->RBH.completed_columns,king->RBH.stalls,king->RBH.invalid);
- if(getenv("PCFX_RAINBOW_STATS") && strcmp(getenv("PCFX_RAINBOW_STATS"),"0") && king)
+ if(pcfx_env.rainbow_stats && king)
   fprintf(stderr,"RAINBOW v23 MCU luma: columns=%u compare-blocks=%u exact-blocks=%u pixels=%u mismatches=%u\n",
           king->RBMCUColumns,king->RBMCUBlocks,king->RBMCUExactBlocks,king->RBMCUCompared,king->RBMCUDifferences);
- if(getenv("PCFX_RAINBOW_STATS") && strcmp(getenv("PCFX_RAINBOW_STATS"),"0"))
+ if(pcfx_env.rainbow_stats)
   fprintf(stderr,"RAINBOW incremental RLE: blocks=%u tokens=%u\n",
           king->RBAsyncRLEBlocks,king->RBAsyncRLETotalTokens);
- if(getenv("PCFX_RAINBOW_STATS") && strcmp(getenv("PCFX_RAINBOW_STATS"),"0") && king)
+ if(pcfx_env.rainbow_stats && king)
   fprintf(stderr,"RAINBOW grant-fed JPEG input: blocks=%u entropy-bytes=%u stuffed-pairs=%u split-pair-waits=%u\n",
           king->RBJPEGBlocks,king->RBJPEGEntropyBytes,
           king->RBJPEGStuffedPairs,king->RBJPEGStalledPairs);
- if(getenv("PCFX_SCSI_BACKPRESSURE_STATS") && strcmp(getenv("PCFX_SCSI_BACKPRESSURE_STATS"),"0"))
+ if(pcfx_env.scsi_backpressure_stats)
   fprintf(stderr,"SCSI K-BUS backpressure: rejected second-byte attempts=%llu\n",
           (unsigned long long)scsi_kbus_backpressure_retries);
  memset(&fx_vce, 0, sizeof(fx_vce));
@@ -4400,8 +4395,7 @@ static bool king_strict_affine_enabled(void)
  static int cached = -1;
  if(cached < 0)
  {
-  const char *e = getenv("PCFXEMU_KING_STRICT_AFFINE");
-  cached = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+  cached = pcfx_env.king_strict_affine;
  }
  return cached != 0;
 }
@@ -4412,8 +4406,7 @@ static bool king_rot_both_halves_draw(void)
  static int cached = -1;
  if(cached < 0)
  {
-  const char *e = getenv("PCFXEMU_KING_ROT_BOTH_HALVES");
-  cached = (e && !strcmp(e, "draw")) ? 1 : 0;
+  cached = pcfx_env.king_rot_both_halves_draw;
  }
  return cached != 0;
 }
@@ -4442,10 +4435,8 @@ static inline int32 max(int32 a, int32 b)
 static int rot_sub_on = -1, rot_yofs = 0;
 static void rot_env(void)
 {
- const char *e = getenv("PCFX_KING_ROT_SUB");
- rot_sub_on = e ? atoi(e) != 0 : 1;
- e = getenv("PCFX_KING_ROT_YOFS");
- rot_yofs = e ? atoi(e) : 0;
+ rot_sub_on = pcfx_env.king_rot_sub;
+ rot_yofs = pcfx_env.king_rot_yofs;
 }
 
 static void DrawBG(uint32 *target, int n)
@@ -5554,8 +5545,7 @@ bool KING_GetChromaFilter(void)
 {
  if(ChromaFilterOn < 0)
  {
-  const char *e = getenv("PCFX_CHROMA_FILTER");
-  ChromaFilterOn = (e && e[0] == '1') ? 1 : 0;
+  ChromaFilterOn = pcfx_env.chroma_filter;
  }
  return ChromaFilterOn != 0;
 }
@@ -5716,7 +5706,7 @@ static void MixLayers(void)
      priority_remap[LAYER_RAINBOW] = 0;
     {   /* debug: PCFX_DEBUG_HIDE_LAYERS=<bitmask>: 1 VDC BG, 2 VDC sprites, 4..32 KING BG0..3, 64 RAINBOW */
         static int hide = -1;
-        if(hide < 0) { const char *e = getenv("PCFX_DEBUG_HIDE_LAYERS"); hide = (e && e[0]) ? (int)strtol(e, NULL, 0) : 0; }
+        if(hide < 0) hide = pcfx_env.debug_hide_layers;
         if(hide)
         {
             if(hide & 1) priority_remap[LAYER_VDC_BG] = 0;

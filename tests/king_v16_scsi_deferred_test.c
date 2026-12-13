@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include "../mednafen/pcfx/pcfx_env.c"
 #include "../mednafen/pcfx/king.c"
 void SoundBox_SetKINGADPCMControl(uint32 value) {(void)value;}
 void PCFXIRQ_Assert(int source, bool value) {(void)source; (void)value;}

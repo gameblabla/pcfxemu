@@ -1,3 +1,4 @@
+#include "../../mednafen/pcfx/pcfx_env.h"
 #include <stdarg.h>
 #include <errno.h>
 #include <stdio.h>
@@ -158,18 +159,16 @@ static int IODrain = 0, TimerExtra = 0, KingSwitchR = 0, BusLastKING = 0;
  * every d 0..10 (d=2: 33.30 clk, 0 torn; d=7: 38.46 clk, 115 torn / emulator d=8: 38.46, 116): one clk more between the two
  * samples and one more a pass, so it is the first read's (~19 clk after the last one), not the second's (3..13 clk).
  * PCFX_KREAD_FIRST=0 turns it off.  With the bus hold it fits hwtest6's TORN table (clk/pair within 0.35 clk over d=0..10). */
-static int KReadFirst = -1, KReadIdle = 16, KReadPend = 0;
+static int IOWQ = 1;
+static int KReadFirst = 1, KReadIdle = 16, KReadPend = 0;
 static v810_timestamp_t KBusLastEnd = -0x20000000;
 static v810_timestamp_t RAM_LastTS;	/* the last DRAM cycle, to see whether a hold (refresh) came between */
 static void BusHoldInit(void)
 {
- const char *e = getenv("PCFX_BUSHOLD_R"); BusHoldR = (e && *e) ? atoi(e) : 1115;
- e = getenv("PCFX_BUSHOLD_W"); BusHoldW = (e && *e) ? atoi(e) : 22;
- e = getenv("PCFX_BUSHOLD_MASK"); BusHoldMask = (e && *e) ? (int)strtol(e, NULL, 0) : 0x14C;
- e = getenv("PCFX_BUSHOLD_CLOSE"); BusHoldClose = (e && *e) ? atoi(e) : 1;
- e = getenv("PCFX_IODRAIN"); IODrain = (e && *e) ? atoi(e) : 3;	/* an I/O read waits for the queued writes, then 2 clk: FE_game hwtest3 (2026-12-08) */
- e = getenv("PCFX_TIMER_EXTRA"); TimerExtra = (e && *e) ? atoi(e) : 1;
- e = getenv("PCFX_KSWITCH_R"); KingSwitchR = (e && *e) ? atoi(e) : 3;
+ BusHoldR = pcfx_env.bushold_r; BusHoldW = pcfx_env.bushold_w; BusHoldMask = pcfx_env.bushold_mask; BusHoldClose = pcfx_env.bushold_close;
+ IODrain = pcfx_env.iodrain;	/* an I/O read waits for the queued writes, then 2 clk: FE_game hwtest3 (2026-12-08) */
+ TimerExtra = pcfx_env.timer_extra; KingSwitchR = pcfx_env.kswitch_r;
+ KReadFirst = pcfx_env.kread_first; KReadIdle = pcfx_env.kread_idle; IOWQ = pcfx_env.io_wq;
 }
 /* `ts` moved past the hold if a bus cycle starting then would fall in it; *start = when the last hold began */
 static inline v810_timestamp_t PCFX_BusHoldAt(v810_timestamp_t ts, v810_timestamp_t *start)
@@ -184,8 +183,6 @@ static inline v810_timestamp_t PCFX_BusHoldAt(v810_timestamp_t ts, v810_timestam
 #define KPOSTHOLD	{ if(BusHoldW > 0 && (BusHoldMask & 0x100)) (*timestamp) = PCFX_BusHoldAt(*timestamp, NULL); }
 #define KBUSA(A)	((A) >= 0x300 && (A) <= 0x6FF)
 #define KBUS_R		{ if(!BusLastKING) (*timestamp) += KingSwitchR; BusLastKING = 1; \
-		  if(KReadFirst < 0) { const char *e_ = getenv("PCFX_KREAD_FIRST"); KReadFirst = (e_ && *e_) ? atoi(e_) : 1; \
-		   e_ = getenv("PCFX_KREAD_IDLE"); if(e_ && *e_) KReadIdle = atoi(e_); } \
 		  KReadPend = ((*timestamp) - KBusLastEnd >= KReadIdle) ? KReadFirst : 0; }
 #define KBUS_RDONE	{ KBusLastEnd = (*timestamp); (*timestamp) += KReadPend; KReadPend = 0; }
 #define KBUS_W		{ BusLastKING = 1; KBusLastEnd = (*timestamp); }
@@ -193,9 +190,7 @@ static inline v810_timestamp_t PCFX_BusHoldAt(v810_timestamp_t ts, v810_timestam
 /* The board's write buffer sits in front of the whole bus: an I/O cycle (KING bus or system board) waits until the posted DRAM
  * writes have finished, then IOWQ - 1 clk (PCFX_IO_WQ, 0: off).  Hwtest page 11 'tsel' (stopwatch, st.h, out.h 0x300):
  * 13.0 -> 14.2 clk a pass (console 14.2); 'wsk' 35.0 -> 36.3 (37.6).  See docs/BUS_HOLD_MODEL.md. */
-static int IOWQ = -99;
-#define IO_WQWAIT	{ if(IOWQ == -99) { const char *e_ = getenv("PCFX_IO_WQ"); IOWQ = (e_ && *e_) ? atoi(e_) : 1; } \
-		  if(IOWQ > 0 && (*timestamp) < RAM_WrDone) (*timestamp) = RAM_WrDone + (IOWQ - 1); }
+#define IO_WQWAIT	{ if(IOWQ > 0 && (*timestamp) < RAM_WrDone) (*timestamp) = RAM_WrDone + (IOWQ - 1); }
 #define BUSHOLD_R	{ IO_WQWAIT v810_bus_data = 2; KT_SIDE(flags, KT_F_PORT) BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 16 : 64) \
 		  if(IODrain) { const uint32 dw_ = KING_IOBusDrain((*timestamp) - (IODrain - 1)); (*timestamp) += dw_; KT_SIDE(flags, KT_F_DRAIN) KT_SIDE(drainw, dw_) } }
 #define BUSHOLD_W	{ IO_WQWAIT v810_bus_data = 2; KT_SIDE(flags, KT_F_PORT) BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 32 : 128) }
@@ -501,9 +496,7 @@ extern void v810_prof_report(unsigned long long frames);
 static int FitLdDrain = -1, FitLdAdj = -3, FitLdWin = 3;
 static void FitDrainInit(void)
 {
- const char *e = getenv("PCFXEMU_FIT_LDDRAIN"); FitLdDrain = (e && *e) ? atoi(e) : 0;
- e = getenv("PCFXEMU_FIT_LDADJ"); if(e && *e) FitLdAdj = atoi(e);
- e = getenv("PCFXEMU_FIT_LDWIN"); if(e && *e) FitLdWin = atoi(e);
+ FitLdDrain = pcfx_env.fit_lddrain; FitLdAdj = pcfx_env.fit_ldadj; FitLdWin = pcfx_env.fit_ldwin;
 }
 // Checks to see if this main-RAM-area access
 // is in the same DRAM page as the last access.
@@ -573,14 +566,14 @@ static uint32 WatchLo, WatchHi;
 static long WatchLeft = -1;
 static void RAM_WatchInit(void)
 {
- const char *e = getenv("PCFXEMU_WATCH"), *m = getenv("PCFXEMU_WATCH_MAX");
+ const char *e = pcfx_env.watch;
  WatchLeft = 0;
  if(e && *e)
  {
   char *end;
   WatchLo = (uint32)strtoul(e, &end, 16);
   WatchHi = (*end == '-') ? (uint32)strtoul(end + 1, NULL, 16) : WatchLo + 1;
-  WatchLeft = (m && *m) ? atol(m) : 64;
+  WatchLeft = pcfx_env.watch_max;
  }
 }
 static void RAM_WatchHit(uint32 A)
@@ -1051,6 +1044,7 @@ static struct MDFNFILE* PCFX_OpenBIOS(bool media_wants_fxga)
 
 static bool LoadCommon(CDIFList *CDInterfaces)
 {
+ PCFXEnv_Init();	/* every environment knob, read once here (mednafen/pcfx/pcfx_env.c) */
  struct MDFNFILE *BIOSFile = PCFX_OpenBIOS(LoadingHuEXE);
  if(!BIOSFile)
   return(0);

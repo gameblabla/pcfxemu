@@ -1,5 +1,6 @@
 /* V810 performance-profiling instrumentation — storage + end-of-run report.
  * Compiles to an empty translation unit unless -DV810_PROFILE is set. */
+#include "../../pcfx/pcfx_env.h"
 #include "v810_profile.h"
 
 #ifdef V810_PROFILE
@@ -126,7 +127,7 @@ static double pct(unsigned long long x, unsigned long long tot)
 static FILE *pl_f; static int pl_init; static unsigned long long pl_n, pl_max;
 void v810p_page_log(int kind, uint32_t addr)
 {
-	if(!pl_init) { const char *o = getenv("V810_PAGE_TRACE"), *m = getenv("V810_PAGE_TRACE_MAX"); pl_init = 1; pl_max = m ? strtoull(m, 0, 10) : 100000000ull; if(o) pl_f = fopen(o, "wb"); }
+	if(!pl_init) { const char *o = pcfx_env.page_trace; pl_init = 1; pl_max = pcfx_env.page_trace_max; if(o) pl_f = fopen(o, "wb"); }
 	if(!pl_f || pl_n >= pl_max) return;
 	uint32_t v = (addr & 0x0FFFFFFFu) | ((uint32_t)kind << 28);
 	fwrite(&v, 4, 1, pl_f); pl_n++;
@@ -257,10 +258,10 @@ void v810_prof_report(unsigned long long frames)
 		fprintf(stderr, "(non-RAM PC e.g. BIOS: count=%llu cycles=%llu)\n",
 			v810p_pc_other_cnt, v810p_pc_other_cyc);
 
-	{ const char *p = getenv("V810_PGO_OUT"); if(p) pgo_write(p); }
+	{ const char *p = pcfx_env.pgo_out; if(p) pgo_write(p); }
 	/* ---- optional CSV for the symbol post-processor ---- */
 	{
-		const char *path = getenv("V810_PROF_OUT");
+		const char *path = pcfx_env.prof_out;
 		if(path)
 		{
 			FILE *fp = fopen(path, "w");
@@ -282,7 +283,7 @@ void v810_prof_report(unsigned long long frames)
 	 *         KRAM write latch-wait cycles, KRAM read bus-wait cycles
 	 * P rows: bucket PC, 2 KiB RAM page index (1024 = outside RAM window), data penalty cycles */
 	{
-		const char *path = getenv("V810_PROF_PEN_OUT");
+		const char *path = pcfx_env.prof_pen_out;
 		if(path)
 		{
 			FILE *fp = fopen(path, "w");

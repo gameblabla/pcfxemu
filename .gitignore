@@ -24,3 +24,6 @@ web/*.wasm
 /third_party/sdl/SDL3-*/
 /third_party/sdl/build/
 /third_party/sdl/install/
+
+# local agent instructions
+/AGENTS.md

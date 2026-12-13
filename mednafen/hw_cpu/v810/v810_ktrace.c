@@ -1,5 +1,6 @@
 /* V810 cycle trace for offline replay: see v810_ktrace.h. Profiler builds only. */
 #ifdef V810_PROFILE
+#include "../../pcfx/pcfx_env.h"
 #include "mednafen/mednafen-types.h"
 #include "v810_cpu.h"
 #include "v810_ktrace.h"
@@ -53,14 +54,14 @@ static unsigned long long kt_ninsn, kt_nmem_total, kt_mem_dropped;
 
 static void kt_setup(void)
 {
-	const char *o = getenv("V810_KTRACE_OUT"), *e;
+	const char *o = pcfx_env.ktrace_out;
 	kt_init = 1;
 	if(!o || !*o) return;
 	kt_f = fopen(o, "wb");
 	if(!kt_f) { fprintf(stderr, "V810_KTRACE_OUT: cannot open %s\n", o); return; }
 	setvbuf(kt_f, NULL, _IOFBF, 1 << 20);
-	e = getenv("V810_KTRACE_FROM"); kt_from = (e && *e) ? (uint32_t)strtoul(e, 0, 10) : 0;
-	e = getenv("V810_KTRACE_FIELDS"); kt_fields = (e && *e) ? (uint32_t)strtoul(e, 0, 10) : 10;
+	kt_from = pcfx_env.ktrace_from;
+	kt_fields = pcfx_env.ktrace_fields;
 	kt_want = 1;
 	if(kt_from == 0) v810kt_on = 1;
 }

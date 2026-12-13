@@ -1,3 +1,4 @@
+#include "../../../mednafen/pcfx/pcfx_env.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -85,8 +86,7 @@ int pcfx_headless_video_field_row(int odd)
     static int odd_top = -1;
     if(odd_top < 0)
     {
-        const char* e = getenv("PCFXEMU_ODD_FIELD_TOP");
-        odd_top = e && *e == '1';
+        odd_top = pcfx_env.odd_field_top;
     }
     return (!!odd) ^ odd_top;
 }

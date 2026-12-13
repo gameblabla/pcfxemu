@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "../mednafen/pcfx/pcfx_env.c"
 #include "../mednafen/pcfx/king.c"
 void SoundBox_SetKINGADPCMControl(uint32 value) {(void)value;}
 static king_t test;

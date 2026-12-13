@@ -1,3 +1,4 @@
+#include "../pcfx/pcfx_env.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -478,10 +479,9 @@ static bool parse_cue(CDIF *cdif, const char *path)
     fclose(cue);
 
     {
-        const char *e = getenv("PCFXEMU_CD_DISC_ID");
-        unsigned id;
-        if(e && *e && sscanf(e, "%x", &id) == 1 && id <= 0xFF)
-            cdif->cue_disc_id = (int)id;
+        PCFXEnv_Init();
+        if(pcfx_env.cd_disc_id >= 0)
+            cdif->cue_disc_id = pcfx_env.cd_disc_id;
     }
 
     if(cdif->num_tracks <= 0) return false;
