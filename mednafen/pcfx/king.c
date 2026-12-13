@@ -5104,9 +5104,15 @@ static inline uint32 ClampOutputWidth(uint32 width)
  return width;
 }
 
+/* Width of the HuC6270 pixel stream the mixer takes in the 7.16 MHz mode.  The HuC6261 samples the VDC output over
+ * the whole line (KING's 256 dots span 1024 clocks = 341 VDC dots), whatever the VDC's HDW: the VDC's display window
+ * sits in that stream after its HSW+HDS, not at x=0, so a 288-dot window (HDW=0x23) ends ~20 dots short of where its
+ * own pixels do.  Taking only HDW dots of the stream cut off the tail of the window: the PC-FX BIOS CD player
+ * (HDR=0x0623, VDC-B sprites at x 242..300) lost the right edge of its button panel.  Mednafen mixes a fixed 342.
+ * A window wider than the line (Maze2D's 344-dot legal screen) still widens it. */
 static inline uint32 GetHighDotClockVDCWidth(void)
 {
- uint32 width = 0;
+ uint32 width = 342;
  if(vdc_chips)
  {
   for(uint_fast8_t chip = 0; chip < 2; chip++)
@@ -5117,7 +5123,7 @@ static inline uint32 GetHighDotClockVDCWidth(void)
      width = chip_width;
    }
  }
- return ClampOutputWidth(width ? width : 341);
+ return ClampOutputWidth(width);
 }
 
 static inline uint32 GetHighDotClockOutputWidth(void)
