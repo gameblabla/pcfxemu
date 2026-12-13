@@ -151,6 +151,17 @@ extern uint32 v810_ram_data_n;
 extern v810_timestamp_t KING_LineZeroTS;
 static int BusHoldR = -1, BusHoldW = 0, BusHoldClose = 1, BusHoldMask = 0x14C;
 static int IODrain = 0, TimerExtra = 0, KingSwitchR = 0, BusLastKING = 0;
+/* A KING-bus read that starts after the I/O bus has been idle KReadIdle clk or more hands its data to the CPU KReadFirst clk
+ * after it samples; one close behind another KING-bus access does not.  FE_game hwtest6 page 1 (console 2026-12-12
+ * 22-01-42.mkv): 'in.h 0x300; d nops; in.h 0x300' tears and takes clk a pair exactly as this emulator did with d+1 nops, for
+ * every d 0..10 (d=2: 33.30 clk, 0 torn; d=7: 38.46 clk, 115 torn / emulator d=8: 38.46, 116): one clk more between the two
+ * samples and one more a pass, so it is the first read's (~19 clk after the last one), not the second's (3..13 clk).
+ * Off by default (PCFX_KREAD_FIRST=1 turns it on): alone it puts the hwtest page 7 RR rows 4% over; it belongs with the bus
+ * hold (PCFX_IOHOLD_B=0 PCFX_BUSHOLD_W=22 PCFX_BUSHOLD_R=1115 PCFX_TIMER_EXTRA=1 PCFX_KSWITCH_R=3), which with it fits hwtest6's
+ * TORN table (clk/pair within 0.34 clk over d=0..10) and cuts fe_hwt_p11 from 49 failing rows to 18 and fe_lab from 9 to 4,
+ * but has not been run on the official games. */
+static int KReadFirst = -1, KReadIdle = 16, KReadPend = 0;
+static v810_timestamp_t KBusLastEnd = -0x20000000;
 static v810_timestamp_t RAM_LastTS;	/* the last DRAM cycle, to see whether a hold (refresh) came between */
 static void BusHoldInit(void)
 {
@@ -174,8 +185,12 @@ static inline v810_timestamp_t PCFX_BusHoldAt(v810_timestamp_t ts, v810_timestam
 #define BUSHOLDC(c)	{ if(BusHoldR < 0) BusHoldInit(); if(BusHoldW > 0 && (BusHoldMask & (c))) (*timestamp) = PCFX_BusHoldAt(*timestamp, NULL); }
 #define KPOSTHOLD	{ if(BusHoldW > 0 && (BusHoldMask & 0x100)) (*timestamp) = PCFX_BusHoldAt(*timestamp, NULL); }
 #define KBUSA(A)	((A) >= 0x300 && (A) <= 0x6FF)
-#define KBUS_R		{ if(!BusLastKING) (*timestamp) += KingSwitchR; BusLastKING = 1; }
-#define KBUS_W		{ BusLastKING = 1; }
+#define KBUS_R		{ if(!BusLastKING) (*timestamp) += KingSwitchR; BusLastKING = 1; \
+		  if(KReadFirst < 0) { const char *e_ = getenv("PCFX_KREAD_FIRST"); KReadFirst = (e_ && *e_) ? atoi(e_) : 0; \
+		   e_ = getenv("PCFX_KREAD_IDLE"); if(e_ && *e_) KReadIdle = atoi(e_); } \
+		  KReadPend = ((*timestamp) - KBusLastEnd >= KReadIdle) ? KReadFirst : 0; }
+#define KBUS_RDONE	{ KBusLastEnd = (*timestamp); (*timestamp) += KReadPend; KReadPend = 0; }
+#define KBUS_W		{ BusLastKING = 1; KBusLastEnd = (*timestamp); }
 #define OBUS		{ BusLastKING = 0; }
 #define BUSHOLD_R	{ v810_bus_data = 2; KT_SIDE(flags, KT_F_PORT) BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 16 : 64) \
 		  if(IODrain) { const uint32 dw_ = KING_IOBusDrain((*timestamp) - (IODrain - 1)); (*timestamp) += dw_; KT_SIDE(flags, KT_F_DRAIN) KT_SIDE(drainw, dw_) } }

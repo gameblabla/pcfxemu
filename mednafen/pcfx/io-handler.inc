@@ -1,6 +1,9 @@
 #include "../mednafen-endian.h"
 
+static uint8 MDFN_FASTCALL port_rbyte_(v810_timestamp_t *timestamp, uint32 A);
 static uint8 MDFN_FASTCALL port_rbyte(v810_timestamp_t *timestamp, uint32 A)
+{ uint8 v = port_rbyte_(timestamp, A); KBUS_RDONE return v; }
+static uint8 MDFN_FASTCALL port_rbyte_(v810_timestamp_t *timestamp, uint32 A)
 {
  BUSHOLD_R
  if(A <= 0x0FF)
@@ -80,7 +83,7 @@ static uint8 MDFN_FASTCALL port_rbyte(v810_timestamp_t *timestamp, uint32 A)
 static uint16 MDFN_FASTCALL port_rhword_(v810_timestamp_t *timestamp, uint32 A);
 /* (the bus hold's KING-bus read return, see core.c) */
 static uint16 MDFN_FASTCALL port_rhword(v810_timestamp_t *timestamp, uint32 A)
-{ uint16 v = port_rhword_(timestamp, A); if(KBUSA(A)) KPOSTHOLD return v; }
+{ uint16 v = port_rhword_(timestamp, A); KBUS_RDONE if(KBUSA(A)) KPOSTHOLD return v; }
 static uint16 MDFN_FASTCALL port_rhword_(v810_timestamp_t *timestamp, uint32 A)
 {
  BUSHOLD_R

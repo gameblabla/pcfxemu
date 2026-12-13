@@ -9,7 +9,11 @@ loop's exact period against the 1365-clk line (with interrupts off a loop whose 
 and never tears), not by TETSU.  It cannot match until the CPU loop timing is exact (the loop-speed gap below).
 Usage: tests/run_fe_hwt_page7_test.sh [-v]   (FE_HWT_DIR = the folder with fe_hwtest.cue and hwtest.map)"""
 import atexit, os, re, struct, subprocess, sys, tempfile, shutil
-HWT = os.environ.get('FE_HWT_DIR', '/home/anonymous/Documents/DEV/FE_game/build/hwtest_20261201b')   # the disc filmed 2026-12-01 (later builds add pages 11..16 and move the code)
+# The disc filmed 2026-12-01 06:29, unpacked from FE_game build/pcfx_hwtest/hardware_test_pcfx_fe_specific-2nd-test.zip (built 06:22).
+# build/hwtest_20261201b is NOT that disc: its fe_hwtest.bin/.cue/.map are hard links to build/pcfx_hwtest that the 2026-12-02
+# rebuild overwrote, and its hwtest.elf is an 08:28 build.  Those place T1's raster loop at 0xdcbc (36 clk a pass) where the
+# filmed disc has it at 0xba1e (37: its branch lands on a 32-bit instruction at 4n+2), and the raster rows follow that period.
+HWT = os.environ.get('FE_HWT_DIR', '/home/anonymous/Documents/DEV/FE_game/build/hwtest_20261201b_console')
 EMU = os.environ.get('PCFXEMU', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pcfx-headless'))
 BIOS = os.environ.get('PCFX_BIOS', os.path.expanduser('~/.pcfxemu/pcfx.rom'))
 VERBOSE = '-v' in sys.argv
@@ -28,10 +32,16 @@ open(cmd, 'w').write(''.join(c))
 ram = os.path.join(tmp, 'r.ram')
 subprocess.run([EMU, '--pcfx', '--bios-dir', BIOS, '--frames', str(FRAMES), '--save-dir', tmp, '--commands', cmd, '--dump', 'ram', ram,
                 os.path.join(HWT, 'fe_hwtest.cue')], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-MAP = open(os.path.join(HWT, 'hwtest.map')).read()
-sym = lambda n: int(re.search(r'^\s+0x([0-9a-f]+)\s+' + n + r'\s*$', MAP, re.M).group(1), 16)
-G = sym('g_kf')
 r = open(ram, 'rb').read()
+MAGIC = {'g_kf': 0x4B465A31, 'g_hwt': 0x31545748, 'g_hwl': 0x314C5748}
+def sym(n):                             # no map was kept with the filmed disc: each block is the word-aligned one with its magic
+    mp = os.path.join(HWT, 'hwtest.map')
+    if os.path.exists(mp): return int(re.search(r'^\s+0x([0-9a-f]+)\s+' + n + r'\s*$', open(mp).read(), re.M).group(1), 16)
+    m = struct.pack('<I', MAGIC[n])
+    a = next((i for i in range(0x8000, len(r) - 4, 4) if r[i:i + 4] == m), -1)
+    if a < 0: sys.exit('%s not found (magic %08x)' % (n, MAGIC[n]))
+    return a
+G = sym('g_kf')
 magic, state = struct.unpack_from('<2I', r, G)
 if magic != 0x4B465A31 or state != 3: sys.exit('page 7 passes did not run (magic %08x state %d)' % (magic, state))
 km = lambda o: struct.unpack_from('<8H', r, G + o)

@@ -1533,15 +1533,16 @@ void V810_fpu_subop(v810_timestamp_t *timestamp, int sub_op, int arg1, int arg2)
                 }
                 break;	// end TRNC.SW
 	}
- /* A trap (reserved operand, overflow) costs 31 clk more than V810_Exception gives (hwtest page 13: MULF overflow 105.5 clk =
-  * 25 + 80.5); a reserved operand traps before the operation runs (integer operands 3 x 5: 84.3 = 4 + 80.3). */
+ /* A trap (reserved operand, overflow) costs 26 clk more than V810_Exception and the handler's fetches give (hwtest page 13:
+  * MULF overflow 105.5 clk = 25 + 80.5); a reserved operand traps before the operation runs (integer operands 3 x 5: 84.3 = 4 + 80.3).
+  * Was 31 when fitted (81129a1); the later cache-off / ROM fetch fits made the handler's own path ~4.5 clk dearer. */
  if(sub_op == ADDF_S || sub_op == SUBF_S || sub_op == MULF_S || sub_op == DIVF_S || sub_op == CMPF_S || sub_op == CVT_SW || sub_op == TRNC_SW)
  {
   const uint32 f = V810_FP_get_flags();
   if(f & V810_FP_FLAG_RESERVED)
-   (*timestamp) += 31 + 4 - (*timestamp - t_op);
+   (*timestamp) += 26 + 4 - (*timestamp - t_op);
   else if(f & V810_FP_FLAG_OVERFLOW)
-   (*timestamp) += 31;
+   (*timestamp) += 26;
  }
 }
 
