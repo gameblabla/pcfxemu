@@ -50,16 +50,29 @@ static void RBH_Start(RBH_State *s, uint32_t cursor, uint32_t end)
  s->coefficient_digest=2166136261u;
 }
 
+/* The bit reader's part of the state. A trial works on a copy of just these
+ * three fields: the whole RBH_State carries the 768-byte coefficient block,
+ * and copying it per Huffman token was the decoder's main cost. */
+typedef struct { uint32_t cursor, reservoir; uint8_t bits; } RBH_Bits;
+static inline RBH_Bits RBH_GetBits(const RBH_State *s)
+{
+ RBH_Bits b; b.cursor=s->cursor; b.reservoir=s->reservoir; b.bits=s->bits; return b;
+}
+static inline void RBH_SetBits(RBH_State *s, const RBH_Bits *b)
+{
+ s->cursor=b->cursor; s->reservoir=b->reservoir; s->bits=b->bits;
+}
+
 /* Work with a trial copy. FF stuffing must arrive together; only actual
  * granted bytes are loaded and no zero padding is added to saved state. */
-static int RBH_Peek(RBH_State *trial, const uint8_t *src, uint32_t available,
-                    unsigned width, uint32_t *value, unsigned *known)
+static inline int RBH_PeekBits(RBH_Bits *trial, uint32_t end, const uint8_t *src, uint32_t available,
+                               unsigned width, uint32_t *value, unsigned *known)
 {
- while(trial->bits<width && trial->cursor<trial->end)
+ while(trial->bits<width && trial->cursor<end)
  {
   if(trial->cursor>=available) break;
   const uint8_t byte=src[trial->cursor];
-  if(byte==0xff && trial->cursor+1<trial->end)
+  if(byte==0xff && trial->cursor+1<end)
   {
    if(trial->cursor+1>=available) break;
    trial->cursor+=2;
@@ -75,46 +88,65 @@ static int RBH_Peek(RBH_State *trial, const uint8_t *src, uint32_t available,
         : ((trial->reservoir<<(width-trial->bits))&((1u<<width)-1u));
  return 1;
 }
-static void RBH_Drop(RBH_State *s, unsigned n)
+static inline void RBH_DropBits(RBH_Bits *b, unsigned n)
 {
- s->bits-=n;
- s->reservoir &= s->bits ? ((1u<<s->bits)-1u) : 0u;
+ b->bits-=n;
+ b->reservoir &= b->bits ? ((1u<<b->bits)-1u) : 0u;
 }
-/* -1: no complete symbol/value yet; 0: success; +1: invalid lookup. */
-static int RBH_Read(RBH_State *s, const uint8_t *src, uint32_t available,
-                    const RBH_LutPair *lut, unsigned width, int dc_mode, int *code, int *delta)
+static inline int RBH_Peek(RBH_State *trial, const uint8_t *src, uint32_t available,
+                    unsigned width, uint32_t *value, unsigned *known)
 {
- RBH_State trial=*s;
+ RBH_Bits b=RBH_GetBits(trial);
+ const int r=RBH_PeekBits(&b,trial->end,src,available,width,value,known);
+ RBH_SetBits(trial,&b);
+ return r;
+}
+static inline void RBH_Drop(RBH_State *s, unsigned n)
+{
+ RBH_Bits b=RBH_GetBits(s);
+ RBH_DropBits(&b,n);
+ RBH_SetBits(s,&b);
+}
+/* -1: no complete symbol/value yet; 0: success; +1: invalid lookup.
+ * Only the bit reader (cursor, reservoir, bits) changes, and only on success. */
+static inline int RBH_Read(RBH_State *s, const uint8_t *src, uint32_t available,
+                           const RBH_LutPair *lut, unsigned width, int dc_mode, int *code, int *delta)
+{
+ RBH_Bits trial=RBH_GetBits(s);
  uint32_t index=0, val=0; unsigned known=0;
- if(!RBH_Peek(&trial,src,available,width,&index,&known)) return -1;
+ if(!RBH_PeekBits(&trial,s->end,src,available,width,&index,&known)) return -1;
  const RBH_LutPair p=lut[index];
  if(!p.bitc || p.bitc>width) return 1;
  if(known<p.bitc) return -1;
- RBH_Drop(&trial,p.bitc);
+ RBH_DropBits(&trial,p.bitc);
  const unsigned extra=(dc_mode && p.val>=15) ? 0 : (p.val&15);
  if(extra)
  {
-  if(!RBH_Peek(&trial,src,available,extra,&val,&known) || known<extra) return -1;
-  RBH_Drop(&trial,extra);
+  if(!RBH_PeekBits(&trial,s->end,src,available,extra,&val,&known) || known<extra) return -1;
+  RBH_DropBits(&trial,extra);
   *delta=(val<(1u<<(extra-1))) ? (int)val+1-(1<<extra) : (int)val;
  }
  else *delta=0;
  *code=p.val;
- *s=trial;
+ RBH_SetBits(s,&trial);
  return 0;
 }
 typedef void (*RBH_ColumnCallback)(void *opaque, const RBH_State *state, unsigned column);
 
 static void RBH_NextComponent(RBH_State *s, RBH_ColumnCallback cb, void *opaque)
 {
+#ifdef RBH_COEFF_DIGEST
  /* Stable checksum for testing grant-by-grant coefficient equivalence.
-  * Do not confuse this with quantized/IDCT pixel output. */
+  * Do not confuse this with quantized/IDCT pixel output. A serial
+  * 128-multiply chain per block: only the unit tests that read it build it;
+  * nothing in the emulator reads coefficient_digest. */
  for(unsigned i=0;i<64;i++)
  {
   const uint16_t c=(uint16_t)s->coeff[s->component][i];
   s->coefficient_digest=(s->coefficient_digest^(c&255u))*16777619u;
   s->coefficient_digest=(s->coefficient_digest^(c>>8))*16777619u;
  }
+#endif
  s->completed_components++;
  s->component++; s->phase=0; s->ac_index=0;
  if(s->component==6)
@@ -151,7 +183,10 @@ static void RBH_AdvanceColumns(RBH_State *s, const uint8_t *src,
   int code=0, delta=0;
   /* The luma DC 0xF special invokes an AC token and can skip columns.
    * It is distinct from the ordinary DC extra-value path. */
-  RBH_State checkpoint=*s;
+  /* Between here and a stalled DC-0xF restore, only the bit reader and
+   * completed_symbols change: checkpoint just those. */
+  const RBH_Bits checkpoint=RBH_GetBits(s);
+  const uint32_t checkpoint_symbols=s->completed_symbols;
   int status=RBH_Read(s,src,available,lut,width,s->phase==0,&code,&delta);
   if(status<0) { s->stalls++; return; }
   if(status>0) { s->invalid=1; s->active=0; return; }
@@ -167,7 +202,7 @@ static void RBH_AdvanceColumns(RBH_State *s, const uint8_t *src,
    {
     int ac=0, ignored=0;
     status=RBH_Read(s,src,available,RBH_acy,12,0,&ac,&ignored);
-    if(status<0) { *s=checkpoint; s->stalls++; return; }
+    if(status<0) { RBH_SetBits(s,&checkpoint); s->completed_symbols=checkpoint_symbols; s->stalls++; return; }
     if(status>0) { s->invalid=1; s->active=0; return; }
     s->completed_symbols++;
     if(s->component==0)
@@ -212,15 +247,15 @@ static void RBH_DrainTrailingRescales(RBH_State *s,const uint8_t *src,uint32_t a
  if(!s->finished || s->invalid) return;
  for(unsigned i=0;i<256;i++)
  {
-  RBH_State trial=*s;
+  RBH_Bits trial=RBH_GetBits(s);
   uint32_t idx=0; unsigned known=0;
-  if(!RBH_Peek(&trial,src,available,9,&idx,&known)) return;
+  if(!RBH_PeekBits(&trial,s->end,src,available,9,&idx,&known)) return;
   const RBH_LutPair p=RBH_dcy[idx];
   if(!p.bitc || known<p.bitc || p.val<0x10 || p.val>0x1f) return;
-  RBH_Drop(&trial,p.bitc);
-  trial.quant_scale=(uint8_t)(p.val-0x10);
-  trial.completed_symbols++;
-  *s=trial;
+  RBH_DropBits(&trial,p.bitc);
+  RBH_SetBits(s,&trial);
+  s->quant_scale=(uint8_t)(p.val-0x10);
+  s->completed_symbols++;
  }
 }
 

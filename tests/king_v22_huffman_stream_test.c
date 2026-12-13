@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#define RBH_COEFF_DIGEST 1 /* this test checks the coefficient digest */
 #include "../mednafen/pcfx/pcfx_env.c"
 #include "../mednafen/pcfx/rainbow_huffman_stream.h"
 
