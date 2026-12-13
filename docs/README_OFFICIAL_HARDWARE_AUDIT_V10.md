@@ -4,7 +4,7 @@
 
 This incremental release adds a profiler-only V810-origin histogram for KING KRAM writes. In `PROFILE=1` builds, KING's write-wait and per-bank contention hooks now record the executing V810 PC at 32-byte granularity and accumulate write count, posted-latch wait cycles and empirical contention cycles. The two quantities remain distinct. Set `PCFX_KBUS_PC_CSV=/path/out.csv` to export the full histogram. Normal release builds compile this out entirely.
 
-The user supplied complete source for the tank demonstration. The ELF and CD were matched to the previously tested ROM and two controlled diagnostic discs were rebuilt: clear-only and draw-only. See `docs/TANK_SOURCE_KBUS_V10.md` for the source, timing measurements, limitations, and a hardware experiment list; the independent `tools/tank_guest_fps.py` computes completed-frame FPS directly from RAM dumps and guest ELF symbols.
+The user supplied complete source for the tank demonstration. The ELF and CD were matched to the previously tested ROM and two controlled diagnostic discs were rebuilt: clear-only and draw-only. See `docs/TANK_SOURCE_KBUS_V10.md` for the source, timing measurements, limitations, and a hardware experiment list.
 
 **Emulator results:** original 33.62 FPS, clear-only 55.71 FPS, draw-only 59.68 FPS (VSync limited). User's real-hardware original demo reports 18–19 FPS. These are different provenances; no measurement of the diagnostic variants exists on hardware yet.
 

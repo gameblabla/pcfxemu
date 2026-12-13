@@ -43,7 +43,6 @@ Build `make -f Makefile.headless PROFILE=1 BUILD_DIR=build/headless-prof-v10 PRG
 
 Set `PCFX_KBUS_PC_CSV=/tmp/kbus_pc.csv` to export the 32-byte writer-PC histogram. The report also shows the 16 highest-cost buckets, with KRAM write count, posted-latch wait cycles, and contention cycles separately. Use `v810-objdump -d mytest.elf` to match hot PCs to the actual guest instructions.
 
-The independent `tools/tank_guest_fps.py` reads two guest RAM snapshots created with `--dump ram`, resolves `_nframe` and `_zda_timer_count` using `v810-nm`, and calculates the game's own FPS without OCR.
 
 ## Hardware-validation requirements
 

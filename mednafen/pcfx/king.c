@@ -377,7 +377,21 @@ static inline void RebuildLayerPrioCache(void)
  //						vr->LayerPriority[4], vr->LayerPriority[5], vr->LayerPriority[6], vr->LayerPriority[7]);
 }
 
-// Call this function in FX VCE hblank(or at the end/immediate start of active display)
+/* The dot clock follows the field-latched mode bits; taken when a line's active part starts. */
+static void VCE_UpdateDotClock(void)
+{
+ fx_vce.dot_clock = (bool)(fx_vce.active_picture_mode & 0x08);
+ fx_vce.dot_clock_ratio = fx_vce.dot_clock ? 3 : 4;
+}
+
+/* The HuC6261 registers that take effect "from the next horizontal (display) period" (C6261: R00 bits 8-14, the palette
+ * offsets, priority, chroma key, CCR, BLE, SPBL and the cellophane coefficients) are taken at the end of HSYNC
+ * (HPHASE_HBLANK_PART4), as KING takes its scroll registers (C6272_1 (32), (33)).  A write in the rest of the
+ * horizontal blank, after HSYNC, belongs to the next period: it shows a line later.
+ * Chip-chan Kick!'s game-start screen turns the planes on at line position ~1309 of the blank before raster 35, with
+ * BG0 scrolled to -14: taken at once, raster 35 showed BG0's row 255 (unrelated KRAM bytes, a row of coloured dots
+ * under the black bar); taken a line later the bar is 14 lines and BG0's row 0 is the first line shown.  Mednafen
+ * (which takes them at the start of the active part) shows the same dots. */
 static void DoHBlankVCECaching(void)
 {
  const fx_vce_t *source = &fx_vce;
@@ -389,9 +403,6 @@ static void DoHBlankVCECaching(void)
  fx_vce.active_picture_mode = (fx_vce.active_picture_mode & 0x80FFu) |
                               (fx_vce.picture_mode & 0x7F00u);
  dest->picture_mode = fx_vce.active_picture_mode;
-
- fx_vce.dot_clock = (bool)(fx_vce.active_picture_mode & 0x08);
- fx_vce.dot_clock_ratio = fx_vce.dot_clock ? 3 : 4;
 
  for(uint_fast8_t i = 0; i < 2; i++)
   dest->priority[i] = source->priority[i];
@@ -1470,6 +1481,9 @@ static unsigned vce_ndots;
 static int vce_dots_on = -1;
 void KING_VCEPaletteWriteAt(const v810_timestamp_t timestamp, v810_timestamp_t lands, uint16 V)
 {
+ /* The registers the HuC6261 takes at HSYNC's end (DoHBlankVCECaching): bring KING up to the write, so that a write
+  * after that point waits for the next line instead of landing on the one that starts after it. */
+ if(fx_vce.AR == 0x00 || (fx_vce.AR >= 0x04 && fx_vce.AR <= 0x15)) KING_Update(timestamp);
  if(vce_dots_on < 0) { const char *e = getenv("PCFX_PALETTE_DOTS"); vce_dots_on = !(e && *e == '0'); }
  if(!vce_dots_on || (fx_vce.AR != 0x02)) return;
  static int lg = -1; if(lg < 0) { const char *e = getenv("PCFX_PALETTE_DOTS_LOG"); lg = e && *e == '1'; }
@@ -2136,7 +2150,11 @@ static void KING_RainbowAsyncScan(void)
    case 2: king->RBAsyncSizeHigh=b; king->RBAsyncScanState=3; break;
    case 3:
    {
-    const int32 length=(int32)((king->RBAsyncSizeHigh<<8)|b)-2;
+    /* The size is signed, as DecodeBlock() reads it (int16): a type-0xFF header whose size has bit 15 set is a
+     * quantization-table-only header (128 table bytes, then the block's own header), not a ~36 KB block.
+     * Chip-chan Kick!'s intro (FF FF 8F FF at KRAM 0x3CC) waited for 36861 bytes that never came, missed every
+     * 16-raster deadline and showed whole fields black. */
+    const int32 length=(int32)(int16)((king->RBAsyncSizeHigh<<8)|b)-2;
     if(length>0)
     {
      /* The declared block length includes the two inner dummy bytes,
@@ -4293,6 +4311,7 @@ void KING_Reset(const v810_timestamp_t timestamp)
   RedoPaletteCache(x);
 
  DoHBlankVCECaching();
+ VCE_UpdateDotClock();
 
  SoundBox_SetKINGADPCMControl(0);
 
@@ -6092,7 +6111,7 @@ static void MDFN_FASTCALL KING_RunGfx(int32 clocks)
 			vce_ndots = 0;
 			vdc_lb_pos = 0;
 			fx_vce.in_hblank = false;
-			DoHBlankVCECaching();
+			VCE_UpdateDotClock();
 			DrawActive();
 			HPhaseCounter += 1024;
 			break;
@@ -6205,6 +6224,7 @@ static void MDFN_FASTCALL KING_RunGfx(int32 clocks)
 			fx_vce.in_vdc_hsync = false;
                         for(int chip = 0; chip < 2; chip++)
 			 VDC_HSync(vdc_chips[chip], false);
+			DoHBlankVCECaching();	/* HSYNC's end: the next horizontal period's registers */
 
 			if(fx_vce.dot_clock)
 			 HPhaseCounter += 120 + vdc_hsync_phase_ticks;
