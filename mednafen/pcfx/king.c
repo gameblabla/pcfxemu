@@ -558,6 +558,9 @@ typedef struct
         uint32 RBAsyncRLECursor, RBAsyncRLEEnd, RBAsyncRLEX;
         uint32 RBAsyncRLETokenCount, RBAsyncRLETotalTokens, RBAsyncRLEBlocks;
         uint8 RBAsyncRLEActive, RBAsyncRLEVersion;
+        /* The block being decoded was started from a header found inside the previous block's declared data (the
+         * page-9 "cut" restart); see KING_RainbowAsyncFinish. */
+        uint8 RBAsyncRestarted;
         /* Grant-fed F8/FF quantizer and stuffed-entropy stream. This parser
          * preserves byte boundaries, but Huffman/IDCT remains block-atomic. */
         uint8 RBJPEGVersion, RBJPEGActive, RBJPEGQuantExpected, RBJPEGQuantCount;
@@ -993,6 +996,8 @@ static uint64 scsi_kbus_backpressure_retries;
  * K-BUS grant completed. They still use the synchronous decoder fallback
  * until the JPEG/RLE parser can truly suspend on an input FIFO. */
 static uint64 rainbow_read_ahead_underflows;
+/* Strips still waiting for input when the next field's transfer started (DrawActive). */
+static uint64 rainbow_dropped_at_start;
 static void KING_RainbowAheadCommit(uint32 timestamp);
 static void KING_RainbowAheadSchedule(uint32 timestamp);
 static void KING_RainbowAheadDiscard(void);
@@ -2095,6 +2100,7 @@ static void KING_RainbowAsyncCancel(void)
  }
  king->RBAsyncActive=king->RBAsyncPending=king->RBAsyncDecoding=0;
  king->RBAsyncRLEActive=0;
+ king->RBAsyncRestarted=0;
  king->RBJPEGActive=0;
  king->RBHStarted=0;
  king->RBAsyncLength=king->RBAsyncConsumeIndex=0;
@@ -2255,10 +2261,16 @@ static void KING_RainbowAsyncFinish(uint32 now)
   if(RAINBOW_TookMarker() && king->RBAsyncConsumeIndex)
   {
    /* A header inside the entropy (FE_game hwtest page 9 "cut"): hand its FF back and decode the block it
-      starts for these same 16 lines; the console shows that block, not the broken one. */
+      starts for these same 16 lines; the console shows that block, not the broken one.
+      Only once per strip: when the block started that way runs into a header too, it is INVALID and the header
+      starts the next strip's block.  tank3d (pcfxemu hwtest6/2026-12-12 21-06-51.mkv, console): its encoder
+      writes no dummy or guard bytes, and blocks 11 and 12 each declare the next block's FF FF header as their
+      last two bytes (both decode completely before them).  The console shows block 14 in slot 13 and nothing
+      in slots 11 and 12; restarting again for the same lines (11 -> 12 -> 13 in slot 11) put block 14 in
+      slot 12.  FITTED to that one capture: the mechanism (-REQR / the KING block window) is not known. */
    king->RBAsyncConsumeIndex--;
    king->RAINBOWKRAMReadPos=((king->RAINBOWKRAMReadPos-1u)&0x3ffffu) | (king->RAINBOWKRAMReadPos&0x40000u);
-   restart=1;
+   restart=!king->RBAsyncRestarted;
   }
   if(KING_RainbowMCUCompareEnabled() && !king->RBAsyncSkip && king->RBHStarted && king->RBH.finished &&
      king->RBMCUQuantValid && king->RBAsyncMarker>=0xf8)
@@ -2286,6 +2298,8 @@ static void KING_RainbowAsyncFinish(uint32 now)
  king->RBAsyncScanIndex=king->RBAsyncTarget=0;
  /* The producer already captured the two dummy bytes and three guard
   * words at K-BUS grant. Never double-reserve them. */
+ /* Set before the start: it can find the whole block staged and finish it at once. */
+ king->RBAsyncRestarted=(uint8)restart;
  if(restart) KING_RainbowAsyncStart(king->RBAsyncFirst!=0,king->RBAsyncSkip!=0,now);
 }
 
@@ -4179,6 +4193,9 @@ void KING_Close(void)
  if(getenv("PCFX_RAINBOW_STATS") && strcmp(getenv("PCFX_RAINBOW_STATS"),"0"))
   fprintf(stderr,"RAINBOW reads before pending prefetch grant=%llu (synchronous fallback)\n",
           (unsigned long long)rainbow_read_ahead_underflows);
+ if(getenv("PCFX_RAINBOW_STATS") && strcmp(getenv("PCFX_RAINBOW_STATS"),"0"))
+  fprintf(stderr,"RAINBOW strips dropped at the transfer start raster=%llu\n",
+          (unsigned long long)rainbow_dropped_at_start);
  if(getenv("PCFX_RAINBOW_STATS") && strcmp(getenv("PCFX_RAINBOW_STATS"),"0") && king)
   fprintf(stderr,"RAINBOW async: granted-words=%u grant-retries=%u decoder-underflows=%u buffered-bytes=%u active=%u\n",
           king->RBAsyncWords,king->RBAsyncWaits,king->RBAsyncUnderflows,
@@ -4354,6 +4371,18 @@ static bool king_strict_affine_enabled(void)
  {
   const char *e = getenv("PCFXEMU_KING_STRICT_AFFINE");
   cached = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+ }
+ return cached != 0;
+}
+
+/* PCFXEMU_KING_ROT_BOTH_HALVES=draw: draw a rotated plane whose CG reads sit in both microprogram halves (see DrawBG). */
+static bool king_rot_both_halves_draw(void)
+{
+ static int cached = -1;
+ if(cached < 0)
+ {
+  const char *e = getenv("PCFXEMU_KING_ROT_BOTH_HALVES");
+  cached = (e && !strcmp(e, "draw")) ? 1 : 0;
  }
  return cached != 0;
 }
@@ -4641,6 +4670,26 @@ static void DrawBG(uint32 *target, int n)
    if(((mpd >> 6) & 0x3) == n && !(mpd & 0x100) && (mpd & 0x010) && (mpd & 0x20)) rot_bat++;
   }
   if(!(king->MPROGControl & 1) || rot_cg != 8 || ((bgmode & 0x8) && rot_bat != 8))
+   return;
+ }
+
+ /* A rotated plane has one microprogram (C6272_2 3.6.7 4)(D), examples 35/36): its 8 rotated CG reads in ONE
+  * bank's half (with external BAT, the 8 rotated BAT reads in the other), "there is only one way to write it".
+  * Rotated CG reads of the plane in BOTH halves is not that program, and the console shows no plane at all:
+  * tank3d (pcfxemu hwtest6/2026-12-12 21-06-51.mkv) loads ROT DIR CG0 into all 16 slots, sets the rotation
+  * bit, A=2.0 D=1.0, and its BG0 (the 3D characters) never appears, from the first field the layer is on
+  * (its KRAM still cleared) to the end of the run.  Its slots still fetch (KING_FetchHoldsBank).
+  * PCFXEMU_KING_ROT_BOTH_HALVES=draw draws it the old way. */
+ if(rotate_mode && (king->MPROGControl & 1) && !king_rot_both_halves_draw())
+ {
+  bool half_cg[2] = { false, false };
+  for(unsigned i = 0; i < 16; i++)
+  {
+   const uint16 mpd = king->MPROGData[i];
+   if(!(mpd & 0x100) && ((mpd >> 6) & 0x3) == (unsigned)n && (mpd & 0x20) && !(mpd & 0x10))
+    half_cg[i >> 3] = true;
+  }
+  if(half_cg[0] && half_cg[1])
    return;
  }
 
@@ -5241,8 +5290,21 @@ static void DrawActive(void)
  {
   if(king->RAINBOWBusyCount)
   {
-   /* Keep the read buffer pending until its grant-fed compressed input is
-    * complete; no fabricated zero bytes from an empty KRAM FIFO. */
+   /* No fabricated zero bytes from an empty KRAM FIFO: a strip is decoded only from input that arrived, and
+    * its window is held open until it has (the K-BUS model grants RAINBOW less than the console does: the
+    * RayForce logo at Miraculum's boot needs ~3500 bytes a strip and gets ~2500 in 16 rasters).
+    * But no strip outlives the field: on the transfer start raster the KING begins the field's transfer
+    * again from REG 0x41/0x43, and a strip still waiting for input is dropped (INVALID, transparent).
+    * tank3d's slot 14 reads the FF FF FF FF past its stream, a header that declares 65533 bytes; holding it
+    * open into the next field missed that field's start raster, and the picture showed in one field of two
+    * or three.  The console (pcfxemu hwtest6/2026-12-12 21-06-51.mkv) shows its slot-13 strip in every field,
+    * re-armed or not.  The chip's own 16-raster decode deadline (HuC6271 manual, quoted in FE_game hwtest.c
+    * page 9) would drop it sooner, but it cannot be applied while K-BUS grants are slow. */
+   if(king->RAINBOWBusyCount==1 && king->RBAsyncActive && king->RAINBOWStartPending)
+   {
+    KING_RainbowAsyncCancel();
+    rainbow_dropped_at_start++;
+   }
    if(king->RAINBOWBusyCount>1 || !king->RBAsyncActive)
     king->RAINBOWBusyCount--;
    if(!king->RAINBOWBusyCount)
@@ -6257,6 +6319,7 @@ int KING_StateAction(StateMem *sm, int load, int data_only)
   SFVARN(king->RBAsyncAddress,"RBAsyncAddress"),
   SFVARN(king->RBAsyncRLEVersion,"RBAsyncRLEVersion"),
   SFVARN(king->RBAsyncRLEActive,"RBAsyncRLEActive"),
+  SFVARN(king->RBAsyncRestarted,"RBAsyncRestarted"),
   SFVARN(king->RBAsyncRLECursor,"RBAsyncRLECursor"),
   SFVARN(king->RBAsyncRLEEnd,"RBAsyncRLEEnd"),
   SFVARN(king->RBAsyncRLEX,"RBAsyncRLEX"),

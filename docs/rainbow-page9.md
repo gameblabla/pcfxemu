@@ -58,4 +58,10 @@ strip 5's broken entropy and read on into strip 6, "long" overflowed the next he
 * The fast backend (`rainbow_fast.c`) is unchanged: `RAINBOW_TookMarker()` is false there.
 
 Not modelled: the chip's 16-line decode deadline ("big" decodes in time on the console too, so page 9 does not
-test it).
+test it).  The emulator's K-BUS grants RAINBOW less than the console does (the RayForce logo at Miraculum's boot
+needs ~3500 bytes a strip and gets ~2500 in 16 rasters), so a strip whose input is still arriving holds its window
+open instead.  It is dropped only when the next field's transfer starts (see `docs/tank3d-hwtest6.md`).
+
+A header met by a block that a header already started is not followed again: that block is INVALID and the
+header starts the next strip's block (tank3d, `docs/tank3d-hwtest6.md`).  Page 9 has one such header per
+stream, so its table above is unchanged.
