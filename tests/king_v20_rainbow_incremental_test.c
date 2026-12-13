@@ -142,6 +142,7 @@ int main(void)
  king->PageSetting=0x0100; /* BG=page0, RAINBOW=page0 */
  king->MPROGControl=1;
  king->priority=0x101c; /* BG0 prio 4, rotate */
+ king->bgmode=0x0003; /* BG0 256 colours: a plane in use (mode 0 fetches nothing) */
  king->BGCGAddr[0]=0x00; /* Bank A */
  for(unsigned i=0;i<8;i++) king->MPROGData[i]=0x020; /* BG0 ROTATE */
  for(unsigned i=8;i<16;i++) king->MPROGData[i]=0x100; /* NOP */

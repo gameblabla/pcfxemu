@@ -23,15 +23,21 @@ The console shows only block 14, in slot 13. The emulator now gets this with two
    entropy starts a block for the same lines (page-9 rule 2) and that block meets a header too, the block is
    INVALID and the header starts the next strip. Without this, slot 11 ran 11 -> 12 -> 13 and slot 12 showed
    block 14. This rule is FITTED to this one capture; the mechanism is not known.
-2. **No strip outlives the field** (`DrawActive`). Slot 14 reads the `FF FF FF FF` past the stream, a header
+2. **The 16-raster decode deadline** (`DrawActive`). Slot 14 reads the `FF FF FF FF` past the stream, a header
    declaring 65533 bytes. Holding that strip open until its input arrived carried it into the next field, whose
-   start raster was then missed. On the transfer start raster, a strip still waiting for input is now dropped
-   (transparent) and the KING starts the field's transfer again. The chip's own 16-raster deadline would drop it
-   sooner, but the emulator's K-BUS grants are slower than the console's (Miraculum's RayForce logo needs the
-   window held open), so that deadline is not applied.
+   start raster was then missed. A strip still waiting for input when its 16-raster window ends is now dropped
+   (transparent), as the HuC6271 manual says, and the next block starts on time.
 
-`PCFX_RAINBOW_STATS=1` prints the count of strips dropped at the start raster. Across the retail discs and
-savestates tested, the count is 0 everywhere except tank3d.
+`PCFX_RAINBOW_STATS=1` prints the count of strips dropped at the deadline.
+
+The deadline used to be impossible to apply: Miraculum's RayForce logo (~3500 bytes a strip) took 25 rasters a strip.
+Its microprogram holds ROTATE codes in all 16 slots with every BG mode and priority at 0, and the emulator counted
+those slots as fetches (the hidden-ROTATE rule from FE_game hwtest2 M4), so RAINBOW got only the HBlank, ~140 bytes
+a line. BG mode 0 is "plane not used" (C6272_1 REG 0x10): its slots now fetch nothing (`KING_FetchHoldsBank`), and
+none of the logo's strips misses the deadline (HEAD before this showed it with black bars and a doubled logo around
+frame 2300). M4's floor sets BG0 to 256 colours, so that fit is unchanged. Return to Zork's boot has the same
+all-zero setup; its frames only shift in time. Angelique Special, Queen of Queens and the scene after Miraculum's logo drop strips at the deadline
+(streams with no block header) but are frame-identical to before; the other retail discs and savestates drop none.
 
 ## BG0
 

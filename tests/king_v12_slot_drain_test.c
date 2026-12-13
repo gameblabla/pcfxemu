@@ -18,6 +18,7 @@ int main(void)
  king = &test;
  king->AR = 0x0e;
  king->priority = 1;
+ king->bgmode = 3;		/* BG0 256 colours: a plane in use (mode 0 fetches nothing) */
  king->MPROGControl = 1;
  memset(king->MPROGData, 0xff, sizeof(king->MPROGData));
  fx_vce.raster_counter = 100;

@@ -996,8 +996,8 @@ static uint64 scsi_kbus_backpressure_retries;
  * K-BUS grant completed. They still use the synchronous decoder fallback
  * until the JPEG/RLE parser can truly suspend on an input FIFO. */
 static uint64 rainbow_read_ahead_underflows;
-/* Strips still waiting for input when the next field's transfer started (DrawActive). */
-static uint64 rainbow_dropped_at_start;
+/* Strips still waiting for input at the end of their 16-raster window (DrawActive). */
+static uint64 rainbow_dropped_at_deadline;
 static void KING_RainbowAheadCommit(uint32 timestamp);
 static void KING_RainbowAheadSchedule(uint32 timestamp);
 static void KING_RainbowAheadDiscard(void);
@@ -3261,6 +3261,13 @@ static bool KING_FetchHoldsBank(uint16 mp, unsigned mbank)
 {
  if(mp & 0x100u) return false;
  const unsigned bg = (mp >> 6) & 3u;
+ /* BG mode 0 is "plane not used" (C6272_1 REG 0x10): all BG processing for it stops, so its slots fetch nothing, ROTATE
+  * included.  The hidden-ROTATE rule below comes from FE_game hwtest2 M4, whose floor BG0 is set to 256 colours with the
+  * rotation switch on and only its priority at 0.  Miraculum's RayForce boot logo loads ROTATE codes into all 16 slots
+  * with BG0's mode at 0 and the rotation switch off; counting them as fetches held the RAINBOW stream's bank through
+  * the whole fetch period, so RAINBOW got only the HBlank (~140 bytes a line, a 3500-byte strip in 25 rasters) and
+  * could not meet the HuC6271's 16-raster decode window that the console's logo meets. */
+ if(!((king->bgmode >> (bg * 4u)) & 0xFu)) return false;
  static int hrot = -1;
  if(hrot < 0) { const char *e = getenv("PCFX_HIDDEN_ROT_FETCH"); hrot = !(e && *e == '0'); }
  if(!((king->priority >> (bg * 3u)) & 7u) && !(hrot && (mp & 0x20u))) return false;
@@ -4194,8 +4201,8 @@ void KING_Close(void)
   fprintf(stderr,"RAINBOW reads before pending prefetch grant=%llu (synchronous fallback)\n",
           (unsigned long long)rainbow_read_ahead_underflows);
  if(getenv("PCFX_RAINBOW_STATS") && strcmp(getenv("PCFX_RAINBOW_STATS"),"0"))
-  fprintf(stderr,"RAINBOW strips dropped at the transfer start raster=%llu\n",
-          (unsigned long long)rainbow_dropped_at_start);
+  fprintf(stderr,"RAINBOW strips dropped at the 16-raster deadline=%llu\n",
+          (unsigned long long)rainbow_dropped_at_deadline);
  if(getenv("PCFX_RAINBOW_STATS") && strcmp(getenv("PCFX_RAINBOW_STATS"),"0") && king)
   fprintf(stderr,"RAINBOW async: granted-words=%u grant-retries=%u decoder-underflows=%u buffered-bytes=%u active=%u\n",
           king->RBAsyncWords,king->RBAsyncWaits,king->RBAsyncUnderflows,
@@ -5290,23 +5297,20 @@ static void DrawActive(void)
  {
   if(king->RAINBOWBusyCount)
   {
-   /* No fabricated zero bytes from an empty KRAM FIFO: a strip is decoded only from input that arrived, and
-    * its window is held open until it has (the K-BUS model grants RAINBOW less than the console does: the
-    * RayForce logo at Miraculum's boot needs ~3500 bytes a strip and gets ~2500 in 16 rasters).
-    * But no strip outlives the field: on the transfer start raster the KING begins the field's transfer
-    * again from REG 0x41/0x43, and a strip still waiting for input is dropped (INVALID, transparent).
-    * tank3d's slot 14 reads the FF FF FF FF past its stream, a header that declares 65533 bytes; holding it
-    * open into the next field missed that field's start raster, and the picture showed in one field of two
-    * or three.  The console (pcfxemu hwtest6/2026-12-12 21-06-51.mkv) shows its slot-13 strip in every field,
-    * re-armed or not.  The chip's own 16-raster decode deadline (HuC6271 manual, quoted in FE_game hwtest.c
-    * page 9) would drop it sooner, but it cannot be applied while K-BUS grants are slow. */
-   if(king->RAINBOWBusyCount==1 && king->RBAsyncActive && king->RAINBOWStartPending)
+   /* No fabricated zero bytes from an empty KRAM FIFO: a strip is decoded only from input that arrived.  The HuC6271
+    * gives a strip 16 rasters (HuC6271 manual, quoted in FE_game hwtest.c page 9): a strip whose input is still
+    * arriving when its window ends is INVALID (transparent) and the next block starts on time.
+    * tank3d's slot 14 reads the FF FF FF FF past its stream, a header that declares 65533 bytes; holding it open
+    * carried it into the next field, whose start raster was then missed, and the picture showed in one field of
+    * two or three.  The console (pcfxemu hwtest6/2026-12-12 21-06-51.mkv) shows its slot-13 strip in every field.
+    * Miraculum's RayForce boot logo (~3500 bytes a strip) fits the window now that its unused BG0 (mode 0) no
+    * longer holds the stream's bank (KING_FetchHoldsBank). */
+   if(king->RAINBOWBusyCount==1 && king->RBAsyncActive)
    {
     KING_RainbowAsyncCancel();
-    rainbow_dropped_at_start++;
+    rainbow_dropped_at_deadline++;
    }
-   if(king->RAINBOWBusyCount>1 || !king->RBAsyncActive)
-    king->RAINBOWBusyCount--;
+   king->RAINBOWBusyCount--;
    if(!king->RAINBOWBusyCount)
    {
     if(!king->RAINBOWBlockCount) king->RBStripBytes = 0;

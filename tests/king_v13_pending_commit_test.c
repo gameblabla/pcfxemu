@@ -41,6 +41,7 @@ int main(void)
   * writes to bank B).  `bank` is the K-BUS page, `mbank` the address bit. */
  king->MPROGControl = 1;
  king->priority = 1;
+ king->bgmode = 3;		/* BG0 256 colours: a plane in use (mode 0 fetches nothing) */
  memset(king->MPROGData, 0xff, sizeof(king->MPROGData));
  for(int i=0;i<4;i++) king->MPROGData[i]=0;
  HPhase=HPHASE_HBLANK_PART4;		/* the BG fetch starts now (KING_FETCH_LEAD before the picture) */
