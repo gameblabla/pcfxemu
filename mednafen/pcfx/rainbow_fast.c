@@ -315,10 +315,22 @@ static uint32 bits_buffered_bits;
 static uint32 bits_real_buffered_bits;
 static int32 bits_bytes_left;
 static int32 rb_starve_bytes;
+/* MPCONV's declared data length ends with a two-byte inner dummy (block_size -= 2 below). The chip
+ * decodes every byte the size field declares, though, and Return to Zork's opening FMV stores real
+ * entropy there: many of its strips end their last Huffman code inside those two bytes (one decodes
+ * column 15 with 659 bits where only 657 come before them). Mednafen decodes those strips; counting the
+ * dummy out made each one INVALID, a black bar for one video frame. So the column decoder reads them
+ * like the rest of the entropy. Only the trailing-rescale drain stays
+ * out of them: a short 11111 tail plus the dummy's zeros must not become the scale-0 opcode. */
+#define RAINBOW_INNER_DUMMY_BYTES 2
+static bool bits_fetch_dummy;        // the last FetchWidgywabbit() byte was one of the inner dummy's
+static uint32 bits_dummy_buffered;   // how many of bits_real_buffered_bits (the newest) are the dummy's
 
 static void InitBits(int32 bcount)
 {
- bits_bytes_left = bcount;
+ bits_bytes_left = bcount + RAINBOW_INNER_DUMMY_BYTES;
+ bits_fetch_dummy = false;
+ bits_dummy_buffered = 0;
  bits_buffer = 0;
  bits_buffered_bits = 0;
  bits_real_buffered_bits = 0;
@@ -331,9 +343,11 @@ static inline uint8 FetchWidgywabbit(void)
  {
   if(rb_starve_bytes < 0x7FFFFFFF)
    rb_starve_bytes++;
+  bits_fetch_dummy = false;
   return(0);
  }
 
+ bits_fetch_dummy = bits_bytes_left <= RAINBOW_INNER_DUMMY_BYTES;
  uint8 ret = KING_RB_Fetch();
  bits_bytes_left--;
 
@@ -348,16 +362,27 @@ static inline uint8 FetchWidgywabbit(void)
  return(ret);
 }
 
+/* For the trailing-rescale drain: buffer bits without reading into the inner dummy, and report
+ * whether count bits of real entropy (not the dummy's) are buffered. */
 static inline bool EnsureBitsWithinBlock(const unsigned int count)
 {
- while(bits_buffered_bits < count && bits_bytes_left > 0)
+ while(bits_buffered_bits < count && bits_bytes_left > RAINBOW_INNER_DUMMY_BYTES)
  {
   bits_buffer <<= 8;
   bits_buffer |= FetchWidgywabbit();
   bits_buffered_bits += 8;
   bits_real_buffered_bits += 8;
  }
- return bits_real_buffered_bits >= count;
+ return bits_real_buffered_bits - bits_dummy_buffered >= count;
+}
+
+static inline void DropBits(const unsigned int count)
+{
+ bits_buffered_bits -= count;
+ bits_real_buffered_bits = bits_real_buffered_bits > count
+                        ? bits_real_buffered_bits - count : 0;
+ if(bits_dummy_buffered > bits_real_buffered_bits)
+  bits_dummy_buffered = bits_real_buffered_bits;
 }
 
 enum
@@ -377,16 +402,14 @@ static inline uint32 GetBits(const unsigned int count, const unsigned int how)
   bits_buffer <<= 8;
   bits_buffer |= FetchWidgywabbit();
   bits_buffered_bits += 8;
+  if(bits_fetch_dummy)
+   bits_dummy_buffered += 8;
  }
 
  ret = (bits_buffer >> (bits_buffered_bits - count)) & ((1 << count) - 1);
 
  if(!(how & MDFNBITS_PEEK))
- {
-  bits_buffered_bits -= count;
-  bits_real_buffered_bits = bits_real_buffered_bits > count
-                         ? bits_real_buffered_bits - count : 0;
- }
+  DropBits(count);
 
  if((how & MDFNBITS_FUNNYSIGN) && count)
  {
@@ -401,9 +424,7 @@ static inline uint32 GetBits(const unsigned int count, const unsigned int how)
 // and the count pass to SkipBits must be less than or equal to the count passed to GetBits().
 static inline void SkipBits(const unsigned int count)
 {
- bits_buffered_bits -= count;
- bits_real_buffered_bits = bits_real_buffered_bits > count
-                        ? bits_real_buffered_bits - count : 0;
+ DropBits(count);
 }
 
 
@@ -424,7 +445,7 @@ static void RescaleQuantTables(uint32 scale)
 static void DrainTrailingRescales(void)
 {
  // A complete rescale can already be buffered when bits_bytes_left is zero.
- // Do not synthesize padding or fetch the inner dummy / external guard words.
+ // Do not synthesize padding or use the inner dummy / external guard words.
  while(EnsureBitsWithinBlock(9))
  {
   uint32 rawbits = (bits_buffer >> (bits_buffered_bits - 9)) & 0x1FF;

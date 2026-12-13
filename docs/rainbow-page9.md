@@ -9,7 +9,8 @@ streams sit back to back in KRAM, each padded to 16 KB.
 
 1. **A block whose entropy runs out before its 16 columns are decoded is INVALID** (HuC6271 manual: the strip is
    transparent and the layer below shows). The size field decides where the entropy ends: the chip does not decode
-   on into the next block's bytes.
+   on into the next block's bytes. The entropy ends at the declared size *including* the two-byte inner
+   dummy (`docs/rainbow-block-boundaries.md`): codes that end inside it are complete (Return to Zork, 2026-12-13).
 2. **An `FF` followed by anything but `00` inside the entropy is the next block's header, not stuffing.** The chip
    drops the block it was decoding and decodes the block that header starts, for the same 16 lines. Everything
    after it moves up one strip.

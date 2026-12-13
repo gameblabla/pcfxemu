@@ -9,6 +9,8 @@ Verifies real commercial discs boot past the BIOS and stay clear of known regres
   * Battle Heat              -- cold boot into anime intro; checks 0 16px RAINBOW strip glitches,
                                 0 RAINBOW decoder underflows, and clean ADPCM audio (KING reg 0x61
                                 32-bit write KRAM_Mode preservation).
+  * Return to Zork           -- slot1 savestate in the opening FMV; checks 0 RAINBOW strips going
+                                black (blocks whose codes end inside the inner dummy must decode).
   * AnimeFreak FX Vol. 6     -- cold boot into intro FMV + title screen; checks post-reset SCSI
                                 recovery (no END OF VOLUME loop) and live intro FMV playback.
   * Miraculum                -- cold boot to title screen.
@@ -307,6 +309,54 @@ def main():
                       'rc=%d glitches=%d underflow=%d sil=%d loud=%d' % (
                           proc.returncode, strip_glitches, underflows, sil_frames, loud_frames),
                       ok)
+
+        # 3b. Return to Zork: opening FMV strips whose last Huffman codes end inside the
+        #     block's two-byte inner dummy must decode, not go transparent (black bars).
+        if want('zork'):
+            disc = find_disc(
+                os.path.join(GAMES, 'ReturnToZork', 'Return to Zork (Japan).cue'),
+                os.path.join(GAMES, 'Return to Zork (Japan).cue'),
+                '/mnt/nfs/PCFX/ReturnToZork/Return to Zork (Japan).cue',
+            )
+            state = find_state('Return_to_Zork__Japan__slot1.mcr')
+            if not state and disc:
+                p = os.path.join(os.path.dirname(disc), 'before', 'Return_to_Zork__Japan__slot1.mcr')
+                state = p if os.path.exists(p) else None
+            if not disc or not state:
+                print('SKIP  zork (missing Return to Zork (Japan).cue or slot1 state)')
+                skipped += 1
+            else:
+                ran += 1
+                fifo = os.path.join(tmp, 'zork.y4m')
+                os.mkfifo(fifo)
+                proc = subprocess.Popen(
+                    [EMU, '--bios-dir', BIOS, '--save-dir', os.path.join(tmp, 'zork'),
+                     '--pcfx', '--state-in', state, '--frames', '700', '--y4m', fifo, disc],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                bars = frames_seen = 0
+                prev_black = None
+                with open(fifo, 'rb') as fp:
+                    hdr = fp.readline().decode('ascii')
+                    w = int([t[1:] for t in hdr.split() if t.startswith('W')][0])
+                    h = int([t[1:] for t in hdr.split() if t.startswith('H')][0])
+                    fsz = w * h
+                    while fp.readline():
+                        y = fp.read(fsz)
+                        fp.read(fsz * 2)
+                        if len(y) < fsz:
+                            break
+                        # The 256x240 picture: rows that are black across the whole width.
+                        black = [sum(y[r * w:r * w + 256]) <= 17 * 256 for r in range(240)]
+                        if prev_black is not None and sum(black) < 216:
+                            new = sum(1 for r in range(240) if black[r] and not prev_black[r])
+                            if new >= 6:
+                                bars += 1
+                        prev_black = black
+                        frames_seen += 1
+                proc.wait(timeout=600)
+                check('zork opening FMV strips',
+                      'rc=%d frames=%d black_bars=%d' % (proc.returncode, frames_seen, bars),
+                      proc.returncode == 0 and frames_seen == 700 and bars == 0)
 
         # 4. AnimeFreak FX Vol. 6: SCSI reset recovery + intro FMV playback + title screen
         if want('animefreak'):
