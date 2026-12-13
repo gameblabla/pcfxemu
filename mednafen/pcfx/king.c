@@ -4593,7 +4593,10 @@ static void DrawBG(uint32 *target, int n)
   * its offset and ORs it into latch i mod (words per cell).  Measured: FE_game hwtest4 DOT page on a console
   * (capture 2026-12-12, hw_test/DOT_test_WITH_graphics.mkv), a 256-colour BG0 with CG_0..CG_7: every dot shows its
   * index OR the index 8 dots to its right (the row's last cell takes the next KRAM row's first), luma correlation
-  * with the capture 0.86 against 0.58 for the plain picture.  Within the manual's rules this is the old behaviour. */
+  * with the capture 0.86 against 0.58 for the plain picture.  Within the manual's rules this is the old behaviour.
+ * A BAT-referenced (IND) read's offset stays inside the cell row's words (offset mod words per row): Maze2D's 4-colour
+ * BG1 text (IND CG0 + IND CG1, against the manual's single offset 0) is clean on a console (capture
+ * Screenshot_20261214_000817.png); reading offset 1 as the next row smeared every glyph row into the one below. */
  int cg_fetches = 0, cg_sub_fetches = 0;
 
  if(king->MPROGControl & 0x1)
@@ -4903,8 +4906,9 @@ static void DrawBG(uint32 *target, int n)
 		           for(int cow = 0; cow < cg_needed; cow++) cg[cow] = 0;			\
 		           for(int f = 0; f < cg_fetches; f++)	/* see cg_fetches */		\
 		           {										\
-		            const uint16 w = (cg_late[f] && prev_bat_cg) ? prev_bat_cg[cg_remap[f]]	\
-		                           : cg_base[(cgo[cg_ofbat[f]] + cg_remap[f]) & 0x1FFFF];	\
+		            const uint16 ro = cg_ofbat[f] ? (cg_remap[f] & (cg_needed - 1)) : cg_remap[f];	\
+		            const uint16 w = (cg_late[f] && prev_bat_cg) ? prev_bat_cg[ro]		\
+		                           : cg_base[(cgo[cg_ofbat[f]] + ro) & 0x1FFFF];		\
 		            cg[f & (cg_needed - 1)] |= w & cg_mask[f];					\
 		           }										\
 		           prev_bat_cg = cgptr[1];							\
@@ -4939,8 +4943,9 @@ static void DrawBG(uint32 *target, int n)
                            for(int cow = 0; cow < cg_needed; cow++) cg[cow] = 0;                        \
                            for(int f = 0; f < cg_sub_fetches; f++)	/* see cg_fetches */          \
                            {                                                                            \
-                            const uint16 w = (cg_sub_late[f] && prev_bat_cg) ? prev_bat_cg[cg_sub_remap[f]] \
-                                           : cg_sub_base[(cgo[cg_sub_ofbat[f]] + cg_sub_remap[f]) & 0x1FFFF]; \
+                            const uint16 ro = cg_sub_ofbat[f] ? (cg_sub_remap[f] & (cg_needed - 1)) : cg_sub_remap[f]; \
+                            const uint16 w = (cg_sub_late[f] && prev_bat_cg) ? prev_bat_cg[ro]          \
+                                           : cg_sub_base[(cgo[cg_sub_ofbat[f]] + ro) & 0x1FFFF];        \
                             cg[f & (cg_needed - 1)] |= w & cg_sub_mask[f];                              \
                            }                                                                            \
                            prev_bat_cg = cgptr[1];                                                      \
