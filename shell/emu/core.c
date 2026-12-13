@@ -132,22 +132,23 @@ extern uint32 v810_ram_data_n;
  *    store moves the open page: K17 'st X; ld Y' = 14.0 vs 'st X; ld X' = 8.0).  A second store waits for the first
  *    (K17 st;k nop;st 8K apart: 10.1 at k=0, 10.4 at k=2, hidden from k=4), and a read that finds a write in flight
  *    waits for it plus a 2-clk turnaround (K17 'st X; ld X' 8.0 vs 'ld X; ld X' 5.0). */
-/* Page 11 of the FE_game hardware test disc (console capture 2026-12-01 12-14-46.mkv, tests/fe_hwt_p11_test.py) times single
- * accesses in a stopwatch loop.  The console holds the bus once a line for ~23..32 clk, ~1260..1320 clk after the raster
- * counter's change, in the blank as in the display (so not KING's fetch): RAM stores, cache-off fetches, the 0xFC0 timer and
- * KING-bus reads are held; RAM loads and posted KING-bus writes are not.  The model below (PCFX_BUSHOLD_*) places that hold
- * (R = KING line position 1100, W = 29) and puts every page 11 row's position and extra clk where the console has them, but
- * it is OFF by default: with it (and without KING_IOHold, the older fit at line position 330 it should replace) the older
- * captures move: page 7 'WB cg2' -16 %, lab P2 d=21..70 -5..-12 %, page 12 'gap' torn counts +12..53 %; KRAM reads held in
- * the blank make T4 +15 % (the hblank KRAM read window's end is a cliff).  So the page 8 / lab rows KING_IOHold was fitted to
- * carry an effect that is not this hold.  PCFX_BUSHOLD_W=29 turns it on; PCFX_BUSHOLD_MASK picks what it holds:
+/* The once-a-line bus hold (docs/BUS_HOLD_MODEL.md).  FE_game hwtest page 11 (console 2026-12-01 12-14-46.mkv,
+ * tests/fe_hwt_p11_test.py) times single accesses in a stopwatch loop: the console holds the bus once a line, in the display
+ * as in the vertical blank, for ~22 clk at KING line position ~1115 (inside the horizontal blank: the picture is 0..1023 of
+ * 1365).  Read as the main-RAM DRAM refresh, timed off KING's HSYNC like KING's own KRAM refresh (C6272_2 3.2.3: 5 refreshes
+ * every horizontal blank): ~4 CAS-before-RAS rows a line, 263 x 4 >= the 1024 rows a 4 Mbit DRAM needs every 16 ms.  This is
+ * an inference from the timing, not a documented fact.  It holds RAM stores on the DRAM side, cache-off fetches, the 0xFC0
+ * timer and the data return of KING-bus reads; not RAM loads, not posted KING-bus writes (mask below).  It replaces
+ * KING_IOHold's window at position 330 (king.c, now off by default), which page 11 shows the console does not have.
+ * A loop that touches the bus every pass phase-locks to the hold: each line is j passes plus one wait of 1365 - j*P, so
+ * page 11's held counts, T1 / page 12 'gap' torn counts and T5 irq counts follow each loop's exact period to the clock.
+ * PCFX_BUSHOLD_W (22; 0 turns it off), PCFX_BUSHOLD_R (1115), PCFX_BUSHOLD_MASK:
  *   1 RAM loads  2 RAM stores (CPU)  4 RAM stores (DRAM side)  8 cache-off / refill fetches  16 KING-bus reads (before)
  *   32 KING-bus writes  64 system board reads (timer)  128 system board writes  0x100 KING-bus reads (the data's return)
- * 0x14C fits page 11 best and keeps T4.  Three more page 11 base costs, also off (each moves an older row):
+ * 0x14C fits page 11 best and keeps T4.  Base costs fitted with it (page 11), each with a knob:
  *   PCFX_TIMER_EXTRA=1   a 0xFC0 timer read costs 4 clk, not 3 (page 11 '-' 12.1, 'tmr' 21.3; lab D40 read stays 3.5)
  *   PCFX_KSWITCH_R=3     a KING-bus read right after a RAM / system board access costs 3 more (page 11 tets/ksta/vdc 29.5)
- *   PCFX_IODRAIN=4       an I/O read waits until the posted I/O writes have drained, its own issue included (page 11 wsk
- *                        37.6; page 15's reads after palette writes) -- breaks lab P2 d=56/70 and P6's CD field counts */
+ *   PCFX_IODRAIN         an I/O read waits until the posted I/O writes have drained (default 3) */
 extern v810_timestamp_t KING_LineZeroTS;
 static int BusHoldR = -1, BusHoldW = 0, BusHoldClose = 1, BusHoldMask = 0x14C;
 static int IODrain = 0, TimerExtra = 0, KingSwitchR = 0, BusLastKING = 0;
@@ -156,22 +157,19 @@ static int IODrain = 0, TimerExtra = 0, KingSwitchR = 0, BusLastKING = 0;
  * 22-01-42.mkv): 'in.h 0x300; d nops; in.h 0x300' tears and takes clk a pair exactly as this emulator did with d+1 nops, for
  * every d 0..10 (d=2: 33.30 clk, 0 torn; d=7: 38.46 clk, 115 torn / emulator d=8: 38.46, 116): one clk more between the two
  * samples and one more a pass, so it is the first read's (~19 clk after the last one), not the second's (3..13 clk).
- * Off by default (PCFX_KREAD_FIRST=1 turns it on): alone it puts the hwtest page 7 RR rows 4% over; it belongs with the bus
- * hold (PCFX_IOHOLD_B=0 PCFX_BUSHOLD_W=22 PCFX_BUSHOLD_R=1115 PCFX_TIMER_EXTRA=1 PCFX_KSWITCH_R=3), which with it fits hwtest6's
- * TORN table (clk/pair within 0.34 clk over d=0..10) and cuts fe_hwt_p11 from 49 failing rows to 18 and fe_lab from 9 to 4,
- * but has not been run on the official games. */
+ * PCFX_KREAD_FIRST=0 turns it off.  With the bus hold it fits hwtest6's TORN table (clk/pair within 0.35 clk over d=0..10). */
 static int KReadFirst = -1, KReadIdle = 16, KReadPend = 0;
 static v810_timestamp_t KBusLastEnd = -0x20000000;
 static v810_timestamp_t RAM_LastTS;	/* the last DRAM cycle, to see whether a hold (refresh) came between */
 static void BusHoldInit(void)
 {
- const char *e = getenv("PCFX_BUSHOLD_R"); BusHoldR = (e && *e) ? atoi(e) : 1100;
- e = getenv("PCFX_BUSHOLD_W"); BusHoldW = (e && *e) ? atoi(e) : 0;
+ const char *e = getenv("PCFX_BUSHOLD_R"); BusHoldR = (e && *e) ? atoi(e) : 1115;
+ e = getenv("PCFX_BUSHOLD_W"); BusHoldW = (e && *e) ? atoi(e) : 22;
  e = getenv("PCFX_BUSHOLD_MASK"); BusHoldMask = (e && *e) ? (int)strtol(e, NULL, 0) : 0x14C;
  e = getenv("PCFX_BUSHOLD_CLOSE"); BusHoldClose = (e && *e) ? atoi(e) : 1;
  e = getenv("PCFX_IODRAIN"); IODrain = (e && *e) ? atoi(e) : 3;	/* an I/O read waits for the queued writes, then 2 clk: FE_game hwtest3 (2026-12-08) */
- e = getenv("PCFX_TIMER_EXTRA"); TimerExtra = (e && *e) ? atoi(e) : 0;
- e = getenv("PCFX_KSWITCH_R"); KingSwitchR = (e && *e) ? atoi(e) : 0;
+ e = getenv("PCFX_TIMER_EXTRA"); TimerExtra = (e && *e) ? atoi(e) : 1;
+ e = getenv("PCFX_KSWITCH_R"); KingSwitchR = (e && *e) ? atoi(e) : 3;
 }
 /* `ts` moved past the hold if a bus cycle starting then would fall in it; *start = when the last hold began */
 static inline v810_timestamp_t PCFX_BusHoldAt(v810_timestamp_t ts, v810_timestamp_t *start)
@@ -186,15 +184,21 @@ static inline v810_timestamp_t PCFX_BusHoldAt(v810_timestamp_t ts, v810_timestam
 #define KPOSTHOLD	{ if(BusHoldW > 0 && (BusHoldMask & 0x100)) (*timestamp) = PCFX_BusHoldAt(*timestamp, NULL); }
 #define KBUSA(A)	((A) >= 0x300 && (A) <= 0x6FF)
 #define KBUS_R		{ if(!BusLastKING) (*timestamp) += KingSwitchR; BusLastKING = 1; \
-		  if(KReadFirst < 0) { const char *e_ = getenv("PCFX_KREAD_FIRST"); KReadFirst = (e_ && *e_) ? atoi(e_) : 0; \
+		  if(KReadFirst < 0) { const char *e_ = getenv("PCFX_KREAD_FIRST"); KReadFirst = (e_ && *e_) ? atoi(e_) : 1; \
 		   e_ = getenv("PCFX_KREAD_IDLE"); if(e_ && *e_) KReadIdle = atoi(e_); } \
 		  KReadPend = ((*timestamp) - KBusLastEnd >= KReadIdle) ? KReadFirst : 0; }
 #define KBUS_RDONE	{ KBusLastEnd = (*timestamp); (*timestamp) += KReadPend; KReadPend = 0; }
 #define KBUS_W		{ BusLastKING = 1; KBusLastEnd = (*timestamp); }
 #define OBUS		{ BusLastKING = 0; }
-#define BUSHOLD_R	{ v810_bus_data = 2; KT_SIDE(flags, KT_F_PORT) BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 16 : 64) \
+/* The board's write buffer sits in front of the whole bus: an I/O cycle (KING bus or system board) waits until the posted DRAM
+ * writes have finished, then IOWQ - 1 clk (PCFX_IO_WQ, 0: off).  Hwtest page 11 'tsel' (stopwatch, st.h, out.h 0x300):
+ * 13.0 -> 14.2 clk a pass (console 14.2); 'wsk' 35.0 -> 36.3 (37.6).  See docs/BUS_HOLD_MODEL.md. */
+static int IOWQ = -99;
+#define IO_WQWAIT	{ if(IOWQ == -99) { const char *e_ = getenv("PCFX_IO_WQ"); IOWQ = (e_ && *e_) ? atoi(e_) : 1; } \
+		  if(IOWQ > 0 && (*timestamp) < RAM_WrDone) (*timestamp) = RAM_WrDone + (IOWQ - 1); }
+#define BUSHOLD_R	{ IO_WQWAIT v810_bus_data = 2; KT_SIDE(flags, KT_F_PORT) BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 16 : 64) \
 		  if(IODrain) { const uint32 dw_ = KING_IOBusDrain((*timestamp) - (IODrain - 1)); (*timestamp) += dw_; KT_SIDE(flags, KT_F_DRAIN) KT_SIDE(drainw, dw_) } }
-#define BUSHOLD_W	{ v810_bus_data = 2; KT_SIDE(flags, KT_F_PORT) BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 32 : 128) }
+#define BUSHOLD_W	{ IO_WQWAIT v810_bus_data = 2; KT_SIDE(flags, KT_F_PORT) BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 32 : 128) }
 /* a DRAM cycle: held like any bus cycle, and a hold since the last DRAM cycle closed the open page */
 #define RAMHOLD	\
 {					\

@@ -3429,15 +3429,15 @@ static v810_timestamp_t KING_KRAMSlotDrainDeadline(v810_timestamp_t accepted,
  * is not a fixed per-line window.
  * Hwtest page 11 (console 2026-12-01 12-14-46.mkv, tests/fe_hwt_p11_test.py) shows no hold here: the console's is at line
  * position ~1100, on the CPU's bus (RAM stores, cache-off fetches, the timer, KING-bus reads; not RAM loads, not posted
- * writes).  That one is modelled in shell/emu/core.c (PCFX_BUSHOLD_*), off by default: turning it on and this one off moves
- * the older rows this one was fitted to (page 7 'WB cg2', lab P2), so what this window stands for is still open. */
+ * writes).  That one is modelled in shell/emu/core.c (PCFX_BUSHOLD_*) and is the default since 2026-12-13; this window is
+ * off by default (PCFX_IOHOLD_B=28 brings it back).  docs/BUS_HOLD_MODEL.md has the comparison. */
 static int IOHoldA = -1, IOHoldB = 0;
 static v810_timestamp_t KING_IOHold(const v810_timestamp_t timestamp, v810_timestamp_t start)
 {
  if(IOHoldA < 0)
  {
   const char *e = getenv("PCFX_IOHOLD_A"); IOHoldA = (e && *e) ? atoi(e) : 330;
-  e = getenv("PCFX_IOHOLD_B"); IOHoldB = (e && *e) ? atoi(e) : 28;
+  e = getenv("PCFX_IOHOLD_B"); IOHoldB = (e && *e) ? atoi(e) : 0;	/* off: replaced by core.c's bus hold */
  }
  if(IOHoldB <= 0) return start;
  KING_Update(timestamp);
