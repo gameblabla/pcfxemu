@@ -377,7 +377,8 @@ def main():
 
         # 3c. Angelique Special: the throne-room scene loads palette entries 0x108..0x10F mid-picture
         #     (line ~92) over HuC6270 pixels; the console shows no palette-write dots there, so the
-        #     picture must match a run with PCFX_PALETTE_DOTS=0 frame for frame.
+        #     picture must match a run with PCFX_PALETTE_DOTS=0 frame for frame.  The writes land within a few clk of line 93's
+        #     horizontal blank (no dot there either), so both kinds count as the scene's mid-picture writes ([PALDOT], [PALHBL]).
         if want('angelique'):
             disc = find_disc(
                 os.path.join(GAMES, 'AngeliqueSpecial', 'Angelique Special (Japan).cue'),
@@ -406,7 +407,8 @@ def main():
                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, timeout=600)
                     with open(csv) as fp:
                         hashes = [line.rsplit(',', 1)[-1] for line in fp.read().splitlines()[1:]]
-                    runs[tag] = (proc.returncode, hashes, proc.stderr.decode('latin-1').count('[PALDOT]'))
+                    err = proc.stderr.decode('latin-1')
+                    runs[tag] = (proc.returncode, hashes, err.count('[PALDOT]') + err.count('[PALHBL]'))
                 writes = runs['on'][2]
                 same = runs['on'][1] == runs['off'][1] and len(runs['on'][1]) == 60
                 check('angelique no VDC palette dots',

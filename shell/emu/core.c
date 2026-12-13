@@ -123,6 +123,7 @@ static bool PCFX_PIOTrap(uint32 trap_id);
 static uint32 RAM_LPA;		// Last page access (instruction fetch, loads and stores share the one open page)
 static v810_timestamp_t RAM_WrDone;	// when the posted DRAM write in flight completes
 extern int v810_ifetch_flag, v810_bus_data, v810_fit_rom_wait;
+extern uint32 v810_ram_data_n;
 /* DRAM timing, measured on a real console (DIAG12 K16/K17, 2026-11-13, StarSoldier3D hwtests/16..19.png):
  *  - page = 2 KB (loads 256 B..1 KB apart: no cost, 2 KB and more: +6.1 clk per pair = two page changes),
  *  - a page change costs 3 clk (K17 load pairs 3.05, K16 refill after a load from another page 3.05, cache-off fetch 2.85),
@@ -493,7 +494,7 @@ static void FitDrainInit(void)
   if(!v810_ifetch_flag && (*timestamp) < RAM_WrDone)	\
   { KT_SIDE(turn, RAM_WrDone + RAM_TURN_CLK - (*timestamp)) (*timestamp) = RAM_WrDone + RAM_TURN_CLK; } \
   RAMHOLD				\
-  if(!v810_ifetch_flag) { BusLastKING = 0; v810_bus_data = 1; if(FitLdDrain < 0) FitDrainInit(); \
+  if(!v810_ifetch_flag) { BusLastKING = 0; v810_bus_data = 1; v810_ram_data_n++; if(FitLdDrain < 0) FitDrainInit(); \
    if(FitLdDrain) { const uint32 dr_ = KING_IOBusDrain(*timestamp); if(dr_) { (*timestamp) += dr_ + FitLdDrain - 1; KT_SIDE(ldw, dr_ + FitLdDrain - 1) } } \
    else if(FitLdWin >= 0 && (int32)((*timestamp) - KING_IOWriteIssued) <= FitLdWin) { const int32 dr_ = (int32)KING_IOBusDrain(*timestamp) + FitLdAdj; \
     if(dr_ > 0) { (*timestamp) += (uint32)dr_; KT_SIDE(ldw, dr_) } } } \
@@ -537,6 +538,7 @@ static inline void RAM_Store(v810_timestamp_t *timestamp, uint32 A)
  }
  BusLastKING = 0;
  v810_bus_data = 1;
+ v810_ram_data_n++;
  RAM_WrPrev = RAM_WrDone;
  RAM_WrDone = ws + RAM_WRITE_CLK;
  if((A & RAM_PageNOTMask) != RAM_LPA)

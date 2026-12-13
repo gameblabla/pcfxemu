@@ -910,7 +910,13 @@
             ADDCLOCK(9);
 
             //Return from Trap/Interupt
-            if(!(S_REG[PSW] & PSW_NP)) { if((v810_irq_bits & 1) && (S_REG[CHCW] & 0x2)) ADDCLOCK(v810_fit_irq_post); v810_irq_bits >>= 1; }
+            /* an interrupt's RETI, cache on, pays irq_post if the handler loaded or stored main RAM (see v810_fit_irq_post) */
+            if(!(S_REG[PSW] & PSW_NP))
+            {
+             if((v810_irq_bits & 1) && (S_REG[CHCW] & 0x2) && v810_ram_data_n != v810_irq_ram_mark[0]) ADDCLOCK(v810_fit_irq_post);
+             v810_irq_bits >>= 1;
+             memmove(v810_irq_ram_mark, v810_irq_ram_mark + 1, 31 * sizeof(uint32));
+            }
             if(S_REG[PSW] & PSW_NP) { // Read the FE Reg
                 RB_SETPC(S_REG[FEPC] & 0xFFFFFFFE);
                 S_REG[PSW] = S_REG[FEPSW];
@@ -1140,11 +1146,12 @@
 
 	 /* FE_game hwtest6 page 2 (console 2026-12-12): line-timer IRQ costs 39.6 clk warm (@0/@4/@8/@12/@16, entry 1.01 ticks),
 	  * 436.4 clk cold (entry 5.12 ticks), 72.7 clk cache off (entry 3.03 ticks).  The entry latency applies both with cache
-	  * on and off, and RETI carries no extra post-interrupt penalty (v810_fit_irq_post = 0). */
+	  * on and off.  RETI's post-interrupt penalty applies only to a handler that touched RAM (v810_fit_irq_post): this one does not. */
 	 timestamp_rl += V810_IRQ_ENTRY_CACHED;
 	 if(!(S_REG[CHCW] & 0x2)) v810_unc_word = ~0u;
 	 { extern uint32 KING_IRQEntryWait(int32); timestamp_rl += KING_IRQEntryWait(timestamp_rl); }	/* behind queued KRAM writes (king.c) */
 	 v810_irq_bits = (v810_irq_bits << 1) | 1;
+	 memmove(v810_irq_ram_mark + 1, v810_irq_ram_mark, 31 * sizeof(uint32)); v810_irq_ram_mark[0] = v810_ram_data_n;
 
 	 V810_SetPC(0xFFFFFE00 | (iNum << 4));
 

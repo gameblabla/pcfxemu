@@ -339,10 +339,19 @@ static const uint8 op_writes_flags[256] = {
 int v810_ifetch_flag = 0;                 /* 1 while the access in flight is an instruction fetch (read by core.c) */
 /* Fit knobs: PCFXEMU_FIT_<NAME>=n overrides one constant at reset (for fitting the model to a console's numbers; FE_game
  * docs/PCFX-HWTEST3.md has the harness).  The defaults are the fitted values. */
-int v810_fit_refill = 6, v810_fit_unc_seq = 0, v810_fit_unc_data = 1, v810_fit_unc_io = 6, v810_fit_unc_branch = 0, v810_fit_irq_pre = 14,
-    v810_fit_irq_post = 0, v810_fit_rom_wait = 2;
+/* unc_io: cache off, the word fetched right after an I/O access waits 1 clk more (the fetch itself, FILLWORD + 2, is paid by the
+ *   prefetch queue model since 41ae47b; the old 6 was the whole uncached refetch and counted it twice): FE_game hwtest6 page 2
+ *   'off@0' 72.0 clk an interrupt (console 72.7; 87.0 with 6), DIAG12 K19 I$off 215 (console 195; 252 with 6).
+ * irq_post: RETI from an interrupt whose handler loaded or stored main RAM, cache on (v810_ram_data_n, op_RETI).  The three
+ *   console sets agree only with that condition: hwtest6 page 2's handler (I/O only, no RAM) 39.6 clk warm / 436.4 cold, which
+ *   any unconditional penalty overshoots (41ae47b set it to 0 for that); DIAG12 K19 (stack pushes + a RAM counter) 153 / 433,
+ *   -22 % / -9 % without it; the KRAM lab's P3 interrupt rows (the same kind of handler) likewise. */
+int v810_fit_refill = 6, v810_fit_unc_seq = 0, v810_fit_unc_data = 1, v810_fit_unc_io = 1, v810_fit_unc_branch = 0, v810_fit_irq_pre = 14,
+    v810_fit_irq_post = 36, v810_fit_rom_wait = 2;
 int v810_fit_fill_lat = 11, v810_fit_fill_word = 1, v810_fit_fill_ahead = 0, v810_fit_fill_bre = 0, v810_fit_fill_ad = 0;   /* I-cache bursts, see V810_IFill */
 int v810_fit_div_short = 1;               /* DIV / DIVU of a 16-bit dividend in 12 clk (v810_oploop.inc op_DIV); 0: only a zero dividend */
+uint32 v810_ram_data_n = 0;               /* main-RAM loads + stores so far (core.c counts them): did a handler touch RAM (op_RETI) */
+static uint32 v810_irq_ram_mark[32];      /* v810_ram_data_n when each open EIPC entry was taken, newest first (as v810_irq_bits) */
 int v810_bus_data = 0;                    /* the last bus cycle: 0 a fetch, 1 a RAM load or store, 2 an I/O access (core.c sets it) */
 static uint32 v810_irq_bits = 0;          /* a bit per open EIPC entry, newest lowest: 1 an interrupt (its RETI pays irq_post), 0 an exception */
 static void v810_fit_init(void)
@@ -1574,6 +1583,7 @@ void V810_Exception(uint32 handler, uint16 eCode)
      S_REG[EIPC] = V810_GetPC();
      S_REG[EIPSW] = S_REG[PSW];
      v810_irq_bits <<= 1;
+     memmove(v810_irq_ram_mark + 1, v810_irq_ram_mark, 31 * sizeof(uint32));
      S_REG[ECR] = (S_REG[ECR] & 0xFFFF0000) | eCode;
      S_REG[PSW] |= PSW_EP;
      S_REG[PSW] |= PSW_ID;

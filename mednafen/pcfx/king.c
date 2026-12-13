@@ -1472,12 +1472,17 @@ void KING_VCEPaletteWriteAt(const v810_timestamp_t timestamp, v810_timestamp_t l
 {
  if(vce_dots_on < 0) { const char *e = getenv("PCFX_PALETTE_DOTS"); vce_dots_on = !(e && *e == '0'); }
  if(!vce_dots_on || (fx_vce.AR != 0x02)) return;
+ static int lg = -1; if(lg < 0) { const char *e = getenv("PCFX_PALETTE_DOTS_LOG"); lg = e && *e == '1'; }
  KING_Update(timestamp);
- if(HPhase != HPHASE_ACTIVE || fx_vce.in_hblank || fx_vce.raster_counter < 22 || fx_vce.raster_counter >= 262) return;
+ if(HPhase != HPHASE_ACTIVE || fx_vce.in_hblank || fx_vce.raster_counter < 22 || fx_vce.raster_counter >= 262)
+ {
+  /* a picture line's write in its horizontal blank: no dot (logged so that a test can tell it from no write at all) */
+  if(lg && fx_vce.raster_counter >= 22 && fx_vce.raster_counter < 262) fprintf(stderr, "[PALHBL] line %u entry %03x value %04x\n", (unsigned)fx_vce.raster_counter - 22u, (unsigned)fx_vce.palette_rw_offset, (unsigned)V);
+  return;
+ }
  const uint32 p = KING_LinePos() + (uint32)(lands > timestamp ? lands - timestamp : 0);
  if(p >= 1024u || vce_ndots >= VCE_MAX_DOTS) return;
- { static int lg = -1; if(lg < 0) { const char *e = getenv("PCFX_PALETTE_DOTS_LOG"); lg = e && *e == '1'; }
-   if(lg) fprintf(stderr, "[PALDOT] line %u x %u entry %03x value %04x pm %04x ble %04x co0 %04x ccr %04x\n", (unsigned)fx_vce.raster_counter - 22u, (unsigned)(p / (fx_vce.dot_clock ? 3u : 4u)), (unsigned)fx_vce.palette_rw_offset, (unsigned)V, fx_vce.picture_mode, fx_vce.BLE, fx_vce.coefficients[0], fx_vce.CCR); }
+ { if(lg) fprintf(stderr, "[PALDOT] line %u x %u entry %03x value %04x pm %04x ble %04x co0 %04x ccr %04x\n", (unsigned)fx_vce.raster_counter - 22u, (unsigned)(p / (fx_vce.dot_clock ? 3u : 4u)), (unsigned)fx_vce.palette_rw_offset, (unsigned)V, fx_vce.picture_mode, fx_vce.BLE, fx_vce.coefficients[0], fx_vce.CCR); }
  vce_dots[vce_ndots].x = (uint16)(p / (fx_vce.dot_clock ? 3u : 4u));
  vce_dots[vce_ndots].yuv = ((uint32)((V >> 8) & 0xFF) << 16) | ((uint32)(V & 0xF0) << 8) | ((uint32)(V & 0x0F) << 4);
  vce_ndots++;
