@@ -11,6 +11,8 @@ Verifies real commercial discs boot past the BIOS and stay clear of known regres
                                 32-bit write KRAM_Mode preservation).
   * Return to Zork           -- slot1 savestate in the opening FMV; checks 0 RAINBOW strips going
                                 black (blocks whose codes end inside the inner dummy must decode).
+  * Angelique Special        -- slot2 savestate in the throne room; checks the mid-picture palette
+                                load over HuC6270 pixels draws no palette-write dots (console shows none).
   * AnimeFreak FX Vol. 6     -- cold boot into intro FMV + title screen; checks post-reset SCSI
                                 recovery (no END OF VOLUME loop) and live intro FMV playback.
   * Miraculum                -- cold boot to title screen.
@@ -357,6 +359,44 @@ def main():
                 check('zork opening FMV strips',
                       'rc=%d frames=%d black_bars=%d' % (proc.returncode, frames_seen, bars),
                       proc.returncode == 0 and frames_seen == 700 and bars == 0)
+
+        # 3c. Angelique Special: the throne-room scene loads palette entries 0x108..0x10F mid-picture
+        #     (line ~92) over HuC6270 pixels; the console shows no palette-write dots there, so the
+        #     picture must match a run with PCFX_PALETTE_DOTS=0 frame for frame.
+        if want('angelique'):
+            disc = find_disc(
+                os.path.join(GAMES, 'AngeliqueSpecial', 'Angelique Special (Japan).cue'),
+                os.path.join(GAMES, 'Angelique Special (Japan).cue'),
+                '/mnt/nfs/PCFX/AngeliqueSpecial/Angelique Special (Japan).cue',
+            )
+            state = find_state('Angelique_Special__Japan__slot2.mcr')
+            if not state:
+                p = os.path.join(ROOT, 'angelique_special_line_glitch_brief', 'Angelique_Special__Japan__slot2.mcr')
+                state = p if os.path.exists(p) else None
+            if not disc or not state:
+                print('SKIP  angelique (missing Angelique Special (Japan).cue or slot2 state)')
+                skipped += 1
+            else:
+                ran += 1
+                runs = {}
+                for tag, dots in (('on', None), ('off', '0')):
+                    env = dict(os.environ, PCFX_PALETTE_DOTS_LOG='1')
+                    env.pop('PCFX_PALETTE_DOTS', None)
+                    if dots is not None:
+                        env['PCFX_PALETTE_DOTS'] = dots
+                    csv = os.path.join(tmp, 'angelique_%s.csv' % tag)
+                    proc = subprocess.run(
+                        [EMU, '--bios-dir', BIOS, '--save-dir', os.path.join(tmp, 'angelique'),
+                         '--pcfx', '--state-in', state, '--frames', '60', '--frame-csv', csv, disc],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env, timeout=600)
+                    with open(csv) as fp:
+                        hashes = [line.rsplit(',', 1)[-1] for line in fp.read().splitlines()[1:]]
+                    runs[tag] = (proc.returncode, hashes, proc.stderr.decode('latin-1').count('[PALDOT]'))
+                writes = runs['on'][2]
+                same = runs['on'][1] == runs['off'][1] and len(runs['on'][1]) == 60
+                check('angelique no VDC palette dots',
+                      'rc=%d/%d mid-picture_writes=%d same_as_dots_off=%s' % (runs['on'][0], runs['off'][0], writes, same),
+                      runs['on'][0] == 0 and runs['off'][0] == 0 and writes >= 8 and same)
 
         # 4. AnimeFreak FX Vol. 6: SCSI reset recovery + intro FMV playback + title screen
         if want('animefreak'):

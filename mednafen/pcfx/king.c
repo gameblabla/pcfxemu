@@ -5939,8 +5939,11 @@ static void MixLayers(void)
     /* Palette writes during this line's picture (KING_VCEPaletteWriteAt). The written colour stands in for a palette LOOKUP, so a dot shows only
      * where a layer's pixel (KING BG, VDC, RAINBOW) is output at that x. The hindmost colour (palette[0], latched once per line, or black with
      * every HuC6261 layer off) is no per-dot lookup: no dot over it. Programs load palettes behind a blanked screen (FE_game's title -> file
-     * menu -> loading cuts, layers hidden, 0x112.. ramp written mid-picture), and console captures of those cuts are clean black. The dot then
-     * goes through the front cellophane as the pixel it replaces would (a fade to black hides it too). */
+     * menu -> loading cuts, layers hidden, 0x112.. ramp written mid-picture), and console captures of those cuts are clean black. Nor does a
+     * dot show where a HuC6270 (VDC) pixel is in front: every console dot so far was over KING BG (hwtest2 page 3's BG0 floor, FE_game's map),
+     * and Angelique Special's throne-room scene, which loads entries 0x108..0x10F on line ~92 after a 3842-word KRAM upload (too long to end in
+     * the vertical blank even at the console's fastest out.w), shows none on the console over its all-VDC picture, where the emulator drew a
+     * row of 8 dots. The dot then goes through the front cellophane as the pixel it replaces would (a fade to black hides it too). */
     for(unsigned d = 0; d < vce_ndots; d++)
     {
      const unsigned dx = vce_dots[d].x;
@@ -5965,8 +5968,14 @@ static void MixLayers(void)
      {
       const uint32 prio_vdc = priority_remap[vdc_pix >> 28], prio_bg = priority_remap[king_bg >> 28], prio_rb = priority_remap[king_rb >> 28];
       const uint8 *const pm = VCEPrioMap[prio_vdc][prio_bg][prio_rb];
-      if(!((pm[0] != 3 && vdc_pix) || (pm[1] != 3 && king_bg) || (pm[2] != 3 && king_rb)))
+      int front = -1, front_slot = -1;	/* the layer the mixer puts in front at this x (the highest of pixel[0..2]) */
+      if(pm[0] != 3 && vdc_pix && (int)pm[0] > front_slot) { front = 0; front_slot = pm[0]; }
+      if(pm[1] != 3 && king_bg && (int)pm[1] > front_slot) { front = 1; front_slot = pm[1]; }
+      if(pm[2] != 3 && king_rb && (int)pm[2] > front_slot) { front = 2; front_slot = pm[2]; }
+      if(front < 0)
        continue;	/* the hindmost colour here: nothing looked up */
+      if(front == 0)
+       continue;	/* a HuC6270 pixel in front: no dot (Angelique Special, console) */
      }
      {
       uint32 dot = vce_dots[d].yuv;
