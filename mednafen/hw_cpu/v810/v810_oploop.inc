@@ -66,12 +66,12 @@
                                    v810_wready_reg[0] = v810_wreg;								\
                                    v810_wready_ts[0] = timestamp_rl + ((o_ == 0x30 || o_ == 0x31 || o_ == 0x33) ? 4 : 3);	\
                                   }												\
-                                  v810_wreg = -1; }
+                                  KT_WREG_REC(v810_wreg) v810_wreg = -1; }
     /* a load's address generation waits for its base register */
     #define V810_AGEN_WAIT(b)   { int32 aw_ = 0;										\
                                   if(v810_wready_reg[0] == (int)(b)) aw_ = (int32)(v810_wready_ts[0] - timestamp);		\
                                   else if(v810_wready_reg[1] == (int)(b)) aw_ = (int32)(v810_wready_ts[1] - timestamp);	\
-                                  if(aw_ > 0) ADDCLOCK(aw_); }
+                                  KT_AGEN_REC(aw_ > 0 ? aw_ : 0, (b)) if(aw_ > 0) ADDCLOCK(aw_); }
 
     #define CHECK_HALTED();	{ if(Halted && timestamp < next_event_ts) { timestamp = next_event_ts; } }
 

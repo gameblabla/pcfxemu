@@ -39,7 +39,8 @@ typedef struct
 
 extern int v810kt_on;                 /* tracing the current field */
 extern v810kt_side_t v810kt_side;     /* the access in flight */
-extern uint32_t v810kt_ic, v810kt_unc, v810kt_flag, v810kt_bt2;   /* the instruction in flight: fetch / stall clk */
+extern uint32_t v810kt_ic, v810kt_unc, v810kt_flag, v810kt_bt2, v810kt_agen;   /* the instruction in flight: fetch / stall clk */
+extern int v810kt_areg, v810kt_wreg;   /* the instruction in flight: base register its load-address check read (-1 none), register it wrote (-1 none) */
 
 void v810kt_instr(uint32_t pc, int32_t ts, int cache_on);
 void v810kt_rebase(int32_t delta);    /* core.c: the timestamps were moved back by delta at the field's end */
@@ -54,9 +55,14 @@ void KING_KTState(int32_t ts, int32_t rel[4], int32_t par[4]);   /* rel: prev-un
 void PCFX_KTParams(int32_t par[4]);                              /* IODrain, LdWin, LdAdj, LdDrain */
 void V810_KTParams(int32_t par[8]);                              /* refill, unc seq/data/io/branch, irq pre/post, rom wait */
 
+/* load-address wait (v810_oploop.inc V810_AGEN_WAIT): clk added and the base register it read; the register a writer wrote (FLAG_TRACK) */
+#define KT_AGEN_REC(clk, reg) { v810kt_agen += (uint32_t)(clk); v810kt_areg = (reg); }
+#define KT_WREG_REC(reg) { v810kt_wreg = (reg); }
 #define KT_SIDE(field, v) { if(v810kt_on) v810kt_side.field += (uint32_t)(v); }
 #define KT_SIDE_SET(field, v) { if(v810kt_on) v810kt_side.field = (uint32_t)(v); }
 #else
+#define KT_AGEN_REC(clk, reg) {}
+#define KT_WREG_REC(reg) {}
 #define KT_SIDE(field, v) {}
 #define KT_SIDE_SET(field, v) {}
 #endif

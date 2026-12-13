@@ -451,7 +451,12 @@ static inline uint32 V810_RDCACHE(v810_timestamp_t *timestamp, uint32 addr)
   v810_prof_cache(V810_PROF_HIT, addr);
 #endif
   if(MDFN_UNLIKELY(v810_ic_arrive[CI][SBI] > *timestamp))
+  {
+#ifdef V810_PROFILE
+   v810kt_ic += (uint32)(v810_ic_arrive[CI][SBI] - *timestamp);   /* a hit on a word still arriving: fetch clk (the trace's fetch column) */
+#endif
    *timestamp = v810_ic_arrive[CI][SBI];
+  }
  }
  else
  {

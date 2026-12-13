@@ -12,15 +12,16 @@
 /* ---- file format (little-endian; tools/v810sim/v810sim.c reads it) ----
  * header: "V8KT", u32 version, u32 header bytes, then the fields of kt_hdr_t below.
  * records, each starting with its type byte:
- *   1 instruction (16 bytes): type, op (the emulator's opcode index: o6 << 1 | bit, 0xFF the interrupt entry), nmem (memory
- *     records that follow), fl (bit 0: cache on), u32 pc, u32 cycles charged, u8 refill clk, u8 cache-off fetch clk,
- *     u8 flag-stall clk, u8 4n+2 branch-target clk
+ *   1 instruction (24 bytes, v2): type, op (the emulator's opcode index: o6 << 1 | bit, 0xFF the interrupt entry), nmem (memory
+ *     records that follow), fl (bit 0: cache on), u32 pc, u32 cycles charged, u16 fetch clk (cache miss / hit wait), u16 cache-off
+ *     fetch clk, u16 flag-stall clk, u16 4n+2 branch-target clk, u16 load-address wait clk, i8 base register that wait read
+ *     (-1 none), i8 register the instruction wrote (-1 none)
  *   2 memory access (28 bytes): type, kind (KT_* | KT_F_*), size, 0, u32 address, u16 clk from the instruction's start,
  *     u16 cost (the CPU's clock across the access), u16 wait, u16 start, u16 len, u16 drain, u8 hold, u8 drainw, u8 ldw,
  *     u8 turn, u8 stq, u8 pen  (v810kt_side_t); kind 7 (KT_CACHEOP) is a CHCW cache clear instead: size 1, address = first entry,
  *     len = entries
  *   3 field end (8 bytes): type, 0, 0, 0, u32 field number */
-#define KT_VERSION 1
+#define KT_VERSION 2
 typedef struct
 {
 	char magic[4]; uint32_t version, hdr_bytes;
@@ -35,14 +36,15 @@ typedef struct
 } kt_hdr_t;
 
 #pragma pack(push, 1)
-typedef struct { uint8_t type, op, nmem, fl; uint32_t pc, cyc; uint8_t ic, unc, flag, bt2; } kt_ins_t;
+typedef struct { uint8_t type, op, nmem, fl; uint32_t pc, cyc; uint16_t ic, unc, flag, bt2, agen; int8_t areg, wreg; } kt_ins_t;
 typedef struct { uint8_t type, kind, size, z; uint32_t addr; uint16_t off, cost, wait, start, len, drain; uint8_t hold, drainw, ldw, turn, stq, pen; } kt_mem_t;
 typedef struct { uint8_t type, z[3]; uint32_t field; } kt_fld_t;
 #pragma pack(pop)
 
 int v810kt_on;
 v810kt_side_t v810kt_side;
-uint32_t v810kt_ic, v810kt_unc, v810kt_flag, v810kt_bt2;
+uint32_t v810kt_ic, v810kt_unc, v810kt_flag, v810kt_bt2, v810kt_agen;
+int v810kt_areg = -1, v810kt_wreg = -1;
 
 static FILE *kt_f;
 static int kt_init, kt_want, kt_hdr_done, kt_have;
@@ -92,6 +94,7 @@ static void kt_close(void)
 
 static inline uint16_t c16(uint32_t v) { return v > 0xFFFF ? 0xFFFF : (uint16_t)v; }
 static inline uint8_t c8(uint32_t v) { return v > 0xFF ? 0xFF : (uint8_t)v; }
+static inline int8_t cr(int v) { return (int8_t)(v < -1 || v > 127 ? -1 : v); }
 
 void v810kt_instr(uint32_t pc, int32_t ts, int cache_on)
 {
@@ -102,12 +105,14 @@ void v810kt_instr(uint32_t pc, int32_t ts, int cache_on)
 		kt_ins_t r;
 		r.type = 1; r.op = (uint8_t)v810p_prev_op; r.nmem = (uint8_t)kt_nmem; r.fl = (uint8_t)(kt_cache ? 1 : 0);
 		r.pc = kt_pc; r.cyc = (uint32_t)(ts - kt_ts);
-		r.ic = c8(v810kt_ic); r.unc = c8(v810kt_unc); r.flag = c8(v810kt_flag); r.bt2 = c8(v810kt_bt2);
+		r.ic = c16(v810kt_ic); r.unc = c16(v810kt_unc); r.flag = c16(v810kt_flag); r.bt2 = c16(v810kt_bt2);
+		r.agen = c16(v810kt_agen); r.areg = cr(v810kt_areg); r.wreg = cr(v810kt_wreg);
 		fwrite(&r, sizeof(r), 1, kt_f);
 		if(kt_nmem) fwrite(kt_mem, sizeof(kt_mem_t), kt_nmem, kt_f);
 		kt_ninsn++; kt_nmem_total += kt_nmem;
 	}
-	v810kt_ic = v810kt_unc = v810kt_flag = v810kt_bt2 = 0;
+	v810kt_ic = v810kt_unc = v810kt_flag = v810kt_bt2 = v810kt_agen = 0;
+	v810kt_areg = v810kt_wreg = -1;
 	kt_nmem = 0;
 	kt_pc = pc; kt_ts = ts; kt_cache = cache_on; kt_have = 1;
 }

@@ -53,7 +53,16 @@ endif
 # different frontend Makefile never share, and thus never mix, object files.
 # Mixing objects compiled under different pixel formats is what produced the
 # wrong-colour ("green text") headless regression.
-BUILD_DIR ?= build/headless-$(VIDEO_FORMAT)
+BUILD_FLAVOR :=
+ifeq ($(PROFILE),1)
+BUILD_FLAVOR := $(BUILD_FLAVOR)-prof
+endif
+ifeq ($(CD_XFER_DEBUG),1)
+BUILD_FLAVOR := $(BUILD_FLAVOR)-cdx
+endif
+# Profiler/debug builds get their own directory so alternating with the normal
+# build never relinks objects compiled with other DEFINES (or rebuilds everything).
+BUILD_DIR ?= build/headless-$(VIDEO_FORMAT)$(BUILD_FLAVOR)
 
 VPATH = $(SRCDIR)
 SRC_C = $(foreach dir,$(SRCDIR),$(wildcard $(dir)/*.c))
