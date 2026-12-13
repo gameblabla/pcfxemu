@@ -7,7 +7,7 @@ result structs g_hx16..g_hx19 from RAM and compares every row with the console. 
   K18 KRAM    (RAM-store rows only: its KRAM rows are superseded, see GAPS)
   K19 IRQ     KING raster IRQ cost, cache warm / cold / off
 Usage: tests/run_hw13_lab_test.sh  (HW13_DISCS=DIR reuses discs built earlier; -v prints every row)"""
-import os, struct, subprocess, sys, tempfile
+import atexit, os, shutil, struct, subprocess, sys, tempfile
 
 PLAYER = os.environ.get('RAINBOW_PLAYER_DIR', '/mnt/file/RAINBOW_PLAYER')
 TOOLKIT = os.environ.get('PCFX_TOOLKIT_ROOT', '/home/anonymous/Documents/DEV/pcfx_toolchain')
@@ -81,7 +81,10 @@ def check(name, got, hw, unit):
         print('%s %-22s emu %8.1f  HW %8.1f %s  %+5.1f%%' % (tag, name, got, hw, unit, 100 * err))
 
 
-outdir = os.environ.get('HW13_DISCS') or tempfile.mkdtemp()
+outdir = os.environ.get('HW13_DISCS')
+if not outdir:
+    outdir = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, outdir, True)   # the lab discs: /tmp is a small tmpfs here
 os.makedirs(outdir, exist_ok=True)
 
 if '16' in PAGES:

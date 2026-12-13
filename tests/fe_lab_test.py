@@ -11,13 +11,14 @@ III), reads g_lab from RAM and compares every row with the console.  Every expec
   page 6  64 KB from the disc five ways, twice: the first run (the drive spun up for the reference read just before)
           against the video's first run, then III again at once against the envelope of its warm runs 2..4
 Usage: tests/run_fe_lab_test.sh [-v]   (FE_LAB_DIR=dir holding fe_lab.cue and kramlab.map)"""
-import os, re, struct, subprocess, sys, tempfile
+import atexit, os, re, struct, subprocess, sys, tempfile, shutil
 
 LAB = os.environ.get('FE_LAB_DIR', '/home/anonymous/Documents/DEV/FE_game/build/pcfx_lab')
 EMU = os.environ.get('PCFXEMU', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pcfx-headless'))
 BIOS = os.environ.get('PCFX_BIOS', os.path.expanduser('~/.pcfxemu/pcfx.rom'))
 VERBOSE = '-v' in sys.argv
 TOL, ABS = 0.05, 0.35
+MAGIC = 0x4B4C4142                      # g_lab[0] once the lab has run ('BALK')
 
 # ---- console values, as photographed --------------------------------------------------------------------------------
 LAYN = ['none', 'map', '8bpp', 'hide']
@@ -78,11 +79,19 @@ def run(stop, tmp):
     cf = os.path.join(tmp, 'cmds%d.txt' % stop)
     open(cf, 'w').write('\n'.join(cmds) + '\n')
     ram = os.path.join(tmp, 'lab%d.ram' % stop)
+    # the console ran the lab from a burned CD-R: its drive timing (page 6's cold spin-up and seeks) is the CD-R profile, not
+    # the pressed-disc default (26f1006)
+    env = dict(os.environ, PCFXEMU_CD_MEDIA=os.environ.get('PCFXEMU_CD_MEDIA', 'cdr'))
     subprocess.run([EMU, '--bios-dir', BIOS, '--frames', str(frames), '--commands', cf, '--dump', 'ram', ram,
-                    os.path.join(LAB, 'fe_lab.cue')], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    os.path.join(LAB, 'fe_lab.cue')], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     m = re.search(r'^\s+0x([0-9a-f]+)\s+g_lab\s*$', open(os.path.join(LAB, 'kramlab.map')).read(), re.M)
     d = open(ram, 'rb').read()
     a = int(m.group(1), 16)
+    if struct.unpack_from('<I', d, a)[0] != MAGIC:
+        # kramlab.map can be newer than the disc (a later 'make lab' relinked kramlab.o without rebuilding fe_lab.cue: the
+        # 2026-12-08 map puts g_lab 0x38 bytes before the 2026-12-02 disc's): take the 'BALK' word nearest the map's address
+        hits = [i for i in range(0, len(d) - 4, 4) if struct.unpack_from('<I', d, i)[0] == MAGIC]
+        if hits: a = min(hits, key=lambda i: abs(i - a))
     return list(struct.unpack_from('<170I', d, a))
 
 
@@ -105,8 +114,9 @@ def s32(v): return v - (1 << 32) if v & 0x80000000 else v
 
 
 tmp = tempfile.mkdtemp()
+atexit.register(shutil.rmtree, tmp, True)      # RAM dumps and saves: /tmp is a small tmpfs here
 w = run(5, tmp)
-if w[0] != 0x4B4C4142: sys.exit('lab did not finish (magic %08x)' % w[0])
+if w[0] != MAGIC: sys.exit('lab did not finish (magic %08x)' % w[0])
 tab, ph = w[2:46], w[46:59]
 for r in range(11):
     for l in range(4): check('P1 %s %s' % (P1N[r], LAYN[l]), tab[4 * r + l] / 10, P1[r][l], 'ns')

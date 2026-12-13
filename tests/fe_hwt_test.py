@@ -7,7 +7,7 @@ from other addresses, and the console's loop numbers moved with the code (2026-1
 Runs the disc in pcfx-headless, reads g_hwt from RAM and compares page 1 with the console.  Every expectation is a
 HARDWARE number.  The CD-DA / ADPCM page (page 2) is not checked.
 Usage: tests/run_fe_hwt_test.sh [-v]   (FE_HWT_DIR = the folder with that disc's fe_hwtest.cue)"""
-import os, re, struct, subprocess, sys, tempfile
+import atexit, os, re, struct, subprocess, sys, tempfile, shutil
 
 HWT = os.environ.get('FE_HWT_DIR', '/home/anonymous/Documents/DEV/FE_game/build/older_hwtest')
 EMU = os.environ.get('PCFXEMU', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pcfx-headless'))
@@ -24,6 +24,7 @@ HW_TORN, HW_TICKS, HW_LINES, HW_LPF, HW_IRQS = 4298, 1430420, 1000000, 262, 1200
 GAPS = {'T1 ns': .05, 'T2 ns': .08, 'T5 irqs': .04}
 
 tmp = tempfile.mkdtemp()
+atexit.register(shutil.rmtree, tmp, True)      # RAM dumps and saves: /tmp is a small tmpfs here
 ram = os.path.join(tmp, 'hwt.ram')
 subprocess.run([EMU, '--pcfx', '--bios-dir', BIOS, '--frames', '1500', '--save-dir', tmp, '--dump', 'ram', ram,
                 os.path.join(HWT, 'fe_hwtest.cue')], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

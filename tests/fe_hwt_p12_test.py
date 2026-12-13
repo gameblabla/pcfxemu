@@ -7,15 +7,20 @@ OPEN (FAIL rows, not hidden as gaps):
   S3          'setf' alone 1.75 clk an op against the console's 1.875
   K6          64 nops with the cache off: console 75.3 clk, the emulator's uncached fetch (fitted to DIAG12 K19) is slower
 Usage: tests/run_fe_hwt_p12_test.sh [-v]   (FE_HWT_DIR = the folder with fe_hwtest.cue and hwtest.map)"""
-import os, re, struct, subprocess, sys, tempfile
+import atexit, os, re, struct, subprocess, sys, tempfile, shutil
 HWT = os.environ.get('FE_HWT_DIR', '/home/anonymous/Documents/DEV/FE_game/build/hwtest_20261201c')
 EMU = os.environ.get('PCFXEMU', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pcfx-headless'))
 BIOS = os.environ.get('PCFX_BIOS', os.path.expanduser('~/.pcfxemu/pcfx.rom'))
 VERBOSE = '-v' in sys.argv
 tmp = tempfile.mkdtemp()
+atexit.register(shutil.rmtree, tmp, True)      # RAM dumps and saves: /tmp is a small tmpfs here
 cmd = os.path.join(tmp, 'p.cmd')
 # one held press per page (90 fields): RUN x11 to page 12, I, RUN, I
-SEQ = [('START', 2610)] * 11 + [('A', 500), ('START', 300), ('A', 500)]
+# Page 9 (RAINBOW) reads its streams with this disc's eris_cd_read, which selects the drive without waiting for BUS FREE.  The
+# drive holds BSY ~150 us after the message byte (console, hwtest4 page 8), so each back-to-back read's first selection fails and
+# is retried (the SCSI test disc's B08 pitfall): the page takes ~3300 fields to load.  Its press gets that much longer.
+P9_LOAD = 3600
+SEQ = [('START', 2610)] * 7 + [('START', 2610 + P9_LOAD)] + [('START', 2610)] * 3 + [('A', 500), ('START', 300), ('A', 500)]
 f, c = 1900, []
 for b, w in SEQ:
     c.append('%d %s\n%d NONE\n' % (f, b, f + 90)); f += 90 + w

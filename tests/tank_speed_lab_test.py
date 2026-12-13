@@ -4,7 +4,7 @@
 ms/frame per row and per stage.  Every expectation is a HARDWARE measurement; the fit is TENTATIVE (see v810_cpu.c, core.c).
 Rows whose emulator error is known are listed in GAPS and only reported.
 Usage: tests/run_tank_speed_lab_test.sh"""
-import os, struct, subprocess, sys, tempfile
+import atexit, os, struct, subprocess, sys, tempfile, shutil
 
 PLAYER = os.environ.get('RAINBOW_PLAYER_DIR', '/mnt/file/RAINBOW_PLAYER')
 TOOLKIT = os.environ.get('PCFX_TOOLKIT_ROOT', '/home/anonymous/Documents/DEV/pcfx_toolchain')
@@ -30,6 +30,7 @@ GAPS = {('G', 1): .06, ('A', 0): .045, ('A', 1): .045, ('B', 0): .045, ('E', 0):
 NAMES = 'ABCDEFGHIJKL'
 
 tmp = tempfile.mkdtemp()
+atexit.register(shutil.rmtree, tmp, True)      # RAM dumps and saves: /tmp is a small tmpfs here
 out = os.path.join(tmp, 'lab')
 subprocess.run([sys.executable, os.path.join(PLAYER, 'native/build_audio_first.py'), '--form2', '--rainbow-lab', '--stream', STREAM,
                 '--warning', TRACK1, '--toolkit', TOOLKIT, '--define', 'PCFV_LAB_ONLY=28', '--output', out],

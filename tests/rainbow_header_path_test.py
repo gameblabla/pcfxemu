@@ -8,7 +8,7 @@ HEADER after the KING labs (DIAG7/DIAG8); the emulator never failed, so this tes
 format of the evidence (the on-screen "#n a b / crc" lines are what to compare with the console photo).
 
 K14 (read-only interrupt / VDC / timer state): the emulator keeps the VDC-A vertical-blank flag and its IRQ asserted
-every frame.  Console behaviour is UNKNOWN until DIAG9 K14 is photographed: pinned as EMU.
+every frame, and KING's SCSI interrupt latched by the player's bus reset.  Console behaviour is UNKNOWN until DIAG9 K14 is photographed: pinned as EMU.
 
 PLAY: the disc plays (a non-trivial picture on screen) -- guards the CD read pump catch-up fix (a stalled initiator used to
 leave the drive in DATA IN forever, for some code layouts).
@@ -82,7 +82,10 @@ def main():
         irq_or, frames = struct.unpack_from('<2I', ram, syms['_g_k14_or'])
         expect('K14 EMU: VDC-A vertical-blank flag set in every one of 180 frames', vd_a == 180 and frames == 180,
                '(A %d, B %d)  [console: UNKNOWN]' % (vd_a, vd_b))
-        expect('K14 EMU: only VDC-A (src 4) ever asserted', irq_or == 0x0008, '(0x%04X)' % irq_or)
+        # VDC-A (src 4, 0x0008) and KING (src 5, 0x0004): the player's scsi_reset() pulses RST, which latches KING's SCSI
+        # interrupt (SCSIBK.I, NCR 5380 style: status 0x600 bit 14) until REG 0x07 is read, and the player never reads it
+        # (9799d63).  Before that commit RST raised nothing and only 0x0008 was seen.
+        expect('K14 EMU: only VDC-A (src 4) and KING after the bus reset (src 5) asserted', irq_or == 0x000C, '(0x%04X)' % irq_or)
 
         # ---- PLAY: the disc plays ---------------------------------------------------------------------------------------------
         build(os.path.join(tmp, 'play'))

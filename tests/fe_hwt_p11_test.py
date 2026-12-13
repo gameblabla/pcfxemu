@@ -11,7 +11,7 @@ Rows (no allowances; a miss is a FAIL):
   unheld   a body the console never holds (/100 <= 4): /100 at most 10
 Held counts follow the loop's exact period against the line (a loop locks to the hold), so they move with any clk change.
 Usage: tests/run_fe_hwt_p11_test.sh [-v]   (FE_HWT_DIR = the folder with fe_hwtest.cue and hwtest.map)"""
-import os, re, struct, subprocess, sys, tempfile
+import atexit, os, re, struct, subprocess, sys, tempfile, shutil
 HWT = os.environ.get('FE_HWT_DIR', '/home/anonymous/Documents/DEV/FE_game/build/hwtest_20261201c')
 EMU = os.environ.get('PCFXEMU', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'pcfx-headless'))
 BIOS = os.environ.get('PCFX_BIOS', os.path.expanduser('~/.pcfxemu/pcfx.rom'))
@@ -22,8 +22,13 @@ HW = [('-', 121, 0, 0, 0, 0, 0), ('nop', 162, 1, 28, 45, 4, 28), ('ldw', 262, 0,
       ('kwr', 244, 0, 0, 0, 0, 0), ('krd', 447, 54, 30, 1305, 71, 30), ('tsel', 142, 1, 30, 45, 4, 30),
       ('tmr', 213, 76, 23, 1260, 56, 23), ('wsk', 376, 103, 23, 1290, 110, 23), ('nc', 284, 91, 32, 1260, 75, 32)]
 tmp = tempfile.mkdtemp()
+atexit.register(shutil.rmtree, tmp, True)      # RAM dumps and saves: /tmp is a small tmpfs here
 cmd = os.path.join(tmp, 'p.cmd')
-SEQ = [('START', 2610)] * 10 + [('A', 700)]          # one held press per page (90 fields): RUN x10 to page 11, I
+# Page 9 (RAINBOW) reads its streams with this disc's eris_cd_read, which selects the drive without waiting for BUS FREE.  The
+# drive holds BSY ~150 us after the message byte (console, hwtest4 page 8), so each back-to-back read's first selection fails and
+# is retried (the SCSI test disc's B08 pitfall): the page takes ~3300 fields to load.  Its press gets that much longer.
+P9_LOAD = 3600
+SEQ = [('START', 2610)] * 7 + [('START', 2610 + P9_LOAD)] + [('START', 2610)] * 2 + [('A', 700)]   # one held press per page (90 fields): RUN x10 to page 11, I
 f, c = 1900, []
 for b, w in SEQ:
     c.append('%d %s\n%d NONE\n' % (f, b, f + 90)); f += 90 + w

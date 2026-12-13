@@ -114,6 +114,25 @@ def y4m_frame_lumas(path, y_fraction=1.0):
     return lumas
 
 
+def run_y4m(cmd, y4m, y_fraction=1.0, timeout=600, env=None):
+    """Run cmd (which writes --y4m y4m) with y4m as a FIFO and return (returncode, per-frame lumas).  A full capture is
+    ~1.5 MB a frame (600 frames: ~0.9 GB): written to a tmpfs /tmp it ran out of room and the emulator failed with
+    'failed to write Y4M frame payload' (rc=1), so the frames are measured as they come and never stored."""
+    os.mkfifo(y4m)
+    try:
+        with open(y4m + '.err', 'w') as err:
+            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=err, env=env)
+            try:
+                lumas = y4m_frame_lumas(y4m, y_fraction)
+                rc = proc.wait(timeout=timeout)
+            except BaseException:
+                proc.kill(); proc.wait()
+                raise
+    finally:
+        os.remove(y4m)
+    return rc, lumas
+
+
 def write_periodic_cmds(path, button, start, stop, step, hold=12):
     with open(path, 'w') as fp:
         for f in range(start, stop, step):
@@ -201,15 +220,13 @@ def main():
                 if s1:
                     ran += 1
                     y4m = os.path.join(tmp, 'ti_s1.y4m')
-                    proc = subprocess.run(
+                    rc, lumas = run_y4m(
                         [EMU, '--bios-dir', BIOS, '--save-dir', os.path.join(tmp, 'ti_s1'),
-                         '--pcfx', '--state-in', s1, '--frames', '600', '--y4m', y4m, ti_disc],
-                        capture_output=True, text=True, timeout=600)
-                    lumas = y4m_frame_lumas(y4m)
+                         '--pcfx', '--state-in', s1, '--frames', '600', '--y4m', y4m, ti_disc], y4m)
                     peak = max(lumas[120:]) if len(lumas) > 120 else 0.0
-                    ok = (proc.returncode == 0 and peak > 18.0)
+                    ok = (rc == 0 and peak > 18.0)
                     check('teaminnocent slot1 RAINBOW',
-                          'rc=%d peak_luma=%.1f (want >18.0)' % (proc.returncode, peak),
+                          'rc=%d peak_luma=%.1f (want >18.0)' % (rc, peak),
                           ok)
                 else:
                     print('SKIP  teaminnocent_slot1 (missing state)')
@@ -221,16 +238,14 @@ def main():
                     a_cmd = os.path.join(tmp, 'ti_a.cmd')
                     write_periodic_cmds(a_cmd, 'A', 30, 300, 60, hold=6)
                     y4m = os.path.join(tmp, 'ti_s0.y4m')
-                    proc = subprocess.run(
+                    rc, lumas = run_y4m(
                         [EMU, '--bios-dir', BIOS, '--save-dir', os.path.join(tmp, 'ti_s0'),
                          '--pcfx', '--state-in', s0, '--commands', a_cmd,
-                         '--frames', '320', '--y4m', y4m, ti_disc],
-                        capture_output=True, text=True, timeout=600)
-                    lumas = y4m_frame_lumas(y4m, y_fraction=0.70)
+                         '--frames', '320', '--y4m', y4m, ti_disc], y4m, y_fraction=0.70)
                     low = min(lumas) if lumas else 0.0
-                    ok = (proc.returncode == 0 and low >= 25.0)
+                    ok = (rc == 0 and low >= 25.0)
                     check('teaminnocent slot0 no flash',
-                          'rc=%d min_top_luma=%.1f (want >=25.0)' % (proc.returncode, low),
+                          'rc=%d min_top_luma=%.1f (want >=25.0)' % (rc, low),
                           ok)
                 else:
                     print('SKIP  teaminnocent_slot0 (missing state)')
