@@ -488,11 +488,33 @@ static inline uint32 V810_RDCACHE(v810_timestamp_t *timestamp, uint32 addr)
  return(Cache[CI].data[SBI]);
 }
 
+static uint16 __attribute__((noinline)) V810_RDOP_Slow(v810_timestamp_t *timestamp, uint32 addr);
+
+/* Opcode fetch.  The common case -- I-cache on, a hit on a word that has already arrived, no fill-ahead -- is inlined
+   into the opcode loop; everything else (misses, words still arriving, fill-ahead, cache off) goes through
+   V810_RDOP_Slow, which is the full model.  Same result and timing either way. */
 static inline uint16 V810_RDOP(v810_timestamp_t *timestamp, uint32 addr, uint32 meow)
+{
+ (void)meow;
+#ifndef V810_PROFILE
+ if(MDFN_LIKELY(S_REG[CHCW] & 0x2) && V810_FILL_AHEAD <= 0)
+ {
+  const int CI = (addr >> 3) & 0x7F;
+  const int SBI = (addr & 4) >> 2;
+  if(MDFN_LIKELY(Cache[CI].tag == (addr >> 10) && Cache[CI].data_valid[SBI] && v810_ic_arrive[CI][SBI] <= *timestamp))
+  {
+   v810_ic_brtarget = 0;
+   return Cache[CI].data[SBI] >> ((addr & 2) * 8);
+  }
+ }
+#endif
+ return V810_RDOP_Slow(timestamp, addr);
+}
+
+static uint16 __attribute__((noinline)) V810_RDOP_Slow(v810_timestamp_t *timestamp, uint32 addr)
 {
  uint16 ret;
 
- (void)meow;
  if(S_REG[CHCW] & 0x2)
  {
   uint32 d32 = V810_RDCACHE(timestamp, addr);

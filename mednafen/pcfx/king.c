@@ -757,6 +757,11 @@ typedef struct
 } king_t;
 
 static king_t *king = NULL;
+/* A lower bound of SCSIPendingGrantAt[] over the valid entries (0: unknown).  Not saved: every change to a grant time
+   lowers it, a rebase or state load zeroes it.  It lets KING_Update skip the 128-entry scans when nothing is due, which
+   is most of its calls during CD DMA; the scans themselves, and so the commit order, are unchanged. */
+static uint32 king_scsi_grant_lb = 0;
+#define KING_SCSI_GRANT_LB(t) do { const uint32 t_ = (t); if(t_ < king_scsi_grant_lb) king_scsi_grant_lb = t_; } while(0)
 
 /* ==================================================================
  * KING (HuC6272) profiler — enabled with -DV810_PROFILE.
@@ -1683,6 +1688,7 @@ void KING_EndFrame(v810_timestamp_t timestamp)
  if(king->KRAMWritePending)
   king->KRAMWritePendingAt = king->KRAMWritePendingAt > timestamp ?
                               king->KRAMWritePendingAt - timestamp : 0;
+ king_scsi_grant_lb = 0;
  for(unsigned i=0;i<KING_SCSI_PENDING_MAX;i++)
   if(king->SCSIPendingValid[i])
    king->SCSIPendingGrantAt[i] = king->SCSIPendingGrantAt[i] > (uint32)timestamp ?
@@ -1843,7 +1849,7 @@ static uint32 KING_KBusReserveTaggedBank(unsigned bank, unsigned mbank, unsigned
    king->KBusSlotSource[bank][i]=(uint8)source;
    king->KBusSlotTag[bank][i]=(uint16)tag;
    if(tag && tag <= KING_SCSI_PENDING_MAX)
-    king->SCSIPendingGrantAt[tag-1]=candidate+4u;
+    { king->SCSIPendingGrantAt[tag-1]=candidate+4u; KING_SCSI_GRANT_LB(candidate+4u); }
    else if(tag > KING_SCSI_PENDING_MAX && tag <= KING_SCSI_PENDING_MAX+2u)
     king->ADPCMGrantAt[tag-KING_SCSI_PENDING_MAX-1u]=candidate+4u;
    else if(tag > KING_SCSI_PENDING_MAX+2u && tag <= KING_SCSI_PENDING_MAX+5u)
@@ -1858,7 +1864,7 @@ static uint32 KING_KBusReserveTaggedBank(unsigned bank, unsigned mbank, unsigned
   king->KBusSlotSource[bank][i]=(uint8)source;
   king->KBusSlotTag[bank][i]=(uint16)tag;
   if(tag && tag <= KING_SCSI_PENDING_MAX)
-   king->SCSIPendingGrantAt[tag-1]=candidate+4u;
+   { king->SCSIPendingGrantAt[tag-1]=candidate+4u; KING_SCSI_GRANT_LB(candidate+4u); }
   else if(tag > KING_SCSI_PENDING_MAX && tag <= KING_SCSI_PENDING_MAX+2u)
    king->ADPCMGrantAt[tag-KING_SCSI_PENDING_MAX-1u]=candidate+4u;
   else if(tag > KING_SCSI_PENDING_MAX+2u && tag <= KING_SCSI_PENDING_MAX+5u)
@@ -1909,10 +1915,12 @@ static bool KING_QueueSCSIWord(unsigned bank, unsigned address, uint16 value, ui
 
 static void KING_CommitPendingSCSI(uint32 timestamp)
 {
- if(!king->SCSIPendingCount) return;
+ if(!king->SCSIPendingCount || timestamp < king_scsi_grant_lb) return;
+ uint32 lb = UINT32_MAX;
  for(unsigned n=0;n<KING_SCSI_PENDING_MAX;n++)
  {
-  if(!king->SCSIPendingValid[n] || king->SCSIPendingGrantAt[n]>timestamp) continue;
+  if(!king->SCSIPendingValid[n]) continue;
+  if(king->SCSIPendingGrantAt[n]>timestamp) { if(king->SCSIPendingGrantAt[n] < lb) lb = king->SCSIPendingGrantAt[n]; continue; }
   const unsigned bank=king->SCSIPendingPage[n]&1u;
   king->KRAM[bank][king->SCSIPendingAddress[n]&0x3FFFFu]=king->SCSIPendingValue[n];
   king->SCSIPendingValid[n]=0;
@@ -1923,6 +1931,7 @@ static void KING_CommitPendingSCSI(uint32 timestamp)
      king->KBusSlotTime[bank][slot]==slot_time)
    king->KBusSlotTag[bank][slot]=0;
  }
+ king_scsi_grant_lb = lb;
 }
 
 static void KING_CommitPendingADPCM(uint32 timestamp)
@@ -2412,7 +2421,7 @@ v810_timestamp_t MDFN_FASTCALL KING_Update(const v810_timestamp_t timestamp)
   uint32 next=(uint32)timestamp;
   if(king->KRAMWritePending && (uint32)king->KRAMWritePendingAt>running_timestamp &&
      (uint32)king->KRAMWritePendingAt<next) next=(uint32)king->KRAMWritePendingAt;
-  for(unsigned n=0;king->SCSIPendingCount && n<KING_SCSI_PENDING_MAX;n++)
+  for(unsigned n=0;king->SCSIPendingCount && king_scsi_grant_lb<next && n<KING_SCSI_PENDING_MAX;n++)
    if(king->SCSIPendingValid[n] && king->SCSIPendingGrantAt[n]>running_timestamp &&
       king->SCSIPendingGrantAt[n]<next) next=king->SCSIPendingGrantAt[n];
   for(unsigned ch=0;ch<2;ch++)
@@ -4262,6 +4271,7 @@ void KING_Reset(const v810_timestamp_t timestamp)
 
  int32 ltssave = king->lastts;
  memset(king, 0, sizeof(king_t));
+ king_scsi_grant_lb = 0;
  king->lastts = ltssave;
 
  king->Reg00 = 0;
@@ -6574,6 +6584,7 @@ int KING_StateAction(StateMem *sm, int load, int data_only)
   }
   king->SCSIPendingStateVersion=1;
   king->SCSIPendingCount=0;
+  king_scsi_grant_lb=0;
   for(unsigned n=0;n<KING_SCSI_PENDING_MAX;n++)
   {
    king->SCSIPendingValid[n]&=1;

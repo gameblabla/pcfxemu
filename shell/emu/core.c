@@ -163,20 +163,34 @@ static int IOWQ = 1;
 static int KReadFirst = 1, KReadIdle = 16, KReadPend = 0;
 static v810_timestamp_t KBusLastEnd = -0x20000000;
 static v810_timestamp_t RAM_LastTS;	/* the last DRAM cycle, to see whether a hold (refresh) came between */
+static v810_timestamp_t BH_LineZero, BH_FreeLo = 1, BH_FreeHi = 0, BH_Start;
 static void BusHoldInit(void)
 {
+ BH_FreeLo = 1; BH_FreeHi = 0;
  BusHoldR = pcfx_env.bushold_r; BusHoldW = pcfx_env.bushold_w; BusHoldMask = pcfx_env.bushold_mask; BusHoldClose = pcfx_env.bushold_close;
  IODrain = pcfx_env.iodrain;	/* an I/O read waits for the queued writes, then 2 clk: FE_game hwtest3 (2026-12-08) */
  TimerExtra = pcfx_env.timer_extra; KingSwitchR = pcfx_env.kswitch_r;
  KReadFirst = pcfx_env.kread_first; KReadIdle = pcfx_env.kread_idle; IOWQ = pcfx_env.io_wq;
 }
 /* `ts` moved past the hold if a bus cycle starting then would fall in it; *start = when the last hold began */
+/* The free stretch of the line found by the last call, [BH_FreeLo, BH_FreeHi), valid while KING_LineZeroTS is BH_LineZero:
+   a cycle starting in it is not held and its hold began at BH_Start (= BH_FreeLo - BusHoldW).  Saves the modulo on most of
+   the ~100 RAM / bus accesses a line; same result as the full computation. */
 static inline v810_timestamp_t PCFX_BusHoldAt(v810_timestamp_t ts, v810_timestamp_t *start)
 {
+ if(MDFN_LIKELY(ts >= BH_FreeLo && ts < BH_FreeHi && KING_LineZeroTS == BH_LineZero))
+ {
+  if(start) *start = BH_Start;
+  return ts;
+ }
  int32 into = (int32)(ts - KING_LineZeroTS - BusHoldR) % 1365;
  if(into < 0) into += 1365;
  if(into < BusHoldW) { ts += BusHoldW - into; into = BusHoldW; }
- if(start) *start = ts - into;
+ BH_LineZero = KING_LineZeroTS;
+ BH_Start = ts - into;
+ BH_FreeLo = BH_Start + BusHoldW;
+ BH_FreeHi = BH_Start + 1365;
+ if(start) *start = BH_Start;
  return ts;
 }
 #define BUSHOLDC(c)	{ if(BusHoldR < 0) BusHoldInit(); if(BusHoldW > 0 && (BusHoldMask & (c))) (*timestamp) = PCFX_BusHoldAt(*timestamp, NULL); }
