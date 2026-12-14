@@ -447,6 +447,12 @@ static unsigned PendingHuEXEUploadFrames = 0;
 static uint32 PendingHuEXEStartPC = 0;
 static uint8* PendingHuEXEImage = NULL;
 static size_t PendingHuEXEImageSize = 0;
+/* Companion HuEXEs the program's START.BAT loads before it (see
+ * HuEXE_ReadStartBatch), in load order. */
+enum { PCFX_HUEXE_MAX_PRELOADS = 8 };
+static uint8* PendingHuEXEPreload[PCFX_HUEXE_MAX_PRELOADS];
+static size_t PendingHuEXEPreloadSize[PCFX_HUEXE_MAX_PRELOADS];
+static unsigned PendingHuEXEPreloadCount = 0;
 
 #ifndef PCFXGA_HUEXE_UPLOAD_DELAY_FRAMES
 #define PCFXGA_HUEXE_UPLOAD_DELAY_FRAMES 120
@@ -862,6 +868,13 @@ static void PCFX_ClearPendingHuEXEUpload(void)
  free(PendingHuEXEImage);
  PendingHuEXEImage = NULL;
  PendingHuEXEImageSize = 0;
+ for(unsigned i = 0; i < PendingHuEXEPreloadCount; i++)
+ {
+  free(PendingHuEXEPreload[i]);
+  PendingHuEXEPreload[i] = NULL;
+  PendingHuEXEPreloadSize[i] = 0;
+ }
+ PendingHuEXEPreloadCount = 0;
 }
 
 static void PCFX_MD5Hex(const uint8* data, size_t size, char out[33])
@@ -1408,6 +1421,14 @@ int StateAction(StateMem *sm, int load, int data_only)
 
          SCSICD_SetDisc(CD_TrayOpen, (CD_SelectedDisc >= 0 && !CD_TrayOpen) ? cdifs->items[CD_SelectedDisc] : NULL, true);
       }
+
+      // A loaded state already contains the RAM the PC-FXGA HuEXE upload
+      // produced.  Cancel the boot-time upload armed by LoadHuEXE(), or it
+      // will fire PCFXGA_HUEXE_UPLOAD_DELAY_FRAMES frames after the state is
+      // loaded, clobber the state with a freshly loaded game image (zeroing
+      // the HuEXE BSS/stack segments) and restart the game from its entry PC.
+      if(ret)
+         PCFX_ClearPendingHuEXEUpload();
    }
 
    //printf("0x%08x, %d %d %d %d\n", load, next_pad_ts, next_timer_ts, next_adpcm_ts, next_king_ts);
@@ -2149,6 +2170,144 @@ static bool HuEXE_LoadSegments(const uint8* data, size_t size, uint32* start_pc)
  return true;
 }
 
+/* A GMAKER program is started from the PC by its START.BAT, a debugger
+ * command line such as Bully Off's
+ *     fxdb ysound;ybullyoff;rg
+ * "y<name>" loads the HuEXE <name>[.EX] into console RAM, "rg" runs the last
+ * one loaded.  Bully Off's SOUND.EX is only data: one segment, sound_dseg, at
+ * 30000h, holding the PSG driver's song and effect tables.  Loaded without
+ * it, the driver reads NULL table pointers when it starts a tune (the game
+ * over jingle, the next round), follows them into the BIOS ROM and jumps off
+ * the end of its command switch, and the game hangs.
+ * Read START.BAT next to the program and queue every other HuEXE it loads,
+ * in order, to be loaded before the program itself. */
+static FILE* HuEXE_OpenInBaseDir(const char* name)
+{
+ if(!HuEXEBaseDir[0] || !name || !name[0])
+  return NULL;
+ char joined[2048];
+ snprintf(joined, sizeof(joined), "%s/%s", HuEXEBaseDir, name);
+ FILE* fp = fopen(joined, "rb");
+#if !defined(_WIN32) && !defined(PCFX_WASM)
+ if(!fp)
+  fp = PCFX_PIOOpenCaseless(HuEXEBaseDir, name, "rb");
+#endif
+ return fp;
+}
+
+static uint8* HuEXE_ReadWholeFile(FILE* fp, size_t* size_out)
+{
+ *size_out = 0;
+ if(fseek(fp, 0, SEEK_END) != 0)
+  return NULL;
+ const long len = ftell(fp);
+ if(len <= 0 || len > 0x400000 || fseek(fp, 0, SEEK_SET) != 0)
+  return NULL;
+ uint8* buf = (uint8*)malloc((size_t)len);
+ if(!buf)
+  return NULL;
+ if(fread(buf, 1, (size_t)len, fp) != (size_t)len)
+ {
+  free(buf);
+  return NULL;
+ }
+ *size_out = (size_t)len;
+ return buf;
+}
+
+/* The file name of path without directory or extension. */
+static void HuEXE_BaseStem(const char* path, char* out, size_t out_size)
+{
+ const char* b = path;
+ for(const char* p = path; *p; p++)
+  if(*p == '/' || *p == '\\' || *p == ':')
+   b = p + 1;
+ snprintf(out, out_size, "%s", b);
+ char* dot = strrchr(out, '.');
+ if(dot)
+  *dot = 0;
+}
+
+static void HuEXE_ReadStartBatch(const char* main_path)
+{
+ FILE* bat = HuEXE_OpenInBaseDir("START.BAT");
+ if(!bat)
+  return;
+
+ char main_stem[256];
+ HuEXE_BaseStem(main_path, main_stem, sizeof(main_stem));
+
+ char line[1024];
+ while(fgets(line, sizeof(line), bat))
+ {
+  char* p = line;
+  while(*p == ' ' || *p == '\t')
+   p++;
+  if(strncasecmp(p, "fxdb", 4) || (p[4] != ' ' && p[4] != '\t'))
+   continue;
+  p += 4;
+
+  /* Commands are separated by ';'. */
+  char* next = p;
+  while(next && *next)
+  {
+   char* cmd = next;
+   next = strpbrk(cmd, ";\r\n");
+   if(next)
+    *next++ = 0;
+   while(*cmd == ' ' || *cmd == '\t')
+    cmd++;
+   if(*cmd != 'y' && *cmd != 'Y')
+    continue;
+   cmd++;
+   while(*cmd == ' ' || *cmd == '\t')
+    cmd++;
+   size_t n = strlen(cmd);
+   while(n && (cmd[n - 1] == ' ' || cmd[n - 1] == '\t'))
+    cmd[--n] = 0;
+   if(!n)
+    continue;
+
+   char stem[256];
+   HuEXE_BaseStem(cmd, stem, sizeof(stem));
+   if(!strcasecmp(stem, main_stem))
+    continue;   /* the program itself */
+   if(PendingHuEXEPreloadCount >= PCFX_HUEXE_MAX_PRELOADS)
+    break;
+
+   char file[300];
+   snprintf(file, sizeof(file), "%s%s", cmd, strchr(cmd, '.') ? "" : ".EX");
+   FILE* fp = HuEXE_OpenInBaseDir(file);
+   if(!fp)
+   {
+    fprintf(stderr, "PC-FX: START.BAT loads %s, which is not next to the program.\n", file);
+    continue;
+   }
+   size_t size = 0;
+   uint8* data = HuEXE_ReadWholeFile(fp, &size);
+   fclose(fp);
+   if(!data || size < 0x40 || memcmp(data, "HuEXE001", 8))
+   {
+    free(data);
+    continue;
+   }
+   PendingHuEXEPreload[PendingHuEXEPreloadCount] = data;
+   PendingHuEXEPreloadSize[PendingHuEXEPreloadCount] = size;
+   PendingHuEXEPreloadCount++;
+  }
+ }
+ fclose(bat);
+}
+
+static void HuEXE_LoadPreloads(void)
+{
+ for(unsigned i = 0; i < PendingHuEXEPreloadCount; i++)
+ {
+  uint32 ignored_pc = 0;
+  HuEXE_LoadSegments(PendingHuEXEPreload[i], PendingHuEXEPreloadSize[i], &ignored_pc);
+ }
+}
+
 static int LoadHuEXE(const char* name)
 {
  PCFX_GamePatchForget();
@@ -2172,6 +2331,7 @@ static int LoadHuEXE(const char* name)
  if(!EXEFile)
   return 0;
 
+ HuEXE_ReadStartBatch(name);
  PCFX_Power();
 
  uint32 start_pc = 0;
@@ -2197,8 +2357,10 @@ static int LoadHuEXE(const char* name)
   return 1;
  }
 
+ HuEXE_LoadPreloads();
  const bool loaded = HuEXE_LoadSegments(EXEFile->data, EXEFile->size, &start_pc);
  file_close(EXEFile);
+ PCFX_ClearPendingHuEXEUpload();
  if(!loaded)
   return 0;
 
@@ -2501,6 +2663,7 @@ static void PCFX_ServicePendingHuEXEUpload(void)
  }
 
  uint32 start_pc = PendingHuEXEStartPC;
+ HuEXE_LoadPreloads();
  if(PendingHuEXEImage && PendingHuEXEImageSize && HuEXE_LoadSegments(PendingHuEXEImage, PendingHuEXEImageSize, &start_pc))
  {
   V810_SetPC(start_pc & ~1U);
