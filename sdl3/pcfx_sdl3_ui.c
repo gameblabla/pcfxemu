@@ -214,6 +214,8 @@ struct App
     uint8_t* interlace_buf;
     PCFXInterlaceState interlace_state;
     uint64_t emulated_field_serial;
+    FILE* input_rec;
+    FILE* input_play;
     uint64_t processed_field_serial;
     SDL_AudioStream* audio_stream;
     SDL_Gamepad* gamepad[2];   /* one per PC-FX port */
@@ -2583,10 +2585,60 @@ static void handle_event(struct App* app, const SDL_Event* e)
         handle_key(app, e->key.scancode);
 }
 
+/* Input movie: "PCFXINP1" header, then one 16-byte little-endian record per
+   emulated frame: pad0 u16, pad1 u16, mouse dx s32, mouse dy s32, mouse buttons u16, reserved u16. */
+#define INPUT_MOVIE_MAGIC "PCFXINP1"
+
+struct InputFrame
+{
+    uint16_t pad[2];
+    int32_t dx, dy;
+    uint16_t buttons;
+};
+
+static void put_le(uint8_t* b, uint32_t v, int n)
+{
+    for(int k = 0; k < n; k++)
+        b[k] = (uint8_t)(v >> (8 * k));
+}
+
+static uint32_t get_le(const uint8_t* b, int n)
+{
+    uint32_t v = 0;
+    for(int k = 0; k < n; k++)
+        v |= (uint32_t)b[k] << (8 * k);
+    return v;
+}
+
+static void write_input_frame(FILE* f, const struct InputFrame* in)
+{
+    uint8_t b[16];
+    put_le(b + 0, in->pad[0], 2);
+    put_le(b + 2, in->pad[1], 2);
+    put_le(b + 4, (uint32_t)in->dx, 4);
+    put_le(b + 8, (uint32_t)in->dy, 4);
+    put_le(b + 12, in->buttons, 2);
+    put_le(b + 14, 0, 2);
+    fwrite(b, 1, sizeof(b), f);
+}
+
+static bool read_input_frame(FILE* f, struct InputFrame* in)
+{
+    uint8_t b[16];
+    if(fread(b, 1, sizeof(b), f) != sizeof(b))
+        return false;
+    in->pad[0] = (uint16_t)get_le(b + 0, 2);
+    in->pad[1] = (uint16_t)get_le(b + 2, 2);
+    in->dx = (int32_t)get_le(b + 4, 4);
+    in->dy = (int32_t)get_le(b + 8, 4);
+    in->buttons = (uint16_t)get_le(b + 12, 2);
+    return true;
+}
+
 static void print_usage(const char* argv0)
 {
     fprintf(stderr,
-            "Usage: %s [--bios-dir DIR|BIOS] [--save-dir DIR] [--disable-3d-hardware|--enable-3d-hardware] [--auto] [--pcfx] [--pcfxga] [--fullscreen|--windowed] [--integer-scale|--native-aspect] [--horizontal auto|dots|clock] [--analog off|component|svideo] [--chroma-filter on|off] [--vdc-phase -64..64] [--stretch] [--nearest|--linear] [--scanlines|--no-scanlines] [--weave|--bob|--raw-interlace|--motion-adaptive|--pair-locked|--edi] [--mouse|--gamepad] [--mouse-p2|--gamepad-p2] [--cd-speed N] [--seek-audio-delay|--no-seek-audio-delay] [--adpcm-buggy=auto|off|on] [--bios-patches LIST]"
+            "Usage: %s [--bios-dir DIR|BIOS] [--save-dir DIR] [--disable-3d-hardware|--enable-3d-hardware] [--auto] [--pcfx] [--pcfxga] [--fullscreen|--windowed] [--integer-scale|--native-aspect] [--horizontal auto|dots|clock] [--analog off|component|svideo] [--chroma-filter on|off] [--vdc-phase -64..64] [--stretch] [--nearest|--linear] [--scanlines|--no-scanlines] [--weave|--bob|--raw-interlace|--motion-adaptive|--pair-locked|--edi] [--mouse|--gamepad] [--mouse-p2|--gamepad-p2] [--cd-speed N] [--seek-audio-delay|--no-seek-audio-delay] [--adpcm-buggy=auto|off|on] [--bios-patches LIST] [--record-input FILE|--play-input FILE]"
 #ifdef PCFX_ENABLE_PHYSICAL_CD
             " [--physical-cd[=DEVICE]|--cdrom [INDEX]]"
 #endif
@@ -2594,6 +2646,7 @@ static void print_usage(const char* argv0)
 #ifdef PCFX_ENABLE_PHYSICAL_CD
             "Physical CD-ROM: --physical-cd opens the default drive; --cdrom [INDEX] opens the default drive or Linux /dev/srINDEX (0 selects /dev/sr0); --cdrom=/dev/sr0 selects a device path.\n"
 #endif
+            "Input movies: --record-input FILE logs the pad/mouse state of every emulated frame from power-on; --play-input FILE feeds it back (live input resumes at its end). Start both with the same game and settings, and do not load states, reset or swap discs while recording.\n"
             "Keyboard P1: arrows, Z/X/C, A/S/D, Enter, Right Shift. P2: IJKL, numpad 1-8. Hotkeys: Esc/F1 menu, F5 save, F7 load, F6/F8 slot, F9 screenshot, F10 3D status, F11 fullscreen, F12 swap disc.\n",
             argv0);
 }
@@ -2807,6 +2860,31 @@ int main(int argc, char** argv)
         else if(!strncmp(argv[i], "--physical-cd=", 14))
             snprintf(app.game_path, sizeof(app.game_path), "cdrom:%s", argv[i] + 14);
 #endif
+        else if((!strcmp(argv[i], "--record-input") || !strcmp(argv[i], "--play-input")) && i + 1 < argc)
+        {
+            bool rec = argv[i][2] == 'r';
+            const char* path = argv[++i];
+            FILE* f = fopen(path, rec ? "wb" : "rb");
+            char magic[8];
+            if(!f)
+            {
+                fprintf(stderr, "Cannot open input movie %s\n", path);
+                return 1;
+            }
+            if(rec)
+            {
+                fwrite(INPUT_MOVIE_MAGIC, 1, 8, f);
+                app.input_rec = f;
+            }
+            else if(fread(magic, 1, 8, f) != 8 || memcmp(magic, INPUT_MOVIE_MAGIC, 8))
+            {
+                fprintf(stderr, "%s is not a PC-FX input movie\n", path);
+                fclose(f);
+                return 1;
+            }
+            else
+                app.input_play = f;
+        }
         else if(!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h"))
         {
             print_usage(argv[0]);
@@ -3022,30 +3100,20 @@ int main(int argc, char** argv)
         /* Controller types are pushed to the core when they change (init,
            media reload, menu toggle), not every frame. Here we only feed the
            live pad/mouse samples for each port's selected type. */
-        if(app.paused || app.menu_visible)
-        {
-            pcfx_headless_set_pad(app.emu, 0, 0);
-            pcfx_headless_set_pad(app.emu, 1, 0);
-            pcfx_headless_set_mouse(app.emu, 0, 0, 0);
-        }
-        else
+        struct InputFrame live;
+        memset(&live, 0, sizeof(live));
+        if(!app.paused && !app.menu_visible)
         {
             for(int p = 0; p < 2; p++)
-            {
-                if(app.controller_type[p] == 1)
-                    pcfx_headless_set_pad(app.emu, (unsigned)p, 0);
-                else
-                    pcfx_headless_set_pad(app.emu, (unsigned)p, collect_pad_state(&app, keys, p));
-            }
+                if(app.controller_type[p] != 1)
+                    live.pad[p] = collect_pad_state(&app, keys, p);
             if(any_mouse_controller(&app))
             {
-                pcfx_headless_set_mouse(app.emu, app.mouse_dx, app.mouse_dy, app.mouse_buttons);
+                live.dx = app.mouse_dx;
+                live.dy = app.mouse_dy;
+                live.buttons = app.mouse_buttons;
                 app.mouse_dx = 0;
                 app.mouse_dy = 0;
-            }
-            else
-            {
-                pcfx_headless_set_mouse(app.emu, 0, 0, 0);
             }
         }
 
@@ -3055,6 +3123,20 @@ int main(int argc, char** argv)
             int ran = 0;
             while(t + 1.0 >= app.next_frame_ms && ran < 4)
             {
+                struct InputFrame in = live;
+                if(app.input_play && !read_input_frame(app.input_play, &in))
+                {
+                    fclose(app.input_play);
+                    app.input_play = NULL;
+                    set_message(&app, "Input replay finished");
+                    in = live;
+                }
+                if(app.input_rec)
+                    write_input_frame(app.input_rec, &in);
+                pcfx_headless_set_pad(app.emu, 0, in.pad[0]);
+                pcfx_headless_set_pad(app.emu, 1, in.pad[1]);
+                pcfx_headless_set_mouse(app.emu, in.dx, in.dy, in.buttons);
+                live.dx = live.dy = 0; /* mouse motion belongs to the first frame of the batch */
                 if(!pcfx_headless_run_frame(app.emu))
                 {
                     set_message(&app, "Emulation error: %s", pcfx_headless_last_error(app.emu));
@@ -3081,6 +3163,10 @@ int main(int argc, char** argv)
     if(save_dir_explicit)
         copy_str(app.save_dir, sizeof(app.save_dir), config_save_dir[0] ? config_save_dir : home_dir);
     save_sdl3_config(&app, home_dir);
+    if(app.input_rec)
+        fclose(app.input_rec);
+    if(app.input_play)
+        fclose(app.input_play);
 
     release_mouse_capture(&app);
     for(int gi = 0; gi < 2; gi++)
