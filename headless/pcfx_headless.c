@@ -59,6 +59,7 @@ uint32_t PCFX_GetBIOSPatches(void);
 void PCFX_SetCDSpeed(uint_fast32_t speed);
 uint_fast32_t PCFX_GetCDSpeed(void);
 void PCFX_SetSeekAudioDelay(bool enabled);
+void PCFX_SetPaletteDots(bool enabled);
 bool PCFX_GetSeekAudioDelay(void);
 #ifdef PCFX_ADPCM_COMPAT_OPTIONS
 void PCFX_SetADPCMCompatOptions(int buggy_codec_mode, bool suppress_channel_reset_clicks);
@@ -632,6 +633,12 @@ uint32_t pcfx_headless_get_cd_speed(PCFX_Headless* emu)
 {
     (void)emu;
     return (uint32_t)PCFX_GetCDSpeed();
+}
+
+void pcfx_headless_set_palette_dots(PCFX_Headless* emu, int enabled)
+{
+    (void)emu;
+    PCFX_SetPaletteDots(enabled != 0);
 }
 
 void pcfx_headless_set_seek_audio_delay(PCFX_Headless* emu, int enabled)

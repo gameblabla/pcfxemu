@@ -58,11 +58,12 @@ enum MenuTab
     MENU_TAB_STATES,
     MENU_TAB_CONTROLS,
     MENU_TAB_PATCHES,
+    MENU_TAB_DEVELOPMENT,
     MENU_TAB_COUNT
 };
 
 static const char* const k_menu_tabs[MENU_TAB_COUNT] = {
-    "Media", "System", "Video", "Audio", "States", "Controls", "Patches"
+    "Media", "System", "Video", "Audio", "States", "Controls", "Patches", "Development"
 };
 
 
@@ -269,6 +270,7 @@ struct App
     bool adpcm_suppress_reset_clicks;
     int cd_speed;
     bool seek_audio_delay;
+    bool palette_dots; /* Development: palette-write dots (off by default) */
     bool pending_load;
     volatile bool pending_swap;
     char pending_load_path[PATH_MAX];
@@ -591,6 +593,8 @@ static void load_sdl3_config(struct App* app, const char* home_dir)
             app->controller_type[1] = parse_int_clamped(val, app->controller_type[1], 0, 1);
         else if(!strcmp(key, "cd_speed"))
             app->cd_speed = normalize_cd_speed(parse_int_clamped(val, app->cd_speed, 1, 16));
+        else if(!strcmp(key, "palette_dots"))
+            app->palette_dots = parse_bool_value(val, app->palette_dots);
         else if(!strcmp(key, "seek_audio_delay"))
             app->seek_audio_delay = parse_bool_value(val, app->seek_audio_delay);
         else if(!strcmp(key, "adpcm_buggy_codec_mode"))
@@ -642,6 +646,7 @@ static bool save_sdl3_config(const struct App* app, const char* home_dir)
     fprintf(fp, "controller_type_p2=%d\n", app->controller_type[1]);
     fprintf(fp, "cd_speed=%d\n", normalize_cd_speed(app->cd_speed));
     fprintf(fp, "seek_audio_delay=%d\n", app->seek_audio_delay ? 1 : 0);
+    fprintf(fp, "palette_dots=%d\n", app->palette_dots ? 1 : 0);
     fprintf(fp, "adpcm_buggy_codec_mode=%d\n", app->adpcm_buggy_codec_mode);
     fprintf(fp, "adpcm_suppress_reset_clicks=%d\n", app->adpcm_suppress_reset_clicks ? 1 : 0);
     fprintf(fp, "bios_patch_flags=0x%08x\n", app->bios_patch_flags);
@@ -1423,6 +1428,7 @@ static bool recreate_emulator_for_path(struct App* app, const char* selected_pat
     cfg.adpcm_buggy_codec_mode = app->adpcm_buggy_codec_mode;
     cfg.adpcm_suppress_reset_clicks = app->adpcm_suppress_reset_clicks ? 1 : 0;
     app->emu = pcfx_headless_create(&cfg);
+    pcfx_headless_set_palette_dots(app->emu, app->palette_dots ? 1 : 0);
     if(!app->emu)
     {
         set_message(app, "Failed to recreate emulator core");
@@ -1707,6 +1713,7 @@ static int menu_item_count(const struct App* app, int tab)
         case MENU_TAB_STATES: return 5;
         case MENU_TAB_CONTROLS: return 11;
         case MENU_TAB_PATCHES: return 1 + (int)PCFX_GamePatchCount();
+        case MENU_TAB_DEVELOPMENT: return 1;
         default: return 0;
     }
 }
@@ -1857,6 +1864,9 @@ static void menu_item_label(const struct App* app, int tab, int index, char* out
                     return;
                 }
             }
+            break;
+        case MENU_TAB_DEVELOPMENT:
+            if(index == 0) { snprintf(out, out_size, "Palette dots emulation: %s", app->palette_dots ? "on" : "off"); return; }
             break;
     }
     snprintf(out, out_size, "%s", label);
@@ -2114,6 +2124,14 @@ static void activate_menu_item(struct App* app)
                     app->state_slot = (app->state_slot + 9) % 10;
                     set_message(app, "State slot %d", app->state_slot);
                     break;
+            }
+            break;
+        case MENU_TAB_DEVELOPMENT:
+            if(idx == 0)
+            {
+                app->palette_dots = !app->palette_dots;
+                pcfx_headless_set_palette_dots(app->emu, app->palette_dots ? 1 : 0);
+                set_message(app, "Palette dots emulation: %s", app->palette_dots ? "on" : "off");
             }
             break;
         case MENU_TAB_PATCHES:
@@ -3025,6 +3043,7 @@ int main(int argc, char** argv)
     cfg.adpcm_buggy_codec_mode = app.adpcm_buggy_codec_mode;
     cfg.adpcm_suppress_reset_clicks = app.adpcm_suppress_reset_clicks ? 1 : 0;
     app.emu = pcfx_headless_create(&cfg);
+    pcfx_headless_set_palette_dots(app.emu, app.palette_dots ? 1 : 0);
     if(!app.emu)
     {
         fprintf(stderr, "pcfx_headless_create failed\n");

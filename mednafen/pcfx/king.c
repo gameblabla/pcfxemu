@@ -1482,13 +1482,14 @@ uint16 FXVCE_Read16(uint32 A)
 #define VCE_MAX_DOTS 64
 static struct { uint16 x; uint32 yuv; } vce_dots[VCE_MAX_DOTS];
 static unsigned vce_ndots;
-static int vce_dots_on = -1;
+/* The frontends' "Palette dots emulation" setting: -1 = follow pcfx_env.palette_dots (PCFX_PALETTE_DOTS), 0 off, 1 on. */
+int KING_PaletteDotsOverride = -1;
 void KING_VCEPaletteWriteAt(const v810_timestamp_t timestamp, v810_timestamp_t lands, uint16 V)
 {
  /* The registers the HuC6261 takes at HSYNC's end (DoHBlankVCECaching): bring KING up to the write, so that a write
   * after that point waits for the next line instead of landing on the one that starts after it. */
  if(fx_vce.AR == 0x00 || (fx_vce.AR >= 0x04 && fx_vce.AR <= 0x15)) KING_Update(timestamp);
- if(vce_dots_on < 0) vce_dots_on = pcfx_env.palette_dots;
+ const int vce_dots_on = (KING_PaletteDotsOverride >= 0) ? KING_PaletteDotsOverride : pcfx_env.palette_dots;
  if(!vce_dots_on || (fx_vce.AR != 0x02)) return;
  const int lg = pcfx_env.palette_dots_log;
  KING_Update(timestamp);

@@ -244,6 +244,14 @@ void pcfx_wasm_set_browser_smooth(uint32_t enabled) { browser_smooth = enabled ?
 /* Console chroma bandwidth (composite/S-Video encoder, U/V only): 1 = on, 0 = raw digital colour (default). */
 extern void KING_SetChromaFilter(bool on);
 extern bool KING_GetChromaFilter(void);
+static uint32_t palette_dots = 0;	/* Development > Palette dots emulation (off by default) */
+__attribute__((export_name("pcfx_wasm_set_palette_dots")))
+void pcfx_wasm_set_palette_dots(uint32_t enabled)
+{
+    palette_dots = enabled ? 1u : 0u;
+    if(emu) pcfx_headless_set_palette_dots(emu, (int)palette_dots);
+}
+
 __attribute__((export_name("pcfx_wasm_set_chroma_filter")))
 void pcfx_wasm_set_chroma_filter(uint32_t enabled) { KING_SetChromaFilter(enabled != 0); }
 __attribute__((export_name("pcfx_wasm_get_chroma_filter")))
@@ -477,6 +485,7 @@ uint32_t pcfx_wasm_start(void)
     emu = pcfx_headless_create(&cfg);
     if(!emu) { set_error(0xE0000001u); return 0; }
     pcfx_headless_set_audio_callback(emu, wasm_audio_callback, NULL);
+    pcfx_headless_set_palette_dots(emu, (int)palette_dots);
     interlace_reset_history();
     pcfx_headless_set_controller_type(emu, (uint8_t)controller_type);
     audio_ring_frames = 0;

@@ -117,6 +117,8 @@ uint32_t pcfx_headless_get_bios_patches(PCFX_Headless* emu);
 void pcfx_headless_set_cd_speed(PCFX_Headless* emu, uint32_t speed);
 uint32_t pcfx_headless_get_cd_speed(PCFX_Headless* emu);
 void pcfx_headless_set_seek_audio_delay(PCFX_Headless* emu, int enabled);
+/* Palette-write dots on the active line; without a call the core follows PCFX_PALETTE_DOTS (default on). */
+void pcfx_headless_set_palette_dots(PCFX_Headless* emu, int enabled);
 int pcfx_headless_get_seek_audio_delay(PCFX_Headless* emu);
 void pcfx_headless_set_adpcm_compat(PCFX_Headless* emu, int buggy_codec_mode, int suppress_reset_clicks);
 int pcfx_headless_get_adpcm_buggy_codec_mode(PCFX_Headless* emu);

@@ -50,6 +50,7 @@ const DEFAULT_CONFIG = {
   audio: { adpcmBuggyMode: 'auto', adpcmSuppressClicks: true, cdSpeed: 2, seekAudioDelay: true },
   biosPatches: { shortIntro: false, english: false, autoLaunch: false },
   gamePatchesOff: [],
+  development: { paletteDots: false },
   enable3D: true,
   controllerType: 'gamepad',
   stateSlot: 0,
@@ -109,6 +110,7 @@ const els = {
   interlaceMode: document.getElementById('interlaceMode'),
   smoothUpscale: document.getElementById('smoothUpscale'),
   chromaFilter: document.getElementById('chromaFilter'),
+  paletteDots: document.getElementById('paletteDots'),
   scanlines: document.getElementById('scanlines'),
   showFps: document.getElementById('showFps'),
   controllerType: document.getElementById('controllerType'),
@@ -191,6 +193,7 @@ function loadConfig() {
           scanlines: !!saved.video?.scanlines,
           showFps: saved.video?.showFps !== false,
         },
+        development: { paletteDots: saved.development?.paletteDots === true },
         audio: {
           adpcmBuggyMode: ['auto', 'off', 'on'].includes(saved.audio?.adpcmBuggyMode) ? saved.audio.adpcmBuggyMode : 'auto',
           adpcmSuppressClicks: saved.audio?.adpcmSuppressClicks !== false,
@@ -291,6 +294,7 @@ function applyWasmCoreOptions() {
   wasm.pcfx_wasm_set_adpcm_compat?.(adpcmBuggyModeValue(), config.audio?.adpcmSuppressClicks === false ? 0 : 1);
   wasm.pcfx_wasm_set_interlace_mode?.(INTERLACE_MODES[config.video?.interlace] ?? INTERLACE_MODES.edi);
   wasm.pcfx_wasm_set_chroma_filter?.(config.video?.chromaFilter === true ? 1 : 0);
+  wasm.pcfx_wasm_set_palette_dots?.(config.development?.paletteDots === true ? 1 : 0);
   pushGamePatchesToCore();
 }
 function biosKindForSystem(system) { return system === 'pcfxga' ? 2 : 1; }
@@ -317,6 +321,7 @@ function applyConfigToControls() {
   if (els.interlaceMode) els.interlaceMode.value = config.video.interlace;
   els.smoothUpscale.checked = config.video.smoothUpscale;
   if (els.chromaFilter) els.chromaFilter.checked = config.video.chromaFilter === true;
+  if (els.paletteDots) els.paletteDots.checked = config.development?.paletteDots === true;
   els.scanlines.checked = config.video.scanlines;
   els.showFps.checked = config.video.showFps;
   if (els.controllerType) els.controllerType.value = config.controllerType === 'mouse' ? 'mouse' : 'gamepad';
@@ -1680,6 +1685,7 @@ function applyRuntimeOptions() {
   config.video.interlace = Object.hasOwn(INTERLACE_MODES, els.interlaceMode?.value) ? els.interlaceMode.value : 'edi';
   config.video.smoothUpscale = els.smoothUpscale.checked;
   config.video.chromaFilter = els.chromaFilter ? els.chromaFilter.checked : false;
+  config.development = { paletteDots: !!els.paletteDots?.checked };
   config.video.scanlines = els.scanlines.checked;
   config.video.showFps = els.showFps.checked;
   config.controllerType = els.controllerType?.value === 'mouse' ? 'mouse' : 'gamepad';
@@ -1815,7 +1821,7 @@ function wireEvents() {
     loadingMedia = false;
   }));
 
-  for (const el of [els.enable3D, els.biosPatchShortIntro, els.biosPatchEnglish, els.biosPatchAutoLaunch, els.adpcmBuggyMode, els.adpcmSuppressClicks, els.cdSpeed, els.seekAudioDelay, els.aspectMode, els.interlaceMode, els.chromaFilter, els.smoothUpscale, els.scanlines, els.showFps, els.controllerType, els.stateSlot, els.touchOpacity].filter(Boolean)) {
+  for (const el of [els.enable3D, els.biosPatchShortIntro, els.biosPatchEnglish, els.biosPatchAutoLaunch, els.adpcmBuggyMode, els.adpcmSuppressClicks, els.cdSpeed, els.seekAudioDelay, els.aspectMode, els.interlaceMode, els.chromaFilter, els.paletteDots, els.smoothUpscale, els.scanlines, els.showFps, els.controllerType, els.stateSlot, els.touchOpacity].filter(Boolean)) {
     el.addEventListener('change', applyRuntimeOptions);
   }
 

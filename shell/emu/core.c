@@ -349,6 +349,12 @@ uint_fast32_t PCFX_GetCDSpeed(void)
  return MDFN_GetPCFXCDSpeed();
 }
 
+extern int KING_PaletteDotsOverride;
+void PCFX_SetPaletteDots(bool enabled)
+{
+ KING_PaletteDotsOverride = enabled ? 1 : 0;
+}
+
 void PCFX_SetSeekAudioDelay(bool enabled)
 {
  MDFN_SetPCFXSeekAudioDelay(enabled ? 1 : 0);

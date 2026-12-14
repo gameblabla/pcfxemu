@@ -43,6 +43,7 @@ uint8_t PCFX_GetControllerTypePort(unsigned port);
 void PCFX_SetCDSpeed(uint_fast32_t speed);
 uint_fast32_t PCFX_GetCDSpeed(void);
 void PCFX_SetSeekAudioDelay(bool enabled);
+void PCFX_SetPaletteDots(bool enabled);	/* palette-write dots on the active line (default off in the UI frontends) */
 bool PCFX_GetSeekAudioDelay(void);
 #ifdef HAVE_HUC6273
 void PCFX_SetHuC6273Enabled(bool enabled);

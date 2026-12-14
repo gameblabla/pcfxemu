@@ -130,6 +130,7 @@ static const char* const g_media_exts[] = {
 #define ID_AUDIO_CD_SPEED_8X    373
 #define ID_AUDIO_CD_SPEED_16X   374
 #define ID_AUDIO_SEEK_DELAY     375
+#define ID_DEV_PALETTE_DOTS     380
 #define ID_INPUT_CONFIGURE       400
 #define ID_INPUT_PORT1_PAD       401
 #define ID_INPUT_PORT1_MOUSE     402
@@ -194,6 +195,7 @@ static int g_adpcm_suppress_reset_clicks = 1;
 #endif
 static int g_cd_speed = 2;
 static int g_seek_audio_delay = 1;
+static int g_palette_dots = 0;	/* Development > Palette dots emulation (off by default) */
 static int g_save_slot = 0;
 static int g_port2_device = 0; /* 0 = pad, 1 = mouse */
 static int g_fullscreen;
@@ -539,6 +541,8 @@ static void save_config(void)
 #endif
     snprintf(tmp, sizeof(tmp), "%d", g_cd_speed);
     WritePrivateProfileStringA("CDROM", "Speed", tmp, g_ini_path);
+    snprintf(tmp, sizeof(tmp), "%d", g_palette_dots);
+    WritePrivateProfileStringA("Development", "PaletteDots", tmp, g_ini_path);
     snprintf(tmp, sizeof(tmp), "%d", g_seek_audio_delay);
     WritePrivateProfileStringA("CDROM", "SeekAudioDelay", tmp, g_ini_path);
     snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)g_open_hotkey_key);
@@ -617,6 +621,7 @@ static void load_config(void)
 #endif
     g_cd_speed = 2;
     g_seek_audio_delay = 1;
+    g_palette_dots = 0;
     g_open_hotkey_key = VK_F10;
     PCFX_Win32_SetScaleMode(2, PCFX_WIN32_SCALE_ASPECT, 0);
     PCFX_Win32_SetVideoBackend(PCFX_WIN32_DEFAULT_VIDEO_BACKEND);
@@ -663,6 +668,7 @@ static void load_config(void)
 #endif
     g_cd_speed = read_ini_int_range("CDROM", "Speed", 2, 1, 16);
     g_seek_audio_delay = read_ini_int_range("CDROM", "SeekAudioDelay", 1, 0, 1) ? 1 : 0;
+    g_palette_dots = read_ini_int_range("Development", "PaletteDots", 0, 0, 1) ? 1 : 0;
     if(g_cd_speed != 1 && g_cd_speed != 2 && g_cd_speed != 4 && g_cd_speed != 8 && g_cd_speed != 16)
     {
         g_config_repair_needed = 1;
@@ -787,6 +793,7 @@ static void apply_core_options(void)
 #endif
     PCFX_SetCDSpeed((uint_fast32_t)g_cd_speed);
     PCFX_SetSeekAudioDelay(g_seek_audio_delay ? true : false);
+    PCFX_SetPaletteDots(g_palette_dots ? true : false);
 #ifdef HAVE_HUC6273
     PCFX_SetHuC6273Enabled(g_huc6273_enabled ? true : false);
 #else
@@ -889,6 +896,7 @@ static void update_menu_checks(void)
         CheckMenuItem(g_audio_menu, ID_AUDIO_SEEK_DELAY,
                       MF_BYCOMMAND | (g_seek_audio_delay ? MF_CHECKED : MF_UNCHECKED));
     }
+    CheckMenuItem(g_menu, ID_DEV_PALETTE_DOTS, MF_BYCOMMAND | (g_palette_dots ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuRadioItem(g_menu, ID_INPUT_PORT1_PAD, ID_INPUT_PORT1_MOUSE,
                        option.type_controller ? ID_INPUT_PORT1_MOUSE : ID_INPUT_PORT1_PAD,
                        MF_BYCOMMAND);
@@ -1144,6 +1152,9 @@ static HMENU build_menu(void)
     AppendMenuA(menu, MF_POPUP, (UINT_PTR)audio, "&Audio");
     AppendMenuA(menu, MF_POPUP, (UINT_PTR)input, "&Input");
     AppendMenuA(menu, MF_POPUP, (UINT_PTR)game_patches, "&Patches");
+    HMENU development = CreatePopupMenu();
+    AppendMenuA(development, MF_STRING, ID_DEV_PALETTE_DOTS, "&Palette dots emulation");
+    AppendMenuA(menu, MF_POPUP, (UINT_PTR)development, "&Development");
     AppendMenuA(menu, MF_POPUP, (UINT_PTR)help, "&Help");
     return menu;
 }
@@ -1410,6 +1421,14 @@ static void set_cd_speed(HWND hwnd, int speed)
     if(speed > 16) speed = 16;
     g_cd_speed = speed;
     PCFX_SetCDSpeed((uint_fast32_t)g_cd_speed);
+    update_menu_checks();
+    save_config();
+}
+
+static void toggle_palette_dots(void)
+{
+    g_palette_dots = !g_palette_dots;
+    PCFX_SetPaletteDots(g_palette_dots ? true : false);
     update_menu_checks();
     save_config();
 }
@@ -2572,6 +2591,7 @@ static void handle_command(HWND hwnd, int id)
         case ID_AUDIO_CD_SPEED_8X: set_cd_speed(hwnd, 8); break;
         case ID_AUDIO_CD_SPEED_16X: set_cd_speed(hwnd, 16); break;
         case ID_AUDIO_SEEK_DELAY: toggle_seek_audio_delay(); break;
+        case ID_DEV_PALETTE_DOTS: toggle_palette_dots(); break;
         case ID_INPUT_CONFIGURE:
             show_input_dialog(hwnd);
             break;
