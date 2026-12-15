@@ -18,6 +18,8 @@
 #include "../mednafen/cdrom/scsicd.h"
 #include "../mednafen/cdrom/cdromif.h"
 #include "../mednafen/cdrom/CDUtility.h"
+#include "../mednafen/cdrom/seektime_pcfx.h"
+#include "../mednafen/settings.h"
 
 static unsigned g_magical_req_irqs;
 static void irq_cb(int v)
@@ -227,6 +229,48 @@ static void make_split_disc(const char *cue_name, const char *rem)
 	fprintf(f, "FILE \"t3.bin\" BINARY\n  TRACK 03 MODE2/2352\n    INDEX 01 00:00:00\n");
 	fprintf(f, "FILE \"t4.bin\" BINARY\n  TRACK 04 MODE2/2352\n    INDEX 01 00:00:00\n");
 	fclose(f);
+}
+
+/* Data, 20000 sectors of audio (sparse), data: room for seeks and for minutes of music. */
+#define LONG_T2 64
+#define LONG_T3 (LONG_T2 + 20000)
+static void make_long_disc(const char *cue_name)
+{
+	char p[600]; FILE *f;
+	fname(p, "l1.bin"); f = fopen(p, "wb"); for(int i = 0; i < LONG_T2; i++) put_sector(f, 1, i, 0x40); fclose(f);
+	fname(p, "l2.bin"); f = fopen(p, "wb"); assert(ftruncate(fileno(f), 20000L * 2352) == 0); fclose(f);
+	fname(p, "l3.bin"); f = fopen(p, "wb"); for(int i = 0; i < 400; i++) put_sector(f, 1, LONG_T3 + i, 0x40); fclose(f);
+	fname(p, cue_name); f = fopen(p, "w");
+	fprintf(f, "FILE \"l1.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n");
+	fprintf(f, "FILE \"l2.bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\n");
+	fprintf(f, "FILE \"l3.bin\" BINARY\n  TRACK 03 MODE1/2352\n    INDEX 01 00:00:00\n");
+	fclose(f);
+}
+
+/* (1 ms steps: SCSICD_Run() takes less than 32768 clocks at a time while CD-DA plays, CDDADiv is 16.16) */
+static void wait_s(unsigned s) { while(s--) for(int i = 0; i < 1000; i++) run(21477); }
+
+/* ms a command takes */
+static double cmd_ms(const uint8_t *cdb, unsigned len, int want)
+{
+	const uint32_t t0 = ts;
+	assert(scsi(cdb, len, NULL, 0, NULL, 0, NULL) == want);
+	return (uint32_t)(ts - t0) / 21477.27;
+}
+static double read_ms(unsigned lba)
+{
+	const uint8_t cdb[10] = { 0x28, 0, lba >> 24, lba >> 16, lba >> 8, lba, 0, 0, 1, 0 };
+	return cmd_ms(cdb, 10, 0);
+}
+static double d8_ms(unsigned lba, int play)
+{
+	const uint8_t cdb[10] = { 0xD8, play, lba >> 24, lba >> 16, lba >> 8, lba, 0, 0, 0, 0 };
+	return cmd_ms(cdb, 10, 0);
+}
+static void stop_time(uint8_t min, uint8_t sec)
+{
+	const uint8_t cdb[10] = { 0xDB, min, sec, 0, 0, 0, 0, 0, 0, 0 };
+	cmd_ms(cdb, 10, 0);
 }
 
 /* The same disc as ONE bin, INDEX times absolute within it. */
@@ -829,6 +873,73 @@ int main(void)
 		pf_ok[1] = 0x02;
 		assert(scsi(pf_ok, 10, NULL, 0, NULL, 0, NULL) != 0);
 		puts("ok  TYPE addressing, up-front EOV, READ CAP/HEADER/SUBQ, 3Bh/3Ch, VERIFY, PREFETCH, 1Bh/DBh");
+	}
+
+	/* ---------- the stop time and CD-DA (DOCUMENTATION: SCSICMD.TXT 1-34, drive firmware $13D1..$13F2, $287A) ---------- */
+	{
+		const double lock = 26 * 16.6667;	/* a stopped motor's lock time; the warm seeks below stay under it */
+		SCSICD_SetTransferRate(153600 * 2);	/* seeks are modelled at the console's 2x only */
+		MDFN_SetPCFXSeekAudioDelay(1);
+		make_long_disc("long.cue");
+		for(int cdr = 0; cdr < 2; cdr++)
+		{
+			PCFX_SetCDMedia(cdr);
+			load("long.cue");
+			read_ms(0); wait_s(8);		/* (the first read after a load starts the motor) */
+			#define PARK() read_ms(0)	/* the head at the start of the disc, the idle count at 0 */
+			PARK();
+			const double warm = read_ms(LONG_T3 + 200);
+
+			/* the stop time counts from the end of the last operation, and 00:00 is never */
+			stop_time(0x00, 0x20);
+			PARK(); wait_s(15); assert(read_ms(LONG_T3 + 200) < warm + lock / 2);
+			PARK(); wait_s(25); assert(read_ms(LONG_T3 + 200) > warm + lock / 2);
+			wait_s(8);
+			/* a stopped motor costs CD-DA its spin-up too, and the READ after it nothing more */
+			PARK(); wait_s(8);
+			const double d8 = d8_ms(LONG_T2 + 8000, 0);
+			PARK(); wait_s(25);
+			const double cold = d8_ms(LONG_T2 + 8000, 0);
+			if(cold <= d8 + lock * 0.9) fprintf(stderr, "D8 warm %.1f cold %.1f ms\n", d8, cold);
+			assert(cold > d8 + lock * 0.9);
+			wait_s(8);
+
+			/* music is not idle time: the stop time passes while it plays, and while it is paused */
+			for(int play = 0; play < 2; play++)
+			{
+				d8_ms(LONG_T2, play); wait_s(5);
+				const double ref = read_ms(LONG_T3 + 200);
+				d8_ms(LONG_T2, play); wait_s(45);
+				const double t = read_ms(LONG_T3 + 200);
+				if(t >= ref + lock / 2) fprintf(stderr, "play %d: %.1f ms, %.1f after 5 s\n", play, t, ref);
+				assert(t < ref + lock / 2);
+			}
+			/* the count starts where the music ends (D8 plays to the lead-out, 10.3 s) */
+			d8_ms(LONG_T3 - 5 * 75, 1); wait_s(8);
+			const double end = read_ms(LONG_T3 + 200);
+			d8_ms(LONG_T3 - 5 * 75, 1); wait_s(22); assert(read_ms(LONG_T3 + 200) < end + lock / 2);
+			d8_ms(LONG_T3 - 5 * 75, 1); wait_s(35); assert(read_ms(LONG_T3 + 200) > end + lock / 2);
+			wait_s(8);
+			stop_time(0x00, 0x00);
+			PARK(); wait_s(700); assert(read_ms(LONG_T3 + 200) < warm + lock / 2);
+
+			/* the READ after music seeks from the music, not from the data read before it */
+			PARK(); d8_ms(LONG_T3 - 2000, 1); wait_s(5);
+			const double near = read_ms(LONG_T3 + 200);
+			PARK(); d8_ms(LONG_T2, 1); wait_s(5);
+			const double far = read_ms(LONG_T3 + 200);
+			if(near + 40 >= far) fprintf(stderr, "near %.1f far %.1f warm %.1f\n", near, far, warm);
+			assert(near + 40 < far);
+		}
+		/* pressed disc, no SET STOP-TIME: the documented 10 minutes */
+		PCFX_SetCDMedia(0);
+		load("long.cue");
+		read_ms(0); wait_s(8);
+		PARK();
+		const double warm = read_ms(LONG_T3 + 200);
+		PARK(); wait_s(590); assert(read_ms(LONG_T3 + 200) < warm + lock / 2);
+		PARK(); wait_s(610); assert(read_ms(LONG_T3 + 200) > warm + lock / 2);
+		puts("ok  stop time: 10 min by default, DBh, 00:00 = never; CD-DA play and pause are not idle; READ seeks from the music");
 	}
 
 	printf("PASS cd_drive_mode_test (%s)\n", dir);

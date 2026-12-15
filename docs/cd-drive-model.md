@@ -97,11 +97,29 @@ Now:
 Fitted to one console's page-6 runs of the FE_game KRAM lab (2026-11-29; `docs/FE_LAB_HW_FIT.md`, constants and reasons
 at the top of `scsicd.c`): the disc's angular position follows emulated time, so a read waits 0..1 revolution for its first
 sector (half a revolution is taken out of the DIAG5 seek table); READ answers after 4 fields (TEST UNIT READY keeps 7);
-the motor stops after 8 s without a READ (a console still spun after 5.1 s idle, 2026-12-10;
-`PCFXEMU_CD_SPINDOWN_MS` overrides), and after it starts, 26 fields to lock and 7x slower sectors for 370 fields; the drive raises REQ 2.5 us after ACK in
+the motor stops after the stop time (below), and after it starts, 26 fields to lock and 7x slower sectors for 370 fields; the drive raises REQ 2.5 us after ACK in
 DATA IN (CPU PIO); it reads ahead up to 32 sectors after a read, and a READ starting inside them skips the seek.  Few
 runs back it (one cold, three warm): treat the numbers as a first fit.  Burned-disc retries (the console's occasional
 70..156 fields) are not modelled.
+
+**Stop time** (`PCFXSpinDownClocks()`, `PCFXEMU_CD_SPINDOWN_MS` overrides): the motor stops once the drive has stood by for
+the stop time, counted from the end of the last operation. Sources: `DOCUMENTATION/JAPANESE_DOCUMENTATION/SCSICMD.TXT`
+1-34 (`DBh` SET STOP-TIME: 10 minutes by default, 00:00 = never) and the drive firmware in `DOCUMENTATION/PCFX_SCSI_Research`
+(Rev A: 10:00 loaded at `$0155`; the timer `$287A` is called from data standby only, `$13F2`, and cleared on entering it,
+`$13DB`).
+
+* CD-DA play, scan and pause are other states of the drive: they never count as idle, and the count restarts when the
+  music ends. (Until 2026-12-15 music counted: on CD-R the first READ after 15 s of it paid a motor start, ~2.7 s for a
+  115 KB program.)
+* Pressed discs use the documented 10 minutes; consoles showed no spin-up after 30 s or after several idle minutes.
+* CD-R keeps a measured 15 s: the KRAM lab's cold page-6 run came after 20..38 s. The documents do not explain that run
+  (the firmware does not know the medium), so it is open.
+* A motor that stopped costs whatever needs it next its 26 fields: a READ, a SEEK, or CD-DA's track search (`D8h`)
+  **[assume]** for the last two.
+
+**The head after CD-DA or SEEK**: they end the read-ahead, so the next READ seeks from where the music was (it used to
+seek from the data read before the music). The sectors already read ahead are dropped at CD-DA **[assume]**: the documents
+only say that MODE SELECT page 29h empties the buffer.
 
 **Selection while CD-DA plays** (fitted 2026-12-01, `PCFX_CD_SEL_TICK=0` turns it off): the drive answers SEL (BSY, then
 the COMMAND phase) only at its next CD-DA sector, every 1/75 s, so a host waits 0..13.3 ms. Not measured on the bus:

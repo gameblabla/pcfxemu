@@ -568,23 +568,31 @@ static int32 PCFXRstHoldClocks(void)
 	const float us = pcfx_env.cd_rst_hold_set ? pcfx_env.cd_rst_hold_us : PCFX_RST_HOLD_US;
 	return PCFX_MSToClocks(us / 1000.0f);
 }
-/* How long the drive may sit without a READ before its motor stops.
+/* How long the drive may stand by before its motor stops (the stop time).
+ * DOCUMENTATION/: SCSICMD.TXT 1-34 (SET STOP-TIME, DBh): the time from the END of an operation to the STOP state, 10
+ * minutes by default, 00:00 = never.  Drive firmware (PCFX_SCSI_Research, Rev A): 10:00 is loaded at power-on ($0155);
+ * the only caller of the stop timer ($287A) is mechanism state 0, data standby ($13F2), and entering that state clears the
+ * count ($13DB).  CD-DA play (state 8) and audio pause (state 7) never reach it, so music is not idle time, however long.
  * Console bounds:
- *  - Pressed disc (FE_game hwtest4 Page 8 (c), 2026-12-12, Blue Breaker +160K seek bypassing read-ahead):
- *    still spinning after 6, 10, 15, 20, and 30 s idle (1252..1548 ms, no spin-up penalty); PDG's D2 saw
- *    spin-down after several idle minutes.
- *  - Burned CD-R (FE_game KRAM lab, tests/fe_lab_test.py): idles 20..38 s before cold page-6 run.
+ *  - Pressed disc: no spin-up after 30 s (FE_game hwtest4 Page 8 (c), 2026-12-12) nor after several idle minutes (PDG's
+ *    D2, pcfx-pdg-mednafen README): the documented 10 minutes.
+ *  - Burned CD-R: FE_game's KRAM lab read cold after 20..38 s (tests/fe_lab_test.py page 6), which the documented time
+ *    does not explain; the measured bound stays until a console run says why.
  * PCFXEMU_CD_SPINDOWN_MS overrides. */
-#define PCFX_SPINDOWN_MS_CDR     15000.0f
-#define PCFX_SPINDOWN_MS_PRESSED 60000.0f
-static int32 PCFX_MSToClocks(float ms);
+#define PCFX_SPINDOWN_MS_CDR     15000.0
+#define PCFX_SPINDOWN_MS_PRESSED 600000.0
+#define PCFX_MOTOR_STOPPED       ((int64)1 << 40)	/* PCFXIdleClocks: stopped, or not known to turn */
 static int64 PCFXSpinDownClocks(void)
 {
+	double ms = PCFX_CDR() ? PCFX_SPINDOWN_MS_CDR : PCFX_SPINDOWN_MS_PRESSED;
+	int64 clocks;
 	if(pcfx_env.cd_spindown_set)
-		return PCFX_MSToClocks(pcfx_env.cd_spindown_ms);
-	if(PCFXStopTimeSet)
-		return PCFXStopTimeClocks ? PCFXStopTimeClocks : ((int64)1 << 50);
-	return PCFX_MSToClocks(PCFX_CDR() ? PCFX_SPINDOWN_MS_CDR : PCFX_SPINDOWN_MS_PRESSED);
+		ms = pcfx_env.cd_spindown_ms;
+	else if(PCFXStopTimeSet)
+		return PCFXStopTimeClocks ? PCFXStopTimeClocks : PCFX_MOTOR_STOPPED - 1;
+	/* not PCFX_MSToClocks(): its int32 ends at 100 s */
+	clocks = ms > 0 ? (int64)(ms * System_Clock / 1000.0) : 0;
+	return clocks < PCFX_MOTOR_STOPPED ? clocks : PCFX_MOTOR_STOPPED - 1;
 }
 
 static int64 pce_lastsapsp_timestamp;
@@ -726,7 +734,7 @@ static void VirtualReset(void)
 	{
 		PCFXUnitAttention = !pcfx_env.cd_no_reset_model;
 		PCFXInitTimer = pcfx_env.cd_no_reset_model ? 0 : PCFX_MSToClocks(1000.0f);
-		PCFXIdleClocks = (int64)1 << 40;	/* motor state unknown after a reset: first read pays the spin-up */
+		PCFXIdleClocks = PCFX_MOTOR_STOPPED;	/* motor state unknown after a reset: first read pays the spin-up */
 		PCFXSpinStart = 0;
 		PCFXReqWait = -1;
 		PCFXStatusPhaseTimer = -1;
@@ -1061,6 +1069,40 @@ static void PCFX_ClearSeekDelay(void)
 	PCFXHasPendingHeadPos = false;
 }
 
+/* An operation that needs the disc turning: the clocks until a stopped motor has locked (0 when it still turns). */
+static int32 PCFXStartMotor(void)
+{
+	int32 lock = 0;
+	if(WhichSystem != SCSICD_PCFX || PCFXLegacyCD)
+		return 0;
+	if(!pcfx_env.cd_no_spinup && PCFXIdleClocks > PCFXSpinDownClocks())
+	{
+		PCFXSpinStart = monotonic_timestamp;
+		lock = PCFX_MSToClocks(PCFX_SPINUP_LOCK_FIELDS * PCFX_FIELD_MS);
+	}
+	PCFXIdleClocks = 0;
+	return lock;
+}
+
+/* Sectors the drive has read ahead since the last READ. */
+static uint32 PCFXReadAheadGot(void)
+{
+	const int64 got = (monotonic_timestamp - PCFXRATime) / PCFX_SectorClocks();
+	const int64 cap = PCFX_ReadAheadSectors();
+	return (uint32)(got < cap ? got : cap);
+}
+
+/* The read-ahead ends here, with the head where it got to.  A READ does this, and so does whatever else moves the head
+ * (CD-DA, SEEK): the next READ then seeks from the music and not from the data read before it. */
+static void PCFXEndReadAhead(void)
+{
+	if(!PCFXRAValid)
+		return;
+	if(PCFX_ShouldEmulateSeek())
+		pcfx_head_pos = PCFXRAStart + PCFXReadAheadGot();
+	PCFXRAValid = false;
+}
+
 static void PCFX_DelayStatusAndMessage(uint8 status, uint8 message, int32 delay_clocks, uint32 target_lba)
 {
 	PCFXDelayedStatus = status;
@@ -1086,7 +1128,7 @@ static void PCFX_SetAudioSeekDelay(uint32 lba, uint8 status, uint8 message)
 {
 	if(PCFX_ShouldDelayCommandSeek())
 	{
-		const int32 seek_clocks = PCFX_MSToClocks(PCFX_CDSeekMS((int)pcfx_head_pos, (int)lba));
+		const int32 seek_clocks = PCFXStartMotor() + PCFX_MSToClocks(PCFX_CDSeekMS((int)pcfx_head_pos, (int)lba));
 		PCFXAudioDelay = PCFX_MSToClocks(120.0f);
 
 		if(seek_clocks > 0)
@@ -1108,9 +1150,12 @@ static void PCFX_SetAudioSeekDelay(uint32 lba, uint8 status, uint8 message)
 
 static void PCFX_SetSeekStatusDelay(uint32 lba, uint8 status, uint8 message)
 {
+	/* (a target the drive already holds keeps the read-ahead) */
+	if(PCFXRAValid && !(lba >= PCFXRAStart && lba - PCFXRAStart < PCFXReadAheadGot()))
+		PCFXEndReadAhead();
 	if(PCFX_ShouldDelayCommandSeek())
 	{
-		const int32 seek_clocks = PCFX_MSToClocks(PCFX_CDSeekMS((int)pcfx_head_pos, (int)lba));
+		const int32 seek_clocks = PCFXStartMotor() + PCFX_MSToClocks(PCFX_CDSeekMS((int)pcfx_head_pos, (int)lba));
 		PCFXAudioDelay = 0;
 		if(seek_clocks > 0)
 			PCFX_DelayStatusAndMessage(status, message, seek_clocks, lba);
@@ -2022,7 +2067,7 @@ static void DoSTARTSTOPUNIT6(const uint8 *cdb)
 		if(!Start)
 		{
 			cdda.CDDAStatus = CDDASTATUS_STOPPED;
-			PCFXIdleClocks = (int64)1 << 40;
+			PCFXIdleClocks = PCFX_MOTOR_STOPPED;
 		}
 		else
 		{
@@ -2043,7 +2088,7 @@ static void DoREZEROUNIT(const uint8 *cdb)
 		}
 		cdda.CDDAStatus = CDDASTATUS_STOPPED;
 		pcfx_head_pos = 0;
-		PCFXIdleClocks = (int64)1 << 40;
+		PCFXIdleClocks = PCFX_MOTOR_STOPPED;
 	}
 	SendStatusAndMessage(STATUS_GOOD, 0x00);
 }
@@ -2939,6 +2984,7 @@ static void DoPABase_Impl(const uint32 lba, const uint32 length, unsigned int st
   }
 
   cdda.CDDAReadPos = 588;
+  PCFXEndReadAhead();
   read_sec = read_sec_start = lba;
   read_sec_end = read_sec_start + length;
 
@@ -3275,6 +3321,7 @@ static void DoPAMSF(const uint8 *cdb)
 	}
 
 	cdda.CDDAReadPos = 588;
+	PCFXEndReadAhead();
 	read_sec = read_sec_start = lba_start;
 	read_sec_end = lba_end;
 
@@ -3387,6 +3434,7 @@ static void DoPATRBase(const uint32 lba, const uint32 length)
 		}
 
 		cdda.CDDAReadPos = 588;
+		PCFXEndReadAhead();
 		read_sec = read_sec_start = lba;
 		read_sec_end = read_sec_start + length;
 
@@ -3543,31 +3591,22 @@ static void DoREADBase(uint32 sa, uint32 sc)
 		PCFXBufferedLeft = 0;
 		if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
 		{
-			if(PCFXRAValid)		/* where the read-ahead got to */
+			if(PCFXRAValid)
 			{
-				int64 got = (monotonic_timestamp - PCFXRATime) / PCFX_SectorClocks();
-				if(got > PCFX_ReadAheadSectors()) got = PCFX_ReadAheadSectors();
-				if(sa >= PCFXRAStart && sa < PCFXRAStart + (uint32)got)
+				const uint32 got = PCFXReadAheadGot();
+				if(sa >= PCFXRAStart && sa < PCFXRAStart + got)
 				{
 					buffered = true;
-					PCFXBufferedLeft = (int32)(PCFXRAStart + (uint32)got - sa);
+					PCFXBufferedLeft = (int32)(PCFXRAStart + got - sa);
 				}
-				if(PCFX_ShouldEmulateSeek())
-					pcfx_head_pos = PCFXRAStart + (uint32)got;
-				PCFXRAValid = false;
+				PCFXEndReadAhead();
 			}
 			PCFXEccStalled = false;
 			/* A read served wholly from the drive's read-ahead buffer answers immediately without spinning up
 			 * the disc (FE_game hwtest4 S15, console 2026-12-12: after 2/6/9/12 s idle, LBA+1 answered in
 			 * 30..34 ms with 1st byte in 6..7 ms; also diagnostic disc D5: 6..8 ms after 5..30 s idle). */
-			if(!(buffered && SectorCount <= (uint32)PCFXBufferedLeft) &&
-			   !pcfx_env.cd_no_spinup && PCFXIdleClocks > PCFXSpinDownClocks())	/* the motor idled and stopped */
-			{
-				PCFXSpinStart = monotonic_timestamp;
-				land += PCFX_MSToClocks(PCFX_SPINUP_LOCK_FIELDS * PCFX_FIELD_MS);
-			}
 			if(!(buffered && SectorCount <= (uint32)PCFXBufferedLeft))
-				PCFXIdleClocks = 0;
+				land += PCFXStartMotor();
 		}
 		CDReadTimer = PCFX_SectorClocks();
 		if(buffered)
@@ -4416,7 +4455,9 @@ static inline void RunPCFXLatency(int32 run_time)
 	if(WhichSystem != SCSICD_PCFX || PCFXLegacyCD)
 		return;
 
-	if(PCFXIdleClocks < ((int64)1 << 40))
+	if(cdda.CDDAStatus != CDDASTATUS_STOPPED)
+		PCFXIdleClocks = 0;		/* playing, scanning or paused: the stop timer does not run (PCFXSpinDownClocks) */
+	else if(PCFXIdleClocks < PCFX_MOTOR_STOPPED)
 		PCFXIdleClocks += run_time;
 	if(PCFXReqWait > 0)
 		PCFXReqWait = PCFXReqWait > run_time ? PCFXReqWait - run_time : 0;
