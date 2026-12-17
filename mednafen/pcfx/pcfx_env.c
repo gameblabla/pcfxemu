@@ -34,6 +34,7 @@ struct PCFXEnv pcfx_env =
  .status_req_us = { -1, -1 }, .bsy_free_us = { -1, -1 },
  .subq_byte_us = -1,
  .cd_disc_id = -1,
+ .xa_dropout_count = 0,
 };
 
 static int env_done;
@@ -143,6 +144,21 @@ void PCFXEnv_Reload(void)
  E->cd_no_reset_model = On("PCFXEMU_CD_NO_RESET_MODEL");
  E->cd_no_spinup = On("PCFXEMU_CD_NO_SPINUP");
  E->cd_legacy = On("PCFXEMU_CD_LEGACY");
+ E->xa_dropout_count = 0;
+ e = S("PCFX_XA_DROPOUT");
+ while(e)
+ {
+  char *end;
+  unsigned long lba = strtoul(e, &end, 10);
+  if(*e < '0' || *e > '9' || lba >= 450000 || (*end && *end != ',') || E->xa_dropout_count >= 32)
+  {
+   fprintf(stderr, "[SCSICD] PCFX_XA_DROPOUT expects up to 32 comma-separated decimal LBAs; disabled\n");
+   E->xa_dropout_count = 0;
+   break;
+  }
+  E->xa_dropout_lba[E->xa_dropout_count++] = (unsigned)lba;
+  e = *end ? end + 1 : NULL;
+ }
  E->cd_trace = On("PCFXEMU_CD_TRACE");
  { unsigned id; e = S("PCFXEMU_CD_DISC_ID"); E->cd_disc_id = (e && sscanf(e, "%x", &id) == 1 && id <= 0xFF) ? (int)id : -1; }
 

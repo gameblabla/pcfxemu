@@ -94,6 +94,8 @@ struct PCFXEnv
  int cd_no_reset_model;         /* PCFXEMU_CD_NO_RESET_MODEL */
  int cd_no_spinup;              /* PCFXEMU_CD_NO_SPINUP */
  int cd_legacy;                 /* PCFXEMU_CD_LEGACY */
+ unsigned xa_dropout_count;     /* PCFX_XA_DROPOUT: first read of each listed LBA */
+ unsigned xa_dropout_lba[32];
  int cd_trace;                  /* PCFXEMU_CD_TRACE */
  int cd_disc_id;                /* PCFXEMU_CD_DISC_ID (hex, -1: none) */
 

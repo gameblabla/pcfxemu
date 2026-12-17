@@ -675,6 +675,28 @@ static bool PCFXHasDelayedStatus;
 static bool PCFXHasPendingHeadPos;
 
 static int32 CDReadTimer;
+/* Optional transient media fault. NEC SCSICMD section 3: XA Form 2
+ * has no P/Q parity. The 2324-byte window delivers the payload even
+ * with a bad EDC. A lost payload here is a diagnostic stimulus, not a
+ * prediction of the physical drive's error rate or concealment pattern. */
+static uint32 XADropoutsUsed;
+
+static void PCFXDropXAPayload(uint8 *raw, uint32 lba)
+{
+    if(raw[15] != 2 || !(raw[18] & 0x20) || memcmp(raw + 16, raw + 20, 4))
+        return;
+    for(unsigned i = 0; i < pcfx_env.xa_dropout_count; i++)
+    {
+        if(lba == pcfx_env.xa_dropout_lba[i] && !(XADropoutsUsed & (1u << i)))
+        {
+            XADropoutsUsed |= 1u << i;
+            memset(raw + 24, 0, 2324);
+            fprintf(stderr, "[SCSICD] injected XA Form 2 dropout at LBA %u\n", lba);
+            break;
+        }
+    }
+}
+
 static uint32 SectorAddr;
 static uint32 SectorCount;
 
@@ -799,6 +821,7 @@ static void VirtualReset(void)
 
 void SCSICD_Power(scsicd_timestamp_t system_timestamp)
 {
+	XADropoutsUsed = 0;
 	memset(&cd, 0, sizeof(scsicd_t));
 	memset(&cd_bus, 0, sizeof(scsicd_bus_t));
 
@@ -4853,6 +4876,9 @@ static inline void RunCDRead(int32 run_time)
                         CommandCCError(SENSEKEY_ILLEGAL_REQUEST, NSE_INVALID_PARAMETER);
                         return;
                     }
+                    if(pcfx_env.xa_dropout_count && WhichSystem == SCSICD_PCFX && !PCFXLegacyCD &&
+                       payload_off == 24 && payload_size == 2324)
+                        PCFXDropXAPayload(tmp_read_buf, SectorAddr);
                     payload = tmp_read_buf + payload_off;
                     SCSI_FIFO_Write(din, payload, payload_size);
 
@@ -5656,12 +5682,14 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 			SFVARN(PCFXStatusReqSeed, "pfx_srseed"),
 			SFVARN(PCFXStatusPhaseTimer, "pfx_stph"),
 			SFVARN(PCFXStatusReqPending, "pfx_streqp"),
+			SFVARN(XADropoutsUsed, "pfx_xa_drop"),
 			SFEND
 		};
 		char lname[64];
 		snprintf(lname, sizeof(lname), "%s_LAT", sname);
 		if(load)
 		{
+			XADropoutsUsed = 0;
 			/* Clear transient/reset-model state first so older savestates lacking this
 			 * optional section do not inherit boot-time PCFXUnitAttention/PCFXInitTimer. */
 			PCFXBsyHoldTimer = -1;
