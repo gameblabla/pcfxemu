@@ -697,6 +697,29 @@ static void PCFXDropXAPayload(uint8 *raw, uint32 lba)
     }
 }
 
+/* Optional drive retry (PCFX_CD_STALL=lba:fields,...): the first time a READ
+ * reaches a listed sector, the drive holds DATA IN with REQ low for that many
+ * fields before delivering it, as a console's drive does while it retries a
+ * marginal sector (burned discs: 70..156 fields now and then, cd-drive-model.md).
+ * A diagnostic stimulus, like PCFX_XA_DROPOUT. */
+static uint32 CDStallsUsed;
+
+static bool PCFXStallSector(uint32 lba)
+{
+    for(unsigned i = 0; i < pcfx_env.cd_stall_count; i++)
+    {
+        if(lba == pcfx_env.cd_stall_lba[i] && !(CDStallsUsed & (1u << i)))
+        {
+            CDStallsUsed |= 1u << i;
+            CDReadTimer = PCFX_MSToClocks(pcfx_env.cd_stall_fields[i] * PCFX_FIELD_MS);
+            if(CDReadTimer <= 0) CDReadTimer = 1;
+            fprintf(stderr, "[SCSICD] injected %u-field drive retry at LBA %u\n", pcfx_env.cd_stall_fields[i], lba);
+            return true;
+        }
+    }
+    return false;
+}
+
 static uint32 SectorAddr;
 static uint32 SectorCount;
 
@@ -822,6 +845,7 @@ static void VirtualReset(void)
 void SCSICD_Power(scsicd_timestamp_t system_timestamp)
 {
 	XADropoutsUsed = 0;
+	CDStallsUsed = 0;
 	memset(&cd, 0, sizeof(scsicd_t));
 	memset(&cd_bus, 0, sizeof(scsicd_bus_t));
 
@@ -4729,6 +4753,9 @@ static inline void RunCDRead(int32 run_time)
 	if(CDReadTimer > 0)
 	{
 		CDReadTimer -= run_time;
+		if(CDReadTimer <= 0 && pcfx_env.cd_stall_count && WhichSystem == SCSICD_PCFX && !PCFXLegacyCD &&
+		   PCFXStallSector(SectorAddr))
+			return;
 		if(CDReadTimer <= 0)
 		{
 			if(SCSI_FIFO_CanWrite(din) < 2352)	// +96 if we find out the PC-FX can read subchannel data along with raw data too. ;)
@@ -5683,6 +5710,7 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 			SFVARN(PCFXStatusPhaseTimer, "pfx_stph"),
 			SFVARN(PCFXStatusReqPending, "pfx_streqp"),
 			SFVARN(XADropoutsUsed, "pfx_xa_drop"),
+			SFVARN(CDStallsUsed, "pfx_cd_stall"),
 			SFEND
 		};
 		char lname[64];
@@ -5690,6 +5718,7 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 		if(load)
 		{
 			XADropoutsUsed = 0;
+			CDStallsUsed = 0;
 			/* Clear transient/reset-model state first so older savestates lacking this
 			 * optional section do not inherit boot-time PCFXUnitAttention/PCFXInitTimer. */
 			PCFXBsyHoldTimer = -1;

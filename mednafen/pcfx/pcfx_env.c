@@ -159,6 +159,30 @@ void PCFXEnv_Reload(void)
   E->xa_dropout_lba[E->xa_dropout_count++] = (unsigned)lba;
   e = *end ? end + 1 : NULL;
  }
+ E->cd_stall_count = 0;
+ e = S("PCFX_CD_STALL");
+ while(e)
+ {
+  char *end;
+  unsigned long lba = strtoul(e, &end, 10), fields;
+  if(*e < '0' || *e > '9' || *end != ':' || lba >= 450000 || E->cd_stall_count >= 32)
+  {
+   fprintf(stderr, "[SCSICD] PCFX_CD_STALL expects up to 32 comma-separated LBA:FIELDS pairs; disabled\n");
+   E->cd_stall_count = 0;
+   break;
+  }
+  e = end + 1;
+  fields = strtoul(e, &end, 10);
+  if(*e < '0' || *e > '9' || (*end && *end != ',') || fields > 3600)
+  {
+   fprintf(stderr, "[SCSICD] PCFX_CD_STALL expects up to 32 comma-separated LBA:FIELDS pairs; disabled\n");
+   E->cd_stall_count = 0;
+   break;
+  }
+  E->cd_stall_lba[E->cd_stall_count] = (unsigned)lba;
+  E->cd_stall_fields[E->cd_stall_count++] = (unsigned)fields;
+  e = *end ? end + 1 : NULL;
+ }
  E->cd_trace = On("PCFXEMU_CD_TRACE");
  { unsigned id; e = S("PCFXEMU_CD_DISC_ID"); E->cd_disc_id = (e && sscanf(e, "%x", &id) == 1 && id <= 0xFF) ? (int)id : -1; }
 

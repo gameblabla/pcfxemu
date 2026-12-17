@@ -96,6 +96,9 @@ struct PCFXEnv
  int cd_legacy;                 /* PCFXEMU_CD_LEGACY */
  unsigned xa_dropout_count;     /* PCFX_XA_DROPOUT: first read of each listed LBA */
  unsigned xa_dropout_lba[32];
+ unsigned cd_stall_count;       /* PCFX_CD_STALL=lba:fields,...: the drive retries that sector once */
+ unsigned cd_stall_lba[32];
+ unsigned cd_stall_fields[32];
  int cd_trace;                  /* PCFXEMU_CD_TRACE */
  int cd_disc_id;                /* PCFXEMU_CD_DISC_ID (hex, -1: none) */
 
