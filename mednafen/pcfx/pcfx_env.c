@@ -183,6 +183,21 @@ void PCFXEnv_Reload(void)
   E->cd_stall_fields[E->cd_stall_count++] = (unsigned)fields;
   e = *end ? end + 1 : NULL;
  }
+ E->cd_bad_count = 0;
+ e = S("PCFX_CD_BAD");
+ while(e)
+ {
+  char *end;
+  unsigned long lba = strtoul(e, &end, 10);
+  if(*e < '0' || *e > '9' || lba >= 450000 || (*end && *end != ',') || E->cd_bad_count >= 32)
+  {
+   fprintf(stderr, "[SCSICD] PCFX_CD_BAD expects up to 32 comma-separated decimal LBAs; disabled\n");
+   E->cd_bad_count = 0;
+   break;
+  }
+  E->cd_bad_lba[E->cd_bad_count++] = (unsigned)lba;
+  e = *end ? end + 1 : NULL;
+ }
  E->cd_trace = On("PCFXEMU_CD_TRACE");
  { unsigned id; e = S("PCFXEMU_CD_DISC_ID"); E->cd_disc_id = (e && sscanf(e, "%x", &id) == 1 && id <= 0xFF) ? (int)id : -1; }
 

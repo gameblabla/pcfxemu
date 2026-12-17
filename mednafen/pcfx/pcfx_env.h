@@ -99,6 +99,8 @@ struct PCFXEnv
  unsigned cd_stall_count;       /* PCFX_CD_STALL=lba:fields,...: the drive retries that sector once */
  unsigned cd_stall_lba[32];
  unsigned cd_stall_fields[32];
+ unsigned cd_bad_count;         /* PCFX_CD_BAD=lba,...: sectors no reread gets (every read fails) */
+ unsigned cd_bad_lba[32];
  int cd_trace;                  /* PCFXEMU_CD_TRACE */
  int cd_disc_id;                /* PCFXEMU_CD_DISC_ID (hex, -1: none) */
 

@@ -697,20 +697,56 @@ static void PCFXDropXAPayload(uint8 *raw, uint32 lba)
     }
 }
 
+/* One reread of a sector the drive could not read: the measured ~4.5 s
+ * (270 fields) before DATA FIELD UNCORRECT at the default retry count of 15
+ * is the first try and 15 rereads, 16.875 fields each.  The drive rereads a
+ * sector at most PCFXMode.retry times (vendor MODE SELECT byte 9, SCSICMD 4:
+ * "a count of zero disables retrying") and then reports MEDIUM ERROR,
+ * unrecovered read error (11h) with the sector in the sense information.
+ * [assume] that every kind of reread (header not found, which is all a
+ * Form 2 sector can fail) costs the same and obeys the count. */
+#define PCFX_RETRY_FIELDS (270.0f / 16.0f)
+
+static void PCFX_DeferCC(float ms, int key, int asc, int ascq);
+static void PCFXSetSenseInfo(uint32 info);
+static void PCFXIncECCErrorCount(void);
+
+static void PCFXGiveUpSector(uint32 lba);
+
 /* Optional drive retry (PCFX_CD_STALL=lba:fields,...): the first time a READ
  * reaches a listed sector, the drive holds DATA IN with REQ low for that many
  * fields before delivering it, as a console's drive does while it retries a
  * marginal sector (burned discs: 70..156 fields now and then, cd-drive-model.md).
- * A diagnostic stimulus, like PCFX_XA_DROPOUT. */
+ * The sector needs that many fields' worth of rereads: more than the retry
+ * count allows and the drive gives up after its last one instead (MEDIUM
+ * ERROR); a later read of the sector is not stalled.  PCFX_CD_BAD=lba,...
+ * lists sectors no reread gets: every READ reaching one fails so.
+ * Diagnostic stimuli, like PCFX_XA_DROPOUT. */
 static uint32 CDStallsUsed;
 
 static bool PCFXStallSector(uint32 lba)
 {
+    for(unsigned i = 0; i < pcfx_env.cd_bad_count; i++)
+    {
+        if(lba == pcfx_env.cd_bad_lba[i])
+        {
+            fprintf(stderr, "[SCSICD] unreadable LBA %u: MEDIUM ERROR after %u rereads\n", lba, PCFXMode.retry);
+            PCFXGiveUpSector(lba);
+            return true;
+        }
+    }
     for(unsigned i = 0; i < pcfx_env.cd_stall_count; i++)
     {
         if(lba == pcfx_env.cd_stall_lba[i] && !(CDStallsUsed & (1u << i)))
         {
             CDStallsUsed |= 1u << i;
+            if(pcfx_env.cd_stall_fields[i] > PCFXMode.retry * PCFX_RETRY_FIELDS)
+            {
+                fprintf(stderr, "[SCSICD] injected %u-field drive retry at LBA %u: past %u rereads, MEDIUM ERROR\n",
+                        pcfx_env.cd_stall_fields[i], lba, PCFXMode.retry);
+                PCFXGiveUpSector(lba);
+                return true;
+            }
             CDReadTimer = PCFX_MSToClocks(pcfx_env.cd_stall_fields[i] * PCFX_FIELD_MS);
             if(CDReadTimer <= 0) CDReadTimer = 1;
             fprintf(stderr, "[SCSICD] injected %u-field drive retry at LBA %u\n", pcfx_env.cd_stall_fields[i], lba);
@@ -4403,6 +4439,16 @@ static void PCFX_DeferCC(float ms, int key, int asc, int ascq)
 	PCFXDeferAscq = ascq;
 }
 
+static void PCFXGiveUpSector(uint32 lba)
+{
+    SCSI_FIFO_Flush(din);
+    cd.data_transfer_done = false;
+    CDReadTimer = 0;
+    PCFXIncECCErrorCount();
+    PCFXSetSenseInfo(lba);
+    PCFX_DeferCC((PCFXMode.retry + 1) * PCFX_RETRY_FIELDS * PCFX_FIELD_MS, SENSEKEY_MEDIUM_ERROR, 0x11, 0x00);
+}
+
 /* A command whose firmware latency has elapsed: apply firmware $0A4E -> $465B precedence, then run it. */
 static void PCFXRunDeferredCommand(void)
 {
@@ -4753,7 +4799,7 @@ static inline void RunCDRead(int32 run_time)
 	if(CDReadTimer > 0)
 	{
 		CDReadTimer -= run_time;
-		if(CDReadTimer <= 0 && pcfx_env.cd_stall_count && WhichSystem == SCSICD_PCFX && !PCFXLegacyCD &&
+		if(CDReadTimer <= 0 && (pcfx_env.cd_stall_count || pcfx_env.cd_bad_count) && WhichSystem == SCSICD_PCFX && !PCFXLegacyCD &&
 		   PCFXStallSector(SectorAddr))
 			return;
 		if(CDReadTimer <= 0)
@@ -4871,7 +4917,7 @@ static inline void RunCDRead(int32 run_time)
 					CDReadTimer = 0;
 					PCFXIncECCErrorCount();
 					PCFXSetSenseInfo(SectorAddr);
-					PCFX_DeferCC(270.0f * PCFX_FIELD_MS, SENSEKEY_MEDIUM_ERROR, 0x11, 0x00);
+					PCFX_DeferCC((PCFXMode.retry + 1) * PCFX_RETRY_FIELDS * PCFX_FIELD_MS, SENSEKEY_MEDIUM_ERROR, 0x11, 0x00);
 				}
 				else if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD &&
 				        !PCFXJudgeSector(tmp_read_buf, SectorAddr))

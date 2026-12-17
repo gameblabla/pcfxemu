@@ -30,3 +30,20 @@ The build before the fix shows one failed read and a picture held 182
 fields; the fixed one holds it 138 fields with no failed read. Four stalls
 in a row (`3933:156,3940:120,3950:120,3960:150`) held the old player's
 picture for good.
+
+## The retry count, and sectors that never read
+
+The drive rereads a failing sector at most as often as its retry count
+allows (vendor MODE SELECT, PF = 0, byte 9; 15 after power-on or a bus
+reset; SCSICMD 4). The measured ~4.5 s before DATA FIELD UNCORRECT at 15
+(the first try and 15 rereads) gives 16.875 fields a reread. A stall
+longer than the count allows (`fields > retry x 16.875`) now ends at
+`(retry + 1) x 16.875` fields with CHECK CONDITION, MEDIUM ERROR,
+unrecovered read error (11h), the sector in the sense information; at the
+default count that is any stall over 253 fields. The Mode 2 sector read
+through an error-correcting window gives up after the same time.
+
+`PCFX_CD_BAD=lba,...` (up to 32 decimal LBAs) lists sectors no reread
+gets, as on a defective burned disc: every READ that reaches one fails
+that way. [assume] Every kind of reread costs the same and obeys the
+count; the console has not been timed at counts other than 15.
