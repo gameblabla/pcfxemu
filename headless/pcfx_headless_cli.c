@@ -16,6 +16,9 @@ struct Command
     bool clear;
     uint16_t set_mask;
     uint16_t clear_mask;
+    bool mouse;              /* MOUSE dx dy [LEFT] [RIGHT]: motion and buttons for the mouse port */
+    int32_t dx, dy;
+    uint16_t buttons;
 };
 
 struct Dump
@@ -50,6 +53,7 @@ static void usage(const char* argv0)
         "  --commands FILE         Apply controller command list before each matching frame\n"
         "  --auto-run              Pulse RUN/START during early boot; useful for PC-FXGA BIOS CD prompts\n"
         "  --pad BUTTONS           Initial pad state, e.g. START+A or 0x0081\n"
+        "  --mouse-port N          Plug a PC-FX mouse into port N (1 or 2) instead of a pad; drive it with MOUSE commands\n"
         "  --horizontal auto|dots|clock  Output 256/341 dots, or 1024-clock mixed mode (default: auto)\n"
         ""
         "  --analog off|component|svideo  Approximate output bandwidth (default: off, raw exact)\n"
@@ -80,6 +84,8 @@ static void usage(const char* argv0)
         "  30 NONE                 absolute state: no buttons at frame 30\n"
         "  60 +A +RIGHT            relative: press A and RIGHT\n"
         "  90 -A -RIGHT            relative: release A and RIGHT\n"
+        "  120 MOUSE 0 24          the mouse (--mouse-port): move by dx dy counts (y down), no buttons\n"
+        "  130 MOUSE 0 0 LEFT      press the left button (LEFT, RIGHT; none listed: released)\n"
         "\n"
         "Button names: A B C X Y Z START SELECT UP DOWN LEFT RIGHT.\n",
         argv0);
@@ -334,10 +340,50 @@ static bool load_commands(const char* path, struct CommandList* commands)
         struct Command cmd;
         memset(&cmd, 0, sizeof(cmd));
         cmd.frame = frame;
+        tok = strtok(NULL, " \t\r\n");
+        {
+            char t[64];
+            uppercase_copy(t, sizeof(t), tok ? tok : "");
+            if(!strcmp(t, "MOUSE"))
+            {
+                char* dx = strtok(NULL, " \t\r\n");
+                char* dy = strtok(NULL, " \t\r\n");
+                char* e1 = NULL;
+                char* e2 = NULL;
+                cmd.mouse = true;
+                if(dx) cmd.dx = (int32_t)strtol(dx, &e1, 0);
+                if(dy) cmd.dy = (int32_t)strtol(dy, &e2, 0);
+                if(!dx || !dy || *e1 || *e2)
+                {
+                    fprintf(stderr, "%s:%u: expected MOUSE dx dy [LEFT] [RIGHT]\n", path, line_no);
+                    fclose(fp);
+                    return false;
+                }
+                for(char* b = strtok(NULL, " \t\r\n"); b; b = strtok(NULL, " \t\r\n"))
+                {
+                    uppercase_copy(t, sizeof(t), b);
+                    if(!strcmp(t, "LEFT")) cmd.buttons |= 1;
+                    else if(!strcmp(t, "RIGHT")) cmd.buttons |= 2;
+                    else
+                    {
+                        fprintf(stderr, "%s:%u: unknown mouse button '%s'\n", path, line_no, b);
+                        fclose(fp);
+                        return false;
+                    }
+                }
+                if(!command_list_push(commands, cmd))
+                {
+                    fprintf(stderr, "out of memory while reading commands\n");
+                    fclose(fp);
+                    return false;
+                }
+                continue;
+            }
+        }
         bool saw_token = false;
         bool saw_relative = false;
         bool saw_absolute = false;
-        for(tok = strtok(NULL, " \t\r\n"); tok; tok = strtok(NULL, " \t\r\n"))
+        for(; tok; tok = strtok(NULL, " \t\r\n"))
         {
             saw_token = true;
             char t[64];
@@ -403,6 +449,11 @@ static bool load_commands(const char* path, struct CommandList* commands)
 
 static void apply_command(PCFX_Headless* emu, const struct Command* cmd)
 {
+    if(cmd->mouse)
+    {
+        pcfx_headless_set_mouse(emu, cmd->dx, cmd->dy, cmd->buttons);
+        return;
+    }
     uint16_t state = pcfx_headless_get_pad(emu, 0);
     if(cmd->clear)
         state = 0;
@@ -540,6 +591,7 @@ int main(int argc, char** argv)
     const char* state_in = NULL;
     const char* state_out = NULL;
     const char* command_file = NULL;
+    int mouse_port = 0;
     const char* game = NULL;
     uint64_t frames = 1;
     int horizontal_width_mode = PCFX_OUTPUT_AUTO;
@@ -653,6 +705,16 @@ int main(int argc, char** argv)
         else if(!strcmp(a, "--pcfx")) bios_mode = 0;
         else if(!strcmp(a, "--pcfxga")) bios_mode = 1;
         else if(!strcmp(a, "--pcfxboot")) pcfxboot = true;
+        else if(!strcmp(a, "--mouse-port"))
+        {
+            mouse_port = atoi(need_arg(&i, argc, argv, a));
+            if(mouse_port != 1 && mouse_port != 2)
+            {
+                fprintf(stderr, "--mouse-port: 1 or 2\n");
+                free(dumps.data);
+                return 2;
+            }
+        }
         else if(!strcmp(a, "--pad"))
         {
             if(!parse_pad_expr(need_arg(&i, argc, argv, a), &initial_pad))
@@ -736,6 +798,8 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    if(mouse_port)
+        pcfx_headless_set_controller_type_port(emu, (unsigned)(mouse_port - 1), 1);
     pcfx_headless_set_horizontal_width_mode(emu, horizontal_width_mode);
     pcfx_headless_set_analog_mode(emu, analog_mode);
     pcfx_headless_set_chroma_filter(emu, chroma_filter);
