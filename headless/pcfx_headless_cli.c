@@ -54,6 +54,7 @@ static void usage(const char* argv0)
         "  --auto-run              Pulse RUN/START during early boot; useful for PC-FXGA BIOS CD prompts\n"
         "  --pad BUTTONS           Initial pad state, e.g. START+A or 0x0081\n"
         "  --mouse-port N          Plug a PC-FX mouse into port N (1 or 2) instead of a pad; drive it with MOUSE commands\n"
+        "  --no-fxbmp              No FX-BMP in the slot: the external backup memory (/CARD) is absent\n"
         "  --horizontal auto|dots|clock  Output 256/341 dots, or 1024-clock mixed mode (default: auto)\n"
         ""
         "  --analog off|component|svideo  Approximate output bandwidth (default: off, raw exact)\n"
@@ -592,6 +593,7 @@ int main(int argc, char** argv)
     const char* state_out = NULL;
     const char* command_file = NULL;
     int mouse_port = 0;
+    int fxbmp = 1;
     const char* game = NULL;
     uint64_t frames = 1;
     int horizontal_width_mode = PCFX_OUTPUT_AUTO;
@@ -705,6 +707,7 @@ int main(int argc, char** argv)
         else if(!strcmp(a, "--pcfx")) bios_mode = 0;
         else if(!strcmp(a, "--pcfxga")) bios_mode = 1;
         else if(!strcmp(a, "--pcfxboot")) pcfxboot = true;
+        else if(!strcmp(a, "--no-fxbmp")) fxbmp = 0;
         else if(!strcmp(a, "--mouse-port"))
         {
             mouse_port = atoi(need_arg(&i, argc, argv, a));
@@ -798,6 +801,7 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    pcfx_headless_set_fxbmp(emu, fxbmp);
     if(mouse_port)
         pcfx_headless_set_controller_type_port(emu, (unsigned)(mouse_port - 1), 1);
     pcfx_headless_set_horizontal_width_mode(emu, horizontal_width_mode);

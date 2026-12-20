@@ -87,6 +87,7 @@ extern char GameName_emu[256];
 void PCFX_Headless_CoreClose(void);
 uint8_t* PCFX_Headless_CoreRAM(size_t* size);
 uint8_t* PCFX_Headless_CoreSaveRAM(size_t* size);
+void PCFX_Headless_CoreSetFXBMP(int plugged);
 
 struct PCFX_Headless
 {
@@ -490,6 +491,12 @@ void pcfx_headless_set_controller_type_port(PCFX_Headless* emu, unsigned port, u
 {
     (void)emu;
     PCFX_SetControllerTypePort(port, type == 1 ? 1 : 0);
+}
+
+void pcfx_headless_set_fxbmp(PCFX_Headless* emu, int plugged)
+{
+    (void)emu;
+    PCFX_Headless_CoreSetFXBMP(plugged);
 }
 
 uint8_t pcfx_headless_get_controller_type_port(PCFX_Headless* emu, unsigned port)

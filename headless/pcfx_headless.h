@@ -61,6 +61,8 @@ void pcfx_headless_set_controller_type(PCFX_Headless* emu, uint8_t type);
 uint8_t pcfx_headless_get_controller_type(PCFX_Headless* emu);
 /* Per-port controller type (port 0/1): 0 = gamepad, 1 = PC-FX mouse. */
 void pcfx_headless_set_controller_type_port(PCFX_Headless* emu, unsigned port, uint8_t type);
+/* plugged 0: no FX-BMP in the slot (its window reads open bus, 0xFF, and takes no writes); 1 by default */
+void pcfx_headless_set_fxbmp(PCFX_Headless* emu, int plugged);
 uint8_t pcfx_headless_get_controller_type_port(PCFX_Headless* emu, unsigned port);
 
 enum

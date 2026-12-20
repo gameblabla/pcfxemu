@@ -485,6 +485,8 @@ static uint16 BackupControl;
 static uint8 SaveRAM[2 * 0x8000]; // BackupRAM + ExBackupRAM
 static uint8* BackupRAM = (uint8*)(SaveRAM + (0x8000 * 0));
 static uint8* ExBackupRAM = (uint8*)(SaveRAM + (0x8000 * 1));
+static int ExBackupPlugged = 1;      // 0: no FX-BMP in the slot (headless --no-fxbmp)
+#define EXBRAM_PLUGGED ExBackupPlugged
 static uint8 ExBusReset; // I/O Register at 0x0700
 
 //static bool BRAMDisabled;	// Cached at game load, don't remove this caching behavior or save game loss may result(if we ever get a GUI).
@@ -3007,6 +3009,11 @@ uint8_t* PCFX_Headless_CoreSaveRAM(size_t* size)
 {
    if(size) *size = sizeof(SaveRAM);
    return SaveRAM;
+}
+
+void PCFX_Headless_CoreSetFXBMP(int plugged)
+{
+   ExBackupPlugged = plugged ? 1 : 0;
 }
 #endif
 
