@@ -51,6 +51,7 @@ struct PCFXEnv
  int scsi_backpressure_stats;   /* PCFX_SCSI_BACKPRESSURE_STATS */
  int king_dma_erratum;          /* PCFX_KING_DMA_ERRATUM=1 */
  int king_pio_erratum;          /* PCFX_KING_PIO_ERRATUM (1; =0 off) */
+ int king_rst_irq_hold;         /* PCFX_KING_RST_IRQ_HOLD (1; =0 off): SCSIBK.I held while RST is asserted */
  int tetsu_follow;              /* PCFX_TETSU_FOLLOW=1 */
  int vce_open_bus;              /* PCFX_VCE_OPEN_BUS */
  int palette_dots;              /* PCFX_PALETTE_DOTS (1; =0 off) */

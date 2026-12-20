@@ -2895,7 +2895,16 @@ static uint16 KING_Read16_impl(const v810_timestamp_t timestamp, uint32 A)
 			{
 			 // SCSI IRQ acknowledge/reset
 			 KINGDBG("SCSI IRQ acknowledge\n");
-			 king->CDInterrupt = FALSE;
+			 /* SCSIBK.I's bus-reset cause is the RST line itself (C6272 §3.3.3, "SCSIバスリセット時"),
+			  * as on the NCR 5380 the KING's SCSI block copies: the dummy read clears the request only
+			  * once RST is let go, and while the program still holds RST it is raised again at once.
+			  * A program that resets the bus with the KING interrupt unmasked (Virgin Angel's port,
+			  * eris_cd_reset after its field interrupt was enabled) never gets back to its own
+			  * RST-release write on the console: the handler is taken again after every RETI and the
+			  * drive stays in reset, black screen and no drive LED (docs/king-rst-irq-hold.md).  The
+			  * BIOS and every disc in tests/official_games_test.py boot as before.
+			  * PCFX_KING_RST_IRQ_HOLD=0 restores the old edge-only latch. */
+			 king->CDInterrupt = (pcfx_env.king_rst_irq_hold && SCSICD_GetRST()) ? TRUE : FALSE;
                          RedoKINGIRQCheck();
 			 ret = 0xFF;
 			}

@@ -21,6 +21,7 @@ struct PCFXEnv pcfx_env =
  .fit_lddrain = 0, .fit_ldadj = -3, .fit_ldwin = 3,
  .watch_max = 64,
  .king_pio_erratum = 1,
+ .king_rst_irq_hold = 1,
  .palette_dots = 1,
  .fit_iow = 6, .fit_ioi = 0, .fit_ior = 4,
  .fit_vdcw = 16, .fit_vdcr = 17,
@@ -100,6 +101,7 @@ void PCFXEnv_Reload(void)
  E->scsi_backpressure_stats = On("PCFX_SCSI_BACKPRESSURE_STATS");
  E->king_dma_erratum = Is1("PCFX_KING_DMA_ERRATUM");
  E->king_pio_erratum = Not0("PCFX_KING_PIO_ERRATUM", 1);
+ E->king_rst_irq_hold = Not0("PCFX_KING_RST_IRQ_HOLD", 1);
  E->tetsu_follow = Is1("PCFX_TETSU_FOLLOW");
  E->vce_open_bus = On("PCFX_VCE_OPEN_BUS");
  E->palette_dots = Not0("PCFX_PALETTE_DOTS", 1);
