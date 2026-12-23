@@ -2,6 +2,7 @@
 #include "pcfx_game_patches.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -52,6 +53,7 @@ static void usage(const char* argv0)
         "  --frames N              Run exactly N emulated frames (default: 1)\n"
         "  --commands FILE         Apply controller command list before each matching frame\n"
         "  --auto-run              Pulse RUN/START during early boot; useful for PC-FXGA BIOS CD prompts\n"
+        "  --swap-disc FRAME FILE  Replace the CD before zero-based FRAME without resetting\n"
         "  --pad BUTTONS           Initial pad state, e.g. START+A or 0x0081\n"
         "  --mouse-port N          Plug a PC-FX mouse into port N (1 or 2) instead of a pad; drive it with MOUSE commands\n"
         "  --no-fxbmp              No FX-BMP in the slot: the external backup memory (/CARD) is absent\n"
@@ -603,6 +605,8 @@ int main(int argc, char** argv)
     uint16_t initial_pad = 0;
     bool have_initial_pad = false;
     bool auto_run = false;
+    const char* swap_path = NULL;
+    uint64_t swap_frame = 0;
     bool disable_3d_hardware = false;
     bool disable_seek_audio_delay = false;
     bool pcfxboot = false;
@@ -658,6 +662,20 @@ int main(int argc, char** argv)
         }
         else if(!strcmp(a, "--frames")) frames = strtoull(need_arg(&i, argc, argv, a), NULL, 0);
         else if(!strcmp(a, "--commands")) command_file = need_arg(&i, argc, argv, a);
+        else if(!strcmp(a, "--swap-disc"))
+        {
+            const char* frame = need_arg(&i, argc, argv, a);
+            char* end;
+            errno = 0;
+            swap_frame = strtoull(frame, &end, 10);
+            if(swap_path || !isdigit((unsigned char)*frame) || *end || errno == ERANGE)
+            {
+                fprintf(stderr, "Expected one --swap-disc FRAME FILE with a decimal frame number\n");
+                free(dumps.data);
+                return 2;
+            }
+            swap_path = need_arg(&i, argc, argv, a);
+        }
         else if(!strcmp(a, "--auto-run")) auto_run = true;
         else if(!strcmp(a, "--screenshot")) screenshot = need_arg(&i, argc, argv, a);
         else if(!strcmp(a, "--y4m")) y4m = need_arg(&i, argc, argv, a);
@@ -757,6 +775,12 @@ int main(int argc, char** argv)
         }
     }
 
+    if(swap_path && swap_frame >= frames)
+    {
+        fprintf(stderr, "Disc swap frame must precede --frames\n");
+        free(dumps.data);
+        return 2;
+    }
     struct CommandList commands;
     memset(&commands, 0, sizeof(commands));
     if(command_file && !load_commands(command_file, &commands))
@@ -857,6 +881,11 @@ int main(int argc, char** argv)
 
     for(uint64_t f = 0; f < frames; f++)
     {
+        if(swap_path && f == swap_frame && !pcfx_headless_swap_disc(emu, swap_path))
+        {
+            fprintf(stderr, "Disc swap failed at frame %llu: %s\n", (unsigned long long)f, pcfx_headless_last_error(emu));
+            goto out;
+        }
         while(next_cmd < commands.count && commands.data[next_cmd].frame == f)
             apply_command(emu, &commands.data[next_cmd++]);
         if(!pcfx_headless_run_frame(emu))
