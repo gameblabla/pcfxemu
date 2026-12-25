@@ -5,7 +5,7 @@
 #include "pcfx_env.h"
 
 /* V810 fit knobs: the defaults are the fitted values (rationale in v810_cpu.c, next to v810_ram_data_n). */
-int v810_fit_refill = 6, v810_fit_unc_seq = 0, v810_fit_unc_data = 1, v810_fit_unc_io = 1, v810_fit_unc_branch = 0, v810_fit_irq_pre = 14,
+int v810_fit_refill = 6, v810_fit_unc_seq = 0, v810_fit_unc_data = 1, v810_fit_unc_io = 2, v810_fit_unc_branch = 0, v810_fit_irq_pre = 14,
     v810_fit_irq_post = 36, v810_fit_rom_wait = 2;
 int v810_fit_fill_lat = 11, v810_fit_fill_word = 1, v810_fit_fill_ahead = 0, v810_fit_fill_bre = 0, v810_fit_fill_ad = 0;
 int v810_fit_div_short = 1;

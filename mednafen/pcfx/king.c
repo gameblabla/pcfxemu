@@ -3404,7 +3404,9 @@ static v810_timestamp_t KING_KBusGrantDeadline(v810_timestamp_t accepted,
   if(KING_RainbowBusyAtK(mbank, delta, fp)) continue;
   if(KING_SCSIBusyAtK(mbank, grant_time)) continue;
   const unsigned i = (grant_time / 4u) & (KING_KBUS_SLOTS - 1u);
-  const bool peripheral = king->KBusSlotSource[bank & 1u][i] && king->KBusSlotTime[bank & 1u][i] == grant_time;
+  /* KBusReserveTaggedBank aligns peripheral/refresh slots to (now+3)&~3, whereas grant_time is on KING's 4-clk dot grid
+   * (which drifts by 1 clk/line since 1365 % 4 == 1). Compare the 4-clk slot index so KBUS_REFRESH blocks every line. */
+  const bool peripheral = king->KBusSlotSource[bank & 1u][i] && (king->KBusSlotTime[bank & 1u][i] >> 2) == (grant_time >> 2);
   if(!peripheral) grants++;
  }
  /* Last grant consumes the dot interval, not merely its leading edge. */
