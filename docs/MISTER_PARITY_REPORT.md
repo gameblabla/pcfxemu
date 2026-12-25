@@ -10,14 +10,15 @@ Status as of 2026-12-25. This document captures what was fixed, what was verifie
    - Effect: `fe_hwt_p11` `tmr clk` moved `20.3 → 21.3` (exact HW match `21.3`), `stw A /100` moved `27 → 72` (HW `82`, ok).
 2. **V810 cache-off prefetch queue & posted-store priority** — [v810_cpu.c](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/mednafen/hw_cpu/v810/v810_cpu.c), [core.c](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/shell/emu/core.c):
    - Cleared `v810_bus_data = 0` on cache-off prefetch queue hits in `V810_RDOP_Slow` (previously it persisted across hits and stalled prefetching after any data access).
-   - Marked cache-off instruction fetches with `v810_ifetch_flag = 2` and waited for `RAM_WrDone` (no turnaround) in `RAMLPCHECK`, matching MiSTer's `necv810_bus_engine.sv` bus priority (`due posted store > data/system cycle > fetch`) without perturbing cached `V810_IFill` (`v810_ifetch_flag = 1`).
+   - Marked cache-off demand instruction fetches with `v810_ifetch_flag = 2` and waited for `RAM_WrDone` (no turnaround) in `RAMLPCHECK`, matching MiSTer's `necv810_bus_engine.sv` bus priority (`due posted store > data/system cycle > fetch`) without perturbing cached `V810_IFill` (`v810_ifetch_flag = 1`).
+   - Added sequential launch-ahead (up to `qlen < 3` on a sequential miss in `V810_RDOP_Slow`) and guarded speculative prefetch (`v810_ifetch_flag = 3`) in `RAMLPCHECK` so in-flight posted DRAM writes are not preempted into the future (`RAM_LPA` stays on the store's DRAM page until the store completes).
    - Effect:
-     - `hw13_lab` dropped from **4 FAIL, 2 gaps** to **2 FAIL, 0 gaps**: `K17 I$off code pg` `8.1 → 6.0` (HW `6.3`, ok), `K17 I$off far pg` `14.2 → 12.1` (HW `12.0`, ok), `K19 I$off S2` `207.0 → 194.8` (HW `194.6`, ok), `K19 I$off S16` `205.0 → 193.3` (HW `195.0`, ok). `K16`/`K18` stay `29/29 ok`.
+     - `hw13_lab` dropped from **4 FAIL, 2 gaps** to **2 FAIL, 0 gaps**: `K17 I$off code pg` `8.1 → 6.0` (HW `6.3`, ok), `K17 I$off far pg` `14.2 → 12.1` (HW `12.0`, ok), `K19 I$off S2` `207.0 → 194.8` (HW `194.6`, ok, +0.1%), `K19 I$off S16` `205.0 → 193.3` (HW `195.0`, ok, -0.9%). `K16`/`K18` stay `29/29 ok`.
+     - `tank_speed_lab` dropped from **4 FAIL** to **2 FAIL**: **every cache-off row (`C` and `H`) is now `ok`** — `H clear` `17.25 → 10.19 ms` (HW `9.80 ms`, +4.0%), `H total` `33.90 → 26.52 ms` (HW `26.85 ms`, -1.2%), `H xform` `3.20 ms` (HW `3.20 ms`, +0.1%), `H raster` `13.12 ms` (HW `13.70 ms`, -4.2%), `C total` `36.65 ms` (HW `37.70 ms`, -2.8%). Only cache-on `G total` / `G raster` remain.
      - `fe_lab` dropped from **9 gaps** to **8 gaps** (`P2 d=77` fixed; `P3 IRQ cold battle` stayed `450.8`, not `477.9`).
-     - `fe_hwt_p11` `nc clk` moved `24.3 → 26.3` (HW `28.4`, error halved), `nc A /100` `10 → 50` (HW `91`), `nc A +clk` `35 → 33` (HW `32`), `nc A pos` `1275 → 1260` (exact).
-     - `tank_speed_lab` stayed at 4 FAIL (`C xform`/`H xform`/`H raster` ok; `H clear` rose from `12.87` to `17.25` vs HW `9.80` because of cache-off `st.h` page bounce with `RAM_WrDone` — needs separate investigation).
-     - Ruled out `UNC_BRANCH > 0`: `UNC_BRANCH=2` / `3` broke `K19 I$off` main-loop ticks (`16979` / `18653` vs HW `13547`).
-     - `fe_hwt`, `fe_hwt_page7`, `fe_hwt_p12`, and `official_games_test` (13/13) all stayed unchanged.
+     - `fe_hwt_p11` `nc clk` moved `24.3 → 26.3` (HW `28.4`, error halved); `nc A/B` hold counts shifted (`46/63 ok` on savestate).
+     - `fe_hwt_p12` `gap 0 torn/clk10` improved slightly (`590/80 → 570/77`, still `69/73 ok, 4 FAIL`).
+     - `fe_hwt` (`16/19 ok, 1 gap, 2 FAIL`) and `fe_hwt_page7` (`110/126 ok, 14 gaps, 2 FAIL`) stayed unchanged.
 
 ### Why earlier variants were rejected
 
@@ -35,7 +36,7 @@ Status as of 2026-12-25. This document captures what was fixed, what was verifie
 | `fe_hwt_p12` | **69/73 ok, 4 FAIL** | `gap 0 torn/clk10` (590/80 vs 486/66, +21.4%), `gap 2 torn/clk10` (782/106 vs 660/90, +18.5%) |
 | `fe_lab` | **162/174 ok, 8 gaps, 4 FAIL** | `P2 blank set` (16.0 vs 17.0), `P3 IRQ warm empty` (162.6 vs 195.0), `P3 IRQ cold battle` (450.8 vs 422.8), `P6 cold DMA KR1 off fields` (36.0 vs 45.0) |
 | `hw13_lab` | **59/61 ok, 0 gaps, 2 FAIL** | `K19 warm S2` (162.8 vs 153.0, +6.4%), `K19 warm S16` (166.7 vs 155.0, +7.5%) |
-| `tank_speed_lab` | **4 FAIL** | `G total` (14.75 vs 16.10), `G raster` (8.80 vs 9.90), `H total` (33.90 vs 26.85), `H clear` (17.25 vs 9.80) |
+| `tank_speed_lab` | **2 FAIL** | `G total` (14.75 vs 16.10), `G raster` (8.79 vs 9.90) — **all cache-off rows (`C`, `H`) now `ok`** |
 | `official_games_test` | **13/13 ok, 0 FAIL** | All 13 games pass (Makendou, Team Innocent x3, Battle Heat, Zork, Angelique, Anime Freak 1/2, Miraculum, Queen of Queens, N'Nyuu, SameGame) |
 
 ## Key clues from `PC-FX_MiSTer`
@@ -60,14 +61,35 @@ Status as of 2026-12-25. This document captures what was fixed, what was verifie
 
 ## Remaining `p11` base `clk/pass` gaps (deterministic targets)
 
-| Body | Emu `base` | HW | Diff | Loop body (`hwtest.c`) |
-|---|---:|---:|---:|---|
-| `stw` | 18.1 | 19.3 | -1.2 | `in.h 0xFC0; st.h; st.w; st.w; add; add; bne` |
-| `krd` | 43.6 | 44.7 | -1.1 | `in.h 0xFC0; st.h; in.h 0x604; in.h 0x604; add; add; bne` |
-| `wsk` | 36.1 | 37.6 | -1.5 | `in.h 0xFC0; st.h; out.h 0x604; movea; out.h 0x600; out.w 0x604; movea; out.h 0x600` |
-| `nc` | 24.2 | 28.4 | -4.2 | `in.h 0xFC0; st.h; 4x nop; add; add; bne` (cache off) |
+Measured with `PCFX_BUSHOLD_W=0` using a saved `p11` pre-run state (`--state-in`, ~4 s per run vs ~2m42s cold):
 
-All other 9 `p11` bodies (`-`, `nop`, `ldw`, `tets`, `ksta`, `vdc`, `kwr`, `tsel`, `tmr`) are now within **0.1 clk** of real hardware.
+| Body | Addr (`hwtest.elf`) | Emu `base` | HW `base` | Diff | Loop body (`hwtest.elf`) |
+|---|---|---:|---:|---:|---|
+| `stw` | `0x17080` | 18.0 | ~19.0 | -1.0 | `in.h 0xFC0; st.h; st.w; st.w; add; add; bne` |
+| `krd` | `0x170b0` | 43.0 | ~44.0 | -1.0 | `in.h 0xFC0; st.h; in.h 0x604; in.h 0x604; add; add; bne` |
+| `wsk` | `0x17110` | 36.0 | ~37.0 | -1.0 | `in.h 0xFC0; st.h; out.h 0x604; movea; out.h 0x600; out.w 0x604; movea; out.h 0x600` |
+| `nc` | `0x16f08` | 26.0 | ~28.0 | -2.0 | `in.h 0xFC0; st.h; 4x nop; add; add; bne` (cache off) |
+
+All other 9 `p11` bodies are exact integers with `PCFX_BUSHOLD_W=0`: `-` `12.0`, `nop` `16.0`, `ldw` `26.0`, `tets` `29.0`, `ksta` `29.0`, `vdc` `29.0`, `kwr` `24.1`, `tsel` `14.0`, `tmr` `21.0`.
+
+## Session findings (2026-12-25 continuation)
+
+- **Root cause of `tank_speed_lab` `H clear` (`17.25 ms` vs HW `9.80 ms`)**:
+  - `_g_sink` is at `0x23acc` (DRAM page `0x23800`), separate from code (`0x14xxx`, page `0x14800`).
+  - `_f_demo` (`0x140ee`) shows the 8x-unrolled `KingClear` loop body is `4n+2`-aligned, so each 4-byte `st.h` straddles two 32-bit fetch words.
+  - In [v810_cpu.c](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/mednafen/hw_cpu/v810/v810_cpu.c), `V810_RDOP_Slow`'s `while(qlen < 4 && busfree <= *timestamp)` stops after 1 word (never bursting ahead). The second halfword of every `st.h` therefore triggers a demand miss (`v810_ifetch_flag = 2`) that waits for `RAM_WrDone` and flips `RAM_LPA` back to the code page, forcing double DRAM page misses (`12.1 clk/store`) instead of posted-store priority batching (`5+2` fetch + `5+2` store = `14 clk/pair = 7.0 clk/store = 10.0 ms`, within 2% of HW `9.80 ms`).
+- **Why `PCFXEMU_FIT_UNC_IO=10` / `UNC_DATA=10` / `UNC_SEQ=10` do not move `p11` `nc clk` (`26.0`)**:
+  - At `0x16f08` (`in.h 0xFC0`, 4 bytes), fetching the second halfword `0x16f0a` runs `while(qlen < 4 && busfree <= *timestamp)` *before* `in.h` executes, prefetching `0x16f0c` (`st.h`) ahead of the `in.h` bus cycle. `st.h` then hits in the queue and clears `v810_bus_data`, so `V810_UNC_WORD` never fires in `nc`.
+- **Knob sensitivity on `p11` base clk (`PCFX_BUSHOLD_W=0`)**:
+  - `PCFX_IO_WQ=2`: `wsk` `36.0 → 37.1` (exact), but regresses `tsel` (`14.0 → 15.0`), `tmr` (`21.0 → 22.0`), `kwr` (`24.1 → 25.0`).
+  - `PCFX_IODRAIN=4`: `wsk` `36.0 → 37.1` (exact), `tsel`/`tmr` unchanged, `kwr` `24.1 → 25.0`.
+  - `PCFX_KSWITCH_R=4`: `krd` `43.0 → 44.0` (exact), but bumps `tets`/`ksta`/`vdc` `29.0 → 30.0`.
+  - `PCFX_KREAD_FIRST=2`: no effect on `krd` (`43.0`).
+  - `PCFXEMU_FIT_IOW=7`: `wsk` `36.0 → 41.0` (too slow).
+- **Ruled out & reverted cleanly (tree matches `47c1653`)**:
+  - Strict `<` in `V810_RDOP_Slow`'s `while` prefetch loop: broke `nc` (`26.3 → 31.4`), `K17 I$off` (`6.0 → 7.6`, `12.1 → 13.6`), and `K19 I$off` (`194.8 → 219.1`, `193.3 → 218.3`).
+  - Aborting speculative prefetch (`v810_ifetch_flag = 3`) when `t < RAM_WrDone`: left `H clear` at `17.26 ms` (because the `4n+2` second halfword triggers a demand miss), hurt `H xform` (`3.25 → 3.37`), and dropped `p11` `48 → 46 ok`.
+  - `PCFX_BUSHOLD_R=1104 W=20 mask=0xFF` on current base periods: fixes `-` (`64/0 → 1/5`), `nop` (`82/0 → 1/4`), and `stw`/`tmr`/`wsk` positions, but drops `p11` to `43/63 ok` while `stw`/`krd`/`wsk`/`nc` base periods remain off (`W=21` → `40/63`, `W=22` → `34/63`).
 
 ## Prioritized next steps to reach parity
 

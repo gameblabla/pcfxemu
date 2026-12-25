@@ -538,9 +538,11 @@ static uint16 __attribute__((noinline)) V810_RDOP_Slow(v810_timestamp_t *timesta
     const uint32 pa = v810_unc_qaddr + (uint32)v810_unc_qlen * 4u;
     if((pa >= 0x00200000u && pa < 0xFFF00000u)) break;
     v810_timestamp_t t = v810_unc_busfree;
-    v810_ifetch_flag = 2;
-    v810_unc_qdata[v810_unc_qlen] = V810_FILLWORD(&t, pa);
+    v810_ifetch_flag = 3;
+    const uint32 pw = V810_FILLWORD(&t, pa);
+    if(v810_ifetch_flag < 0) { v810_ifetch_flag = 0; break; }
     v810_ifetch_flag = 0;
+    v810_unc_qdata[v810_unc_qlen] = pw;
     t += 2;
     v810_unc_qts[v810_unc_qlen] = t;
     v810_unc_busfree = t;
@@ -587,6 +589,24 @@ static uint16 __attribute__((noinline)) V810_RDOP_Slow(v810_timestamp_t *timesta
    v810_unc_qlen = 1;
    v810_unc_busfree = t;
    if(t > *timestamp) *timestamp = t;
+   /* necv810_fetch_stream.sv: a completed sequential fetch with room in the
+    * 4-word queue immediately launches the next words while decode runs. */
+   if(sequential)
+   {
+    v810_timestamp_t pt = t;
+    while(v810_unc_qlen < 3)
+    {
+     const uint32 pa = wa + (uint32)v810_unc_qlen * 4u;
+     if(pa >= 0x00200000u && pa < 0xFFF00000u) break;
+     v810_ifetch_flag = 2;
+     v810_unc_qdata[v810_unc_qlen] = V810_FILLWORD(&pt, pa);
+     v810_ifetch_flag = 0;
+     pt += 2;
+     v810_unc_qts[v810_unc_qlen] = pt;
+     v810_unc_busfree = pt;
+     v810_unc_qlen++;
+    }
+   }
    v810_bus_data = 0;
   }
   v810_unc_word = wa;
