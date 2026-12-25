@@ -622,8 +622,9 @@ static void FitDrainInit(void)
 #define RAMLPCHECK	\
 {					\
   RAMLP_PROFILE				\
-  if(!v810_ifetch_flag && (*timestamp) < RAM_WrDone)	\
-  { KT_SIDE(turn, RAM_WrDone + RAM_TURN_CLK - (*timestamp)) (*timestamp) = RAM_WrDone + RAM_TURN_CLK; } \
+  if((*timestamp) < RAM_WrDone)	\
+  { if(!v810_ifetch_flag) { KT_SIDE(turn, RAM_WrDone + RAM_TURN_CLK - (*timestamp)) (*timestamp) = RAM_WrDone + RAM_TURN_CLK; } \
+    else if(v810_ifetch_flag == 2) { (*timestamp) = RAM_WrDone; } } \
   RAMHOLD				\
   if(!v810_ifetch_flag) { BusLastKING = 0; v810_bus_data = 1; v810_ram_data_n++; if(FitLdDrain < 0) FitDrainInit(); \
    if(FitLdDrain) { const uint32 dr_ = KING_IOBusDrain(*timestamp); if(dr_) { (*timestamp) += dr_ + FitLdDrain - 1; KT_SIDE(ldw, dr_ + FitLdDrain - 1) } } \

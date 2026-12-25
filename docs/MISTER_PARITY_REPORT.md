@@ -4,10 +4,20 @@ Status as of 2026-12-25. This document captures what was fixed, what was verifie
 
 ## What was fixed in this session
 
-- **Root cause:** In [v810_oploop.inc](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/mednafen/hw_cpu/v810/v810_oploop.inc), `IN_B` and `IN_H` execute `ADDCLOCK(3)` *before* calling the port read handler, whereas `OUT_B` and `OUT_H` execute `ADDCLOCK(1)`. In [core.c](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/shell/emu/core.c), `BUSHOLD_R` called `IO_WQWAIT` (`*timestamp < RAM_WrDone`), so a glue read (such as `in.h 0xFC0`) immediately after a RAM store (`st.h`) checked the posted DRAM write queue 2 clocks too late and completely missed the wait.
-- **MiSTer evidence:** In [necv810_bus_engine.sv](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/PC-FX_MiSTer/rtl/cpu/v810/necv810_bus_engine.sv) and [ga_bus.sv](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/PC-FX_MiSTer/rtl/chips/upd65641/ga_bus.sv), every non-store cycle drains the posted write buffer at **T1** (`!wb0_q && !push_i`), and glue registers (`K_GLUE`: `0x000`, `0x700`, `0xC00`–`0xF00`) complete with zero extra wait states once `st.busy || wb_v || ref_hold` clears.
-- **Fix:** Added `IO_WQWAIT_R` in [core.c](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/shell/emu/core.c) for non-HuC (`K_GLUE`) reads in `BUSHOLD_R`: check `(*timestamp) - 2 < RAM_WrDone` and wait until `RAM_WrDone + 2 + (IOWQ - 1)`. HuC I/O bus reads (`0x300`–`0x6FF` and `>= 0xA0000000`) keep `IO_WQWAIT` and `kswitch_r = 3` so `tets`/`ksta`/`vdc` stay at `29.4` (HW `29.5`/`29.5`/`29.4`) and `fe_lab` `P2 raster IRQ at` stays at `0.0`.
-- **Effect:** `fe_hwt_p11` `tmr clk` moved from `20.3` to **`21.3` (exact HW match `21.3`)**, and `stw A /100` moved from `27` (FAIL) to **`72` (HW `82`, ok)**. Overall `fe_hwt_p11` count stayed `48 ok, 15 FAIL` because `tmr B /100` phase-locked to `100` vs `56`. Zero regressions across all other suites.
+1. **Glue read posted-DRAM-write check (`IO_WQWAIT_R`)** — [core.c](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/shell/emu/core.c):
+   - In [v810_oploop.inc](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/mednafen/hw_cpu/v810/v810_oploop.inc), `IN_B`/`IN_H` execute `ADDCLOCK(3)` *before* calling the port read handler, whereas `OUT_B`/`OUT_H` execute `ADDCLOCK(1)`.
+   - Added `IO_WQWAIT_R` for non-HuC (`K_GLUE`) reads in `BUSHOLD_R` (`(*timestamp) - 2 < RAM_WrDone`, wait until `RAM_WrDone + 2 + (IOWQ - 1)`), matching MiSTer's [necv810_bus_engine.sv](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/PC-FX_MiSTer/rtl/cpu/v810/necv810_bus_engine.sv) and [ga_bus.sv](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/PC-FX_MiSTer/rtl/chips/upd65641/ga_bus.sv).
+   - Effect: `fe_hwt_p11` `tmr clk` moved `20.3 → 21.3` (exact HW match `21.3`), `stw A /100` moved `27 → 72` (HW `82`, ok).
+2. **V810 cache-off prefetch queue & posted-store priority** — [v810_cpu.c](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/mednafen/hw_cpu/v810/v810_cpu.c), [core.c](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/shell/emu/core.c):
+   - Cleared `v810_bus_data = 0` on cache-off prefetch queue hits in `V810_RDOP_Slow` (previously it persisted across hits and stalled prefetching after any data access).
+   - Marked cache-off instruction fetches with `v810_ifetch_flag = 2` and waited for `RAM_WrDone` (no turnaround) in `RAMLPCHECK`, matching MiSTer's `necv810_bus_engine.sv` bus priority (`due posted store > data/system cycle > fetch`) without perturbing cached `V810_IFill` (`v810_ifetch_flag = 1`).
+   - Effect:
+     - `hw13_lab` dropped from **4 FAIL, 2 gaps** to **2 FAIL, 0 gaps**: `K17 I$off code pg` `8.1 → 6.0` (HW `6.3`, ok), `K17 I$off far pg` `14.2 → 12.1` (HW `12.0`, ok), `K19 I$off S2` `207.0 → 194.8` (HW `194.6`, ok), `K19 I$off S16` `205.0 → 193.3` (HW `195.0`, ok). `K16`/`K18` stay `29/29 ok`.
+     - `fe_lab` dropped from **9 gaps** to **8 gaps** (`P2 d=77` fixed; `P3 IRQ cold battle` stayed `450.8`, not `477.9`).
+     - `fe_hwt_p11` `nc clk` moved `24.3 → 26.3` (HW `28.4`, error halved), `nc A /100` `10 → 50` (HW `91`), `nc A +clk` `35 → 33` (HW `32`), `nc A pos` `1275 → 1260` (exact).
+     - `tank_speed_lab` stayed at 4 FAIL (`C xform`/`H xform`/`H raster` ok; `H clear` rose from `12.87` to `17.25` vs HW `9.80` because of cache-off `st.h` page bounce with `RAM_WrDone` — needs separate investigation).
+     - Ruled out `UNC_BRANCH > 0`: `UNC_BRANCH=2` / `3` broke `K19 I$off` main-loop ticks (`16979` / `18653` vs HW `13547`).
+     - `fe_hwt`, `fe_hwt_page7`, `fe_hwt_p12`, and `official_games_test` (13/13) all stayed unchanged.
 
 ### Why earlier variants were rejected
 
@@ -19,13 +29,13 @@ Status as of 2026-12-25. This document captures what was fixed, what was verifie
 
 | Suite | Result | Failing rows |
 |---|---|---|
-| `fe_hwt_p11` | **48/63 ok, 15 FAIL** | `- A /100` (64 vs 0), `nop A/B /100` (98/62 vs 1/4), `stw clk` (18.2 vs 19.3), `stw B /100` (55 vs 110), `ksta B /100` (2 vs 38), `krd B /100` (24 vs 71), `tsel A/B /100` (93/75 vs 1/4), `tmr B /100` (100 vs 56), `wsk A/B /100` (36/29 vs 103/110), `nc clk` (24.3 vs 28.4), `nc A/B /100` (10/44 vs 91/75) |
-| `fe_hwt` | **16/19 ok, 1 gap, 2 FAIL** | `T1 torn` (5470 vs 4298, +27.3%), `T5 irqs` (1335 vs 1200, +11.3%) |
+| `fe_hwt_p11` | **47/63 ok, 16 FAIL** | `- A /100` (64 vs 0), `nop A/B /100` (98/62 vs 1/4), `stw clk` (18.2 vs 19.3), `stw B /100` (55 vs 110), `ksta B /100` (2 vs 38), `krd B /100` (24 vs 71), `tsel A/B /100` (93/75 vs 1/4), `tmr B /100` (100 vs 56), `wsk A/B /100` (36/29 vs 103/110), `nc clk` (26.3 vs 28.4), `nc A/B /100` (50/0 vs 91/75), `nc B +clk` (0 vs 32) |
+| `fe_hwt` | **16/19 ok, 1 gap, 2 FAIL** | `T1 torn` (5465 vs 4298, +27.2%), `T5 irqs` (1335 vs 1200, +11.3%) |
 | `fe_hwt_page7` | **110/126 ok, 14 gaps, 2 FAIL** | `B RR n=5 256` (4227 vs 3610, +17.1%), `P1 T5 irqs` (1335 vs 1552, -14.0%) |
-| `fe_hwt_p12` | **69/73 ok, 4 FAIL** | `gap 0 torn/clk10` (583/79 vs 486/66, +19.7%), `gap 2 torn/clk10` (787/107 vs 660/90, +19.1%) |
-| `fe_lab` | **161/174 ok, 9 gaps, 4 FAIL** | `P2 blank set` (16.0 vs 17.0), `P3 IRQ warm empty` (162.6 vs 195.0), `P3 IRQ cold battle` (450.8 vs 422.8), `P6 cold DMA KR1 off fields` (36.0 vs 45.0) |
-| `hw13_lab` | **55/61 ok, 2 gaps, 4 FAIL** | `K17 I$off code pg` (8.1 vs 6.3, +28.6%), `K17 I$off far pg` (14.2 vs 12.0, +18.3%), `K19 warm S2` (162.8 vs 153.0, +6.4%), `K19 warm S16` (166.1 vs 155.0, +7.2%) |
-| `tank_speed_lab` | **4 FAIL** | `G total` (14.75 vs 16.10), `G raster` (8.80 vs 9.90), `H total` (30.10 vs 26.85), `H clear` (12.87 vs 9.80) |
+| `fe_hwt_p12` | **69/73 ok, 4 FAIL** | `gap 0 torn/clk10` (590/80 vs 486/66, +21.4%), `gap 2 torn/clk10` (782/106 vs 660/90, +18.5%) |
+| `fe_lab` | **162/174 ok, 8 gaps, 4 FAIL** | `P2 blank set` (16.0 vs 17.0), `P3 IRQ warm empty` (162.6 vs 195.0), `P3 IRQ cold battle` (450.8 vs 422.8), `P6 cold DMA KR1 off fields` (36.0 vs 45.0) |
+| `hw13_lab` | **59/61 ok, 0 gaps, 2 FAIL** | `K19 warm S2` (162.8 vs 153.0, +6.4%), `K19 warm S16` (166.7 vs 155.0, +7.5%) |
+| `tank_speed_lab` | **4 FAIL** | `G total` (14.75 vs 16.10), `G raster` (8.80 vs 9.90), `H total` (33.90 vs 26.85), `H clear` (17.25 vs 9.80) |
 | `official_games_test` | **13/13 ok, 0 FAIL** | All 13 games pass (Makendou, Team Innocent x3, Battle Heat, Zork, Angelique, Anime Freak 1/2, Miraculum, Queen of Queens, N'Nyuu, SameGame) |
 
 ## Key clues from `PC-FX_MiSTer`

@@ -538,7 +538,7 @@ static uint16 __attribute__((noinline)) V810_RDOP_Slow(v810_timestamp_t *timesta
     const uint32 pa = v810_unc_qaddr + (uint32)v810_unc_qlen * 4u;
     if((pa >= 0x00200000u && pa < 0xFFF00000u)) break;
     v810_timestamp_t t = v810_unc_busfree;
-    v810_ifetch_flag = 1;
+    v810_ifetch_flag = 2;
     v810_unc_qdata[v810_unc_qlen] = V810_FILLWORD(&t, pa);
     v810_ifetch_flag = 0;
     t += 2;
@@ -569,13 +569,15 @@ static uint16 __attribute__((noinline)) V810_RDOP_Slow(v810_timestamp_t *timesta
    }
    if(v810_unc_qts[0] > *timestamp) *timestamp = v810_unc_qts[0];
    d32 = v810_unc_qdata[0];
+   /* Queue hit: the bus is free for prefetch again once *timestamp passes the last access. */
+   v810_bus_data = 0;
   }
   else
   {
    const int sequential = (v810_unc_qlen > 0 && wa == v810_unc_qaddr + (uint32)v810_unc_qlen * 4u);
    v810_timestamp_t t = (*timestamp > v810_unc_busfree) ? *timestamp : v810_unc_busfree;
    if(v810_bus_data) t += V810_UNC_WORD;
-   v810_ifetch_flag = 1;
+   v810_ifetch_flag = 2;
    d32 = V810_FILLWORD(&t, wa);
    v810_ifetch_flag = 0;
    t += sequential ? 2 : 2;
