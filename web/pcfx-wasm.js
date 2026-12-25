@@ -64,6 +64,7 @@ const els = {
   modal: document.getElementById('startupModal'),
   startupError: document.getElementById('startupError'),
   openStartup: document.getElementById('openStartup'),
+  closeStartup: document.getElementById('closeStartup'),
   menuToggle: document.getElementById('menuToggle'),
   closeMenu: document.getElementById('closeMenu'),
   sideMenu: document.getElementById('sideMenu'),
@@ -346,11 +347,11 @@ function requireSelectedBios(system) {
   if (system === 'auto') {
     const pcfx = manifest.bios?.pcfx || null;
     const pcfxga = manifest.bios?.pcfxga || null;
-    if (!pcfx && !pcfxga) throw new Error('At least one BIOS is required for Auto mode');
+    if (!pcfx && !pcfxga) return { name: 'Built-in HLE BIOS', auto: true, hle: true };
     return { name: pcfx && pcfxga ? 'Auto BIOS selection' : (pcfx || pcfxga).name, auto: true };
   }
   const entry = manifest.bios?.[system];
-  if (!entry) throw new Error(`${displaySystemName(system)} BIOS is missing`);
+  if (!entry) return { name: 'Built-in HLE BIOS', hle: true };
   return entry;
 }
 
@@ -755,11 +756,15 @@ async function loadStoredBios(system) {
   if (system === 'auto') {
     const pcfx = await loadOne('pcfx');
     const pcfxga = await loadOne('pcfxga');
-    loaded = { name: pcfx && pcfxga ? 'Auto BIOS selection' : (pcfx || pcfxga)?.name || 'Auto BIOS selection', auto: true, pcfx, pcfxga };
+    if (pcfx || pcfxga) {
+      loaded = { name: pcfx && pcfxga ? 'Auto BIOS selection' : (pcfx || pcfxga)?.name || 'Auto BIOS selection', auto: true, pcfx, pcfxga };
+    } else {
+      loaded = { name: 'Built-in HLE BIOS', auto: true, hle: true };
+    }
   } else {
     loaded = await loadOne(system);
+    if (!loaded) loaded = { name: 'Built-in HLE BIOS', hle: true };
   }
-  if (!loaded) throw new Error(`${displaySystemName(system)} BIOS is missing`);
   activeBios = loaded;
   return loaded;
 }
@@ -1648,7 +1653,7 @@ async function clearAllStorage() {
   clearAudioQueue();
   clearCanvasToBlack();
   updateStorageStatus('browser storage cleared', 'warn');
-  els.modal.classList.add('open');
+  els.modal.classList.remove('open');
   renderOnce();
 }
 
@@ -1732,6 +1737,7 @@ function wireEvents() {
   document.querySelectorAll('input[name="startupSystemMode"]').forEach(r => r.addEventListener('change', () => setSystemMode(selectedStartupSystem())));
 
   els.openStartup.addEventListener('click', () => els.modal.classList.add('open'));
+  els.closeStartup?.addEventListener('click', () => els.modal.classList.remove('open'));
   els.menuToggle.addEventListener('click', () => { if (document.pointerLockElement === els.canvas) document.exitPointerLock?.(); toggleSideMenu(); });
   els.closeMenu.addEventListener('click', () => setSideMenuOpen(false));
   els.fullscreenToggle.addEventListener('click', () => setFullscreen(!document.fullscreenElement));
@@ -1995,14 +2001,15 @@ async function boot() {
   if (config.systemMode === 'auto' ? (manifest.bios?.pcfx || manifest.bios?.pcfxga) : manifest.bios?.[config.systemMode]) {
     try {
       await loadStoredBios(config.systemMode);
-      els.modal.classList.remove('open');
     } catch (e) {
-      els.modal.classList.add('open');
       els.startupError.textContent = e.message;
+      updateStorageStatus(`BIOS load failed, using HLE BIOS: ${e.message}`, 'warn');
     }
   } else {
-    els.modal.classList.add('open');
+    activeBios = { name: 'Built-in HLE BIOS', hle: true };
+    updateStorageStatus('No BIOS stored; built-in HLE BIOS will be used (open BIOS manager to add a real BIOS)', 'warn');
   }
+  els.modal.classList.remove('open');
   frameRequest = requestAnimationFrame(tick);
 }
 

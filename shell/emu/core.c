@@ -1179,7 +1179,7 @@ static bool LoadCommon(CDIFList *CDInterfaces)
   {
    if(hle_mode == 0)
    {
-    fprintf(stderr, "[HLE BIOS] No PC-FX BIOS image found; falling back to native HLE BIOS.\n");
+    fprintf(stderr, "[HLE BIOS] WARNING: No PC-FX BIOS image found; forcing native HLE BIOS. Do not rely on HLE BIOS for accuracy unless a real BIOS is provided.\n");
     use_hle = true;
    }
    else

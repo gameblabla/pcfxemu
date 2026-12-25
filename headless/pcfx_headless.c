@@ -51,6 +51,7 @@ void PCFX_SetPreferFXGABIOS(bool enabled);
 void PCFX_SetSystemMode(int mode);
 void PCFX_SetHLEBIOSMode(int mode);
 int PCFX_GetHLEBIOSMode(void);
+bool PCFX_IsUsingHLEBIOS(void);
 void PCFX_SetControllerType(uint8_t type);
 uint8_t PCFX_GetControllerType(void);
 void PCFX_SetControllerTypePort(unsigned port, uint8_t type);
@@ -635,6 +636,12 @@ int pcfx_headless_get_hle_bios(PCFX_Headless* emu)
 {
     (void)emu;
     return PCFX_GetHLEBIOSMode();
+}
+
+int pcfx_headless_is_using_hle_bios(const PCFX_Headless* emu)
+{
+    (void)emu;
+    return PCFX_IsUsingHLEBIOS() ? 1 : 0;
 }
 
 uint32_t pcfx_headless_get_bios_patches(PCFX_Headless* emu)

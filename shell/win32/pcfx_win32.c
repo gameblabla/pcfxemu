@@ -74,6 +74,8 @@ static const char* const g_media_exts[] = {
 #define ID_SYSTEM_MODE_FXGA      211
 #define ID_SYSTEM_MODE_AUTO      212
 #define ID_SYSTEM_HUC6273        213
+#define ID_SYSTEM_BIOS_HLE       214
+#define ID_SYSTEM_BIOS_LLE       215
 #define ID_SYSTEM_PATCH_SHORTINTRO 220
 #define ID_SYSTEM_PATCH_ENGLISH    221
 #define ID_SYSTEM_PATCH_AUTOLAUNCH 222
@@ -187,6 +189,7 @@ static int g_transition_mute_depth;
 static int g_effective_audio_muted = -1;
 static int g_core_initialized;
 static int g_system_mode = 2; /* 0=PC-FX, 1=FXGA, 2=Auto */
+static int g_hle_bios = 0; /* 0=auto (LLE if present else HLE), 1=HLE, 2=LLE */
 static int g_huc6273_enabled = 1;
 static uint32_t g_bios_patch_flags = 0;
 #ifdef PCFX_ADPCM_COMPAT_OPTIONS
@@ -437,6 +440,15 @@ static int folder_has_bios_for_mode(const char* folder)
     return folder_has_bios_kind(folder, 0) || folder_has_bios_kind(folder, 1);
 }
 
+static int win32_has_any_bios(void)
+{
+    if(folder_has_bios_kind(g_exe_dir, 0) || folder_has_bios_kind(g_exe_dir, 1))
+        return 1;
+    if(g_common_doc_dir[0] && (folder_has_bios_kind(g_common_doc_dir, 0) || folder_has_bios_kind(g_common_doc_dir, 1)))
+        return 1;
+    return 0;
+}
+
 static int select_bios_root(char* out, size_t out_size)
 {
     if(folder_has_bios_for_mode(g_exe_dir))
@@ -516,6 +528,8 @@ static void save_config(void)
     WritePrivateProfileStringA("Config", "PixelFormat", PCFX_Win32_GetPixelFormatName(), g_ini_path);
     snprintf(tmp, sizeof(tmp), "%d", g_system_mode);
     WritePrivateProfileStringA("System", "Mode", tmp, g_ini_path);
+    snprintf(tmp, sizeof(tmp), "%d", g_hle_bios);
+    WritePrivateProfileStringA("System", "HLEBIOS", tmp, g_ini_path);
     snprintf(tmp, sizeof(tmp), "%d", g_huc6273_enabled);
     WritePrivateProfileStringA("System", "HuC6273", tmp, g_ini_path);
     snprintf(tmp, sizeof(tmp), "%lu", (unsigned long)g_bios_patch_flags);
@@ -635,6 +649,7 @@ static void load_config(void)
     }
 
     g_system_mode = read_ini_int_range("System", "Mode", 2, 0, 2);
+    g_hle_bios = read_ini_int_range("System", "HLEBIOS", 0, 0, 2);
     g_huc6273_enabled = read_ini_int_range("System", "HuC6273", 1, 0, 1) ? 1 : 0;
     g_bios_patch_flags = (uint32_t)read_ini_int_range("System", "BIOSPatches", 0, 0,
         (int)(PCFX_BIOS_PATCH_SHORTINTRO | PCFX_BIOS_PATCH_ENGLISH | PCFX_BIOS_PATCH_AUTOLAUNCH));
@@ -785,6 +800,7 @@ void Clean(void)
 static void apply_core_options(void)
 {
     PCFX_SetSystemMode(g_system_mode);
+    PCFX_SetHLEBIOSMode(win32_has_any_bios() ? g_hle_bios : 1);
     PCFX_SetBIOSPatches(g_bios_patch_flags);
     PCFX_SetControllerTypePort(1, (uint8_t)g_port2_device);
 #ifdef PCFX_ADPCM_COMPAT_OPTIONS
@@ -825,6 +841,14 @@ static void update_menu_checks(void)
     CheckMenuRadioItem(g_menu, ID_SYSTEM_MODE_PCFX, ID_SYSTEM_MODE_AUTO,
                        g_system_mode == 0 ? ID_SYSTEM_MODE_PCFX : g_system_mode == 1 ? ID_SYSTEM_MODE_FXGA : ID_SYSTEM_MODE_AUTO,
                        MF_BYCOMMAND);
+    {
+        int has_bios = win32_has_any_bios();
+        int effective_hle = has_bios ? g_hle_bios : 1;
+        EnableMenuItem(g_menu, ID_SYSTEM_BIOS_LLE, MF_BYCOMMAND | (has_bios ? MF_ENABLED : MF_GRAYED));
+        CheckMenuRadioItem(g_menu, ID_SYSTEM_BIOS_HLE, ID_SYSTEM_BIOS_LLE,
+                           effective_hle == 1 ? ID_SYSTEM_BIOS_HLE : ID_SYSTEM_BIOS_LLE,
+                           MF_BYCOMMAND);
+    }
     CheckMenuItem(g_menu, ID_SYSTEM_HUC6273, MF_BYCOMMAND | (g_huc6273_enabled ? MF_CHECKED : MF_UNCHECKED));
     if(g_bios_patch_menu)
     {
@@ -1026,6 +1050,9 @@ static HMENU build_menu(void)
     AppendMenuA(system, MF_STRING, ID_SYSTEM_MODE_AUTO, "BIOS mode: &Auto");
     AppendMenuA(system, MF_STRING, ID_SYSTEM_MODE_PCFX, "BIOS mode: PC-&FX");
     AppendMenuA(system, MF_STRING, ID_SYSTEM_MODE_FXGA, "BIOS mode: PC-FX&GA");
+    AppendMenuA(system, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(system, MF_STRING, ID_SYSTEM_BIOS_HLE, "BIOS engine: &HLE (built-in)");
+    AppendMenuA(system, MF_STRING, ID_SYSTEM_BIOS_LLE, "BIOS engine: &LLE (real BIOS)");
     AppendMenuA(system, MF_SEPARATOR, 0, NULL);
     AppendMenuA(system, MF_STRING, ID_SYSTEM_HUC6273, "Enable HuC6273 / Aurora 3D chip");
     AppendMenuA(system, MF_SEPARATOR, 0, NULL);
@@ -1510,8 +1537,15 @@ static int check_bios_or_message(HWND hwnd, const char* media_path)
     int ok = select_bios_root_for_request(media_path, root, sizeof(root));
     if(!ok)
     {
-        show_missing_bios_message(hwnd);
-        return 0;
+        if(!win32_has_any_bios() || g_hle_bios == 1)
+        {
+            safe_copy(root, sizeof(root), g_exe_dir);
+        }
+        else
+        {
+            show_missing_bios_message(hwnd);
+            return 0;
+        }
     }
     safe_copy(home_path, sizeof(home_path), root);
     join_path(conf_path, sizeof(conf_path), home_path, "conf");
@@ -2459,6 +2493,21 @@ static void handle_command(HWND hwnd, int id)
             apply_core_options();
             update_menu_checks();
             save_config();
+            break;
+        case ID_SYSTEM_BIOS_HLE:
+            g_hle_bios = 1;
+            apply_core_options();
+            update_menu_checks();
+            save_config();
+            break;
+        case ID_SYSTEM_BIOS_LLE:
+            if(win32_has_any_bios())
+            {
+                g_hle_bios = 2;
+                apply_core_options();
+                update_menu_checks();
+                save_config();
+            }
             break;
         case ID_SYSTEM_HUC6273:
             g_huc6273_enabled = !g_huc6273_enabled;

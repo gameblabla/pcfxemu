@@ -1426,7 +1426,7 @@ static bool recreate_emulator_for_path(struct App* app, const char* selected_pat
     cfg.sound_rate = 44100;
     cfg.disable_3d_hardware = app->enable_3d_hardware ? 0 : 1;
     cfg.prefer_fxga_bios = app->system_mode;
-    cfg.hle_bios = app->hle_bios;
+    cfg.hle_bios = pcfx_bios_exists_in_dir(app->bios_dir) ? app->hle_bios : 1;
     cfg.bios_patch_flags = app->bios_patch_flags;
     cfg.cd_speed = normalize_cd_speed(app->cd_speed);
     cfg.disable_seek_audio_delay = app->seek_audio_delay ? 0 : 1;
@@ -1712,7 +1712,7 @@ static int menu_item_count(const struct App* app, int tab)
 #else
         case MENU_TAB_MEDIA: return (int)ARRAY_SIZE(k_media_actions);
 #endif
-        case MENU_TAB_SYSTEM: return 9;
+        case MENU_TAB_SYSTEM: return 10;
         case MENU_TAB_VIDEO: return 9;
         case MENU_TAB_AUDIO: return 4;
         case MENU_TAB_STATES: return 5;
@@ -1797,9 +1797,19 @@ static void menu_item_label(const struct App* app, int tab, int index, char* out
                 case 3: label = "Soft reset current system"; break;
                 case 4: label = "Reload current media"; break;
                 case 5: snprintf(out, out_size, "BIOS path: %.86s", app->bios_dir[0] ? app->bios_dir : "."); return;
-                case 6: snprintf(out, out_size, "BIOS patch: short intro / faster boot: %s", (app->bios_patch_flags & PCFX_BIOS_PATCH_SHORTINTRO) ? "on" : "off"); return;
-                case 7: snprintf(out, out_size, "BIOS patch: partial English menus: %s", (app->bios_patch_flags & PCFX_BIOS_PATCH_ENGLISH) ? "on" : "off"); return;
-                case 8: snprintf(out, out_size, "BIOS patch: auto-launch CD: %s", (app->bios_patch_flags & PCFX_BIOS_PATCH_AUTOLAUNCH) ? "on" : "off"); return;
+                case 6:
+                    if(!pcfx_bios_exists_in_dir(app->bios_dir))
+                        snprintf(out, out_size, "BIOS engine: HLE (no BIOS found)");
+                    else if(app->hle_bios == 1)
+                        snprintf(out, out_size, "BIOS engine: HLE (built-in)");
+                    else if(app->hle_bios == 2)
+                        snprintf(out, out_size, "BIOS engine: LLE (real BIOS)");
+                    else
+                        snprintf(out, out_size, "BIOS engine: Auto (LLE, fallback HLE)");
+                    return;
+                case 7: snprintf(out, out_size, "BIOS patch: short intro / faster boot: %s", (app->bios_patch_flags & PCFX_BIOS_PATCH_SHORTINTRO) ? "on" : "off"); return;
+                case 8: snprintf(out, out_size, "BIOS patch: partial English menus: %s", (app->bios_patch_flags & PCFX_BIOS_PATCH_ENGLISH) ? "on" : "off"); return;
+                case 9: snprintf(out, out_size, "BIOS patch: auto-launch CD: %s", (app->bios_patch_flags & PCFX_BIOS_PATCH_AUTOLAUNCH) ? "on" : "off"); return;
             }
             break;
         case MENU_TAB_VIDEO:
@@ -2020,16 +2030,29 @@ static void activate_menu_item(struct App* app)
                     set_message(app, "BIOS path: %s", app->bios_dir[0] ? app->bios_dir : ".");
                     break;
                 case 6:
+                    if(!pcfx_bios_exists_in_dir(app->bios_dir))
+                    {
+                        app->hle_bios = 1;
+                        set_message(app, "No BIOS found; stuck on HLE BIOS");
+                    }
+                    else
+                    {
+                        app->hle_bios = (app->hle_bios == 1) ? 2 : 1;
+                        set_message(app, "BIOS engine: %s", app->hle_bios == 1 ? "HLE (built-in)" : "LLE (real BIOS)");
+                        reload_current_media_keep_menu(app);
+                    }
+                    break;
+                case 7:
                     app->bios_patch_flags ^= PCFX_BIOS_PATCH_SHORTINTRO;
                     pcfx_headless_set_bios_patches(app->emu, app->bios_patch_flags);
                     set_message(app, "BIOS short-intro patch %s; soft reset or boot BIOS to apply", (app->bios_patch_flags & PCFX_BIOS_PATCH_SHORTINTRO) ? "on" : "off");
                     break;
-                case 7:
+                case 8:
                     app->bios_patch_flags ^= PCFX_BIOS_PATCH_ENGLISH;
                     pcfx_headless_set_bios_patches(app->emu, app->bios_patch_flags);
                     set_message(app, "BIOS English patch %s; soft reset or boot BIOS to apply", (app->bios_patch_flags & PCFX_BIOS_PATCH_ENGLISH) ? "on" : "off");
                     break;
-                case 8:
+                case 9:
                     app->bios_patch_flags ^= PCFX_BIOS_PATCH_AUTOLAUNCH;
                     pcfx_headless_set_bios_patches(app->emu, app->bios_patch_flags);
                     set_message(app, "BIOS auto-launch patch %s; soft reset or boot BIOS to apply", (app->bios_patch_flags & PCFX_BIOS_PATCH_AUTOLAUNCH) ? "on" : "off");

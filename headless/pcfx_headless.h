@@ -119,6 +119,7 @@ void pcfx_headless_set_bios_patches(PCFX_Headless* emu, uint32_t flags);
 uint32_t pcfx_headless_get_bios_patches(PCFX_Headless* emu);
 void pcfx_headless_set_hle_bios(PCFX_Headless* emu, int mode);
 int pcfx_headless_get_hle_bios(PCFX_Headless* emu);
+int pcfx_headless_is_using_hle_bios(const PCFX_Headless* emu);
 void pcfx_headless_set_cd_speed(PCFX_Headless* emu, uint32_t speed);
 uint32_t pcfx_headless_get_cd_speed(PCFX_Headless* emu);
 void pcfx_headless_set_seek_audio_delay(PCFX_Headless* emu, int enabled);

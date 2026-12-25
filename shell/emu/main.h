@@ -28,6 +28,9 @@ void PCFX_SoftReset(void);
 int PCFX_SwapCD(const char* path);
 void PCFX_SetSystemMode(int mode);
 void PCFX_SetPreferFXGABIOS(bool enabled);
+void PCFX_SetHLEBIOSMode(int mode);
+int PCFX_GetHLEBIOSMode(void);
+bool PCFX_IsUsingHLEBIOS(void);
 void PCFX_SetBIOSPatches(uint32_t flags);
 uint32_t PCFX_GetBIOSPatches(void);
 #ifdef PCFX_ADPCM_COMPAT_OPTIONS

@@ -55,6 +55,7 @@ static uint32_t huc6273_enabled = 1;
 static uint32_t browser_smooth;
 static uint32_t controller_type;
 static uint32_t bios_patch_flags;
+static uint32_t hle_bios_mode; /* 0 = auto (real BIOS, fallback HLE), 1 = force HLE, 2 = real only */
 static uint32_t cd_speed = 2;
 static uint32_t seek_audio_delay = 1;
 static uint32_t adpcm_buggy_codec_mode = PCFX_ADPCM_BUGGY_AUTO;
@@ -341,6 +342,23 @@ void pcfx_wasm_set_bios_patches(uint32_t flags)
 __attribute__((export_name("pcfx_wasm_get_bios_patches")))
 uint32_t pcfx_wasm_get_bios_patches(void) { return bios_patch_flags; }
 
+__attribute__((export_name("pcfx_wasm_set_hle_bios")))
+void pcfx_wasm_set_hle_bios(uint32_t mode)
+{
+    hle_bios_mode = (mode <= 2u) ? mode : 0u;
+    if(emu)
+        pcfx_headless_set_hle_bios(emu, (int)hle_bios_mode);
+}
+
+__attribute__((export_name("pcfx_wasm_get_hle_bios")))
+uint32_t pcfx_wasm_get_hle_bios(void) { return hle_bios_mode; }
+
+__attribute__((export_name("pcfx_wasm_is_using_hle_bios")))
+uint32_t pcfx_wasm_is_using_hle_bios(void)
+{
+    return (emu && pcfx_headless_is_using_hle_bios(emu)) ? 1u : 0u;
+}
+
 /* Game patches (shell/emu/pcfx_game_patches.c): per-game RAM fixes picked by
    the disc header.  Settings are global and survive emulator re-creation. */
 __attribute__((export_name("pcfx_wasm_game_patch_count")))
@@ -477,6 +495,7 @@ uint32_t pcfx_wasm_start(void)
     cfg.sound_rate = 44100;
     cfg.disable_3d_hardware = huc6273_enabled ? 0 : 1;
     cfg.prefer_fxga_bios = (int)system_mode;
+    cfg.hle_bios = (int)hle_bios_mode;
     cfg.bios_patch_flags = bios_patch_flags;
     cfg.cd_speed = (int)normalize_cd_speed_wasm(cd_speed);
     cfg.disable_seek_audio_delay = seek_audio_delay ? 0 : 1;

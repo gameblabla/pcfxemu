@@ -195,8 +195,8 @@
 
   <div id="startupModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="startupTitle">
     <div class="modal-card">
-      <h2 id="startupTitle">BIOS setup required</h2>
-      <p>The browser build does not bundle BIOS ROMs. Store a standard PC-FX BIOS, a PC-FXGA BIOS, or both. Auto mode selects PC-FX or PC-FXGA from the loaded media. Explicit PC-FX and PC-FXGA modes use only their matching BIOS/startup path; the 3D-chip toggle independently controls HuC6273/Aurora visibility.</p>
+      <h2 id="startupTitle">BIOS manager (optional)</h2>
+      <p>The browser build does not bundle BIOS ROMs. A built-in HLE BIOS is used automatically when no BIOS is stored. Storing a standard PC-FX BIOS, a PC-FXGA BIOS, or both enables original-BIOS accuracy. Auto mode selects PC-FX or PC-FXGA from the loaded media. Explicit PC-FX and PC-FXGA modes use only their matching BIOS/startup path; the 3D-chip toggle independently controls HuC6273/Aurora visibility.</p>
 
       <div class="bios-grid">
         <article class="bios-card" id="pcfxBiosCard">
@@ -218,6 +218,7 @@
       </div>
       <div id="startupError" class="status-bad"></div>
       <div class="modal-actions">
+        <button id="closeStartup" type="button">Close</button>
         <button id="startButton">Start selected system</button>
       </div>
 
