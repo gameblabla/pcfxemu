@@ -358,12 +358,12 @@ static void MDFN_FASTCALL mem_wword(v810_timestamp_t *timestamp, uint32 A, uint3
 #endif
  if(A <= 0x001FFFFF)
  {
-  RAMLPCHECK_W;
+  RAMLPCHECK_W_SZ(1);
   *(uint32*)&RAM[A] = htole32(V);
  }
  else if(A <= 0x00FFFFFF)
  {
-  RAMLPCHECK_W;
+  RAMLPCHECK_W_SZ(1);
  }
  else if(A >= 0xA4000000 && A <= 0xABFFFFFF) // Read only: timed as two reads (see mem_whword)
  {

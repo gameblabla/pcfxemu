@@ -3674,7 +3674,7 @@ uint32 KING_KRAMReadWaitCycles(v810_timestamp_t timestamp, uint32 A)
   * data to the CPU after ~12 clk (KR;KW = 24.3 clk = 12.1 + a 12.2 clk write). */
  king->KRAMReadBusyUntil = ready + 16;
  const v810_timestamp_t completed=KING_KBusGrantDeadline(ready,timestamp,bank,1,(king->KRAMRA >> 17) & 1u,false);
- const uint32 wait=(uint32)(completed-timestamp+1);
+ const uint32 wait=(uint32)(completed-timestamp+2);
 #ifdef V810_PROFILE
  kbt_read_count++;
  kbt_read_cycles += wait;

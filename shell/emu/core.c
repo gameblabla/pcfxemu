@@ -654,12 +654,15 @@ static void FitDrainInit(void)
  * queue, 18.0 with two; DIAG12 K17 and the KRAM lab (P3 IRQ warm, the handler's pushes) fit it too. */
 #define RAM_WR_QUEUE	2
 static v810_timestamp_t RAM_WrPrev;	/* when the write queued before the last one completes */
-static inline void RAM_Store(v810_timestamp_t *timestamp, uint32 A)
+static uint8 RAM_WrPrevWord, RAM_WrDoneWord;	/* necv810_bus_engine.sv full_word_handoff_w */
+static inline void RAM_Store(v810_timestamp_t *timestamp, uint32 A, uint8 is_word)
 {
  v810_timestamp_t ws, hs = 0;
  if(BusHoldR < 0) BusHoldInit();
  if((*timestamp) < (RAM_WR_QUEUE > 1 ? RAM_WrPrev : RAM_WrDone))
-  { KT_SIDE(stq, (RAM_WR_QUEUE > 1 ? RAM_WrPrev : RAM_WrDone) - (*timestamp)) (*timestamp) = (RAM_WR_QUEUE > 1 ? RAM_WrPrev : RAM_WrDone); }
+  { const v810_timestamp_t extra_ = (RAM_WR_QUEUE > 1 && !(RAM_WrPrevWord && is_word)) ? 1 : 0;
+    const v810_timestamp_t q_ = (RAM_WR_QUEUE > 1 ? RAM_WrPrev + extra_ : RAM_WrDone);
+    KT_SIDE(stq, q_ - (*timestamp)) (*timestamp) = q_; }
  if(BusHoldW > 0 && (BusHoldMask & 2)) (*timestamp) = PCFX_BusHoldAt(*timestamp, NULL);
  ws = (*timestamp) > RAM_WrDone ? (*timestamp) : RAM_WrDone;
  if(BusHoldW > 0)
@@ -673,7 +676,9 @@ static inline void RAM_Store(v810_timestamp_t *timestamp, uint32 A)
  v810_bus_data = 1;
  v810_ram_data_n++;
  RAM_WrPrev = RAM_WrDone;
+ RAM_WrPrevWord = RAM_WrDoneWord;
  RAM_WrDone = ws + RAM_WRITE_CLK;
+ RAM_WrDoneWord = is_word;
  if((A & RAM_PageNOTMask) != RAM_LPA)
  {
   RAM_WrDone += RAM_PAGE_PEN; RAMLP_PROFILE_WPEN(RAM_PAGE_PEN) KT_SIDE(pen, RAM_PAGE_PEN)
@@ -703,7 +708,8 @@ static void RAM_WatchHit(uint32 A)
  fprintf(stderr, "PCFXEMU_WATCH: store %08x pc=%08x lp=%08x sp=%08x\n", A, V810_GetPC(), V810_GetPR(31), V810_GetPR(3));
 }
 #define RAM_WATCH(A)	{ if(WatchLeft != 0) { if(WatchLeft < 0) RAM_WatchInit(); if(WatchLeft > 0 && (A) >= WatchLo && (A) < WatchHi) RAM_WatchHit(A); } }
-#define RAMLPCHECK_W	{ RAMLP_LOG_W RAM_WATCH(A) RAM_Store(timestamp, A); }
+#define RAMLPCHECK_W_SZ(sz)	{ RAMLP_LOG_W RAM_WATCH(A) RAM_Store(timestamp, A, (sz)); }
+#define RAMLPCHECK_W		RAMLPCHECK_W_SZ(0)
 
 static v810_timestamp_t next_pad_ts, next_timer_ts, next_adpcm_ts, next_king_ts;
 
@@ -923,6 +929,8 @@ static void PCFX_Reset(void)
  RAM_WrDone = 0;
  RAM_LastTS = 0;
  RAM_WrPrev = 0;
+ RAM_WrPrevWord = 0;
+ RAM_WrDoneWord = 0;
 
  ExBusReset = 0;
  BackupControl = 0;
