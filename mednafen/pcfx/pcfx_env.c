@@ -206,6 +206,7 @@ void PCFXEnv_Reload(void)
  /* frontend-side */
  E->gamepatch_debug = getenv("PCFX_GAMEPATCH_DEBUG") != NULL;
  E->odd_field_top = Is1("PCFXEMU_ODD_FIELD_TOP");
+ I("PCFX_HLE_BIOS", &E->hle_bios);
 #endif
 }
 

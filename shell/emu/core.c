@@ -44,6 +44,7 @@
 #include "mednafen/cdrom/scsicd.h"
 #include "mednafen/cdrom/cdromif.h"
 #include "pcfx_game_patches.h"
+#include "pcfx_hle_bios.h"
 #include "mednafen/md5.h"
 #include "mednafen/clamp.h"
 #include "mednafen/state_helpers.h"
@@ -266,7 +267,8 @@ typedef enum PCFXBIOSKind
  PCFX_BIOS_UNKNOWN = 0,
  PCFX_BIOS_CONSOLE_100,
  PCFX_BIOS_CONSOLE_101,
- PCFX_BIOS_FXGA
+ PCFX_BIOS_FXGA,
+ PCFX_BIOS_HLE
 } PCFXBIOSKind;
 
 static PCFXBIOSKind CurrentBIOSKind = PCFX_BIOS_UNKNOWN;
@@ -449,6 +451,32 @@ enum
  PCFX_SYSTEM_MODE_AUTO = 2
 };
 
+/* HLE BIOS mode: 0 = auto (real BIOS, fallback to HLE if missing), 1 = force HLE, 2 = real BIOS only */
+static int PCFXHLEBIOSMode = 0;
+static int PCFX_EffectiveHLEBIOSMode(void)
+{
+ if(PCFXHLEBIOSMode == 1 || PCFXHLEBIOSMode == 2)
+  return PCFXHLEBIOSMode;
+ if(pcfx_env.hle_bios == 1 || pcfx_env.hle_bios == 2)
+  return pcfx_env.hle_bios;
+ return 0;
+}
+void PCFX_SetHLEBIOSMode(int mode)
+{
+ if(mode < 0 || mode > 2)
+  mode = 0;
+ PCFXHLEBIOSMode = mode;
+}
+int PCFX_GetHLEBIOSMode(void) { return PCFXHLEBIOSMode; }
+bool PCFX_IsUsingHLEBIOS(void) { return CurrentBIOSKind == PCFX_BIOS_HLE; }
+
+static CDIF *PCFX_HLE_GetCD(void)
+{
+ if(cdifs && CD_SelectedDisc >= 0 && !CD_TrayOpen)
+  return cdifs->items[CD_SelectedDisc];
+ return NULL;
+}
+
 static int PCFXSystemMode = PCFX_SYSTEM_MODE_PCFX;
 static int PCFX_NormalizeSystemMode(int mode)
 {
@@ -488,6 +516,26 @@ static uint8* ExBackupRAM = (uint8*)(SaveRAM + (0x8000 * 1));
 static int ExBackupPlugged = 1;      // 0: no FX-BMP in the slot (headless --no-fxbmp)
 #define EXBRAM_PLUGGED ExBackupPlugged
 static uint8 ExBusReset; // I/O Register at 0x0700
+
+static bool PCFX_HLE_FXBMPPlugged(void)
+{
+ return ExBackupPlugged != 0;
+}
+
+static void PCFX_HLE_InitHardware(void)
+{
+ /* Match sys_init() / irq_init() / boot_exec() state so games start cleanly. */
+ ExBusReset = 0;
+ BackupControl = 0;
+ PCFXIRQ_Write16(0x0E00, 0x0031); /* open 7up A/B, KING, timer */
+ PCFXIRQ_Write16(0x0E40, 0x0977);
+ PCFXIRQ_Write16(0x0E80, 0x0053);
+ FXTIMER_Write16(0x0F00, 0x0000, v810_timestamp);
+ /* Acknowledge any pending VDC/KING interrupts just as boot_exec does. */
+ (void)VDC_Read(fx_vdc_chips[0], 0, false);
+ (void)VDC_Read(fx_vdc_chips[1], 0, false);
+ (void)KING_Read16(0, 0x0600);
+}
 
 //static bool BRAMDisabled;	// Cached at game load, don't remove this caching behavior or save game loss may result(if we ever get a GUI).
 
@@ -823,6 +871,8 @@ static void PCFX_Reset(void)
  ForceEventUpdates(timestamp);
 
  PCFX_Event_Reset();
+ if(PCFX_HLEBIOS_IsActive())
+  PCFX_HLEBIOS_Reset();
 
  RAM_LPA = 0;
  RAM_WrDone = 0;
@@ -961,6 +1011,8 @@ static struct MDFNFILE* PCFX_TryOpenBIOS(const char* path, PCFXBIOSKind* kind_ou
 
 static bool PCFX_ReloadCurrentBIOSROM(void)
 {
+ if(CurrentBIOSKind == PCFX_BIOS_HLE)
+  return true;
  if(!BIOSROM || !CurrentBIOSPath[0])
   return false;
 
@@ -1080,9 +1132,23 @@ static struct MDFNFILE* PCFX_OpenBIOS(bool media_wants_fxga)
 static bool LoadCommon(CDIFList *CDInterfaces)
 {
  PCFXEnv_Init();	/* every environment knob, read once here (mednafen/pcfx/pcfx_env.c) */
- struct MDFNFILE *BIOSFile = PCFX_OpenBIOS(LoadingHuEXE);
- if(!BIOSFile)
-  return(0);
+ const int hle_mode = PCFX_EffectiveHLEBIOSMode();
+ struct MDFNFILE *BIOSFile = NULL;
+ bool use_hle = (hle_mode == 1);
+ if(!use_hle)
+ {
+  BIOSFile = PCFX_OpenBIOS(LoadingHuEXE);
+  if(!BIOSFile)
+  {
+   if(hle_mode == 0)
+   {
+    fprintf(stderr, "[HLE BIOS] No PC-FX BIOS image found; falling back to native HLE BIOS.\n");
+    use_hle = true;
+   }
+   else
+    return(0);
+  }
+ }
 
    #ifdef HAVE_HUC6273
    PCFX_ApplyHuC6273Presence();
@@ -1099,16 +1165,46 @@ static bool LoadCommon(CDIFList *CDInterfaces)
 
    // todo: cleanup on error
    if(!RAM)
+   {
+      if(BIOSFile) file_close(BIOSFile);
       return(0);
+   }
 
    BIOSROM = V810_SetFastMap(BIOSROM_Map_Addresses, 0x00100000, 1);
    if(!BIOSROM)
+   {
+      if(BIOSFile) file_close(BIOSFile);
       return(0);
-   memcpy(BIOSROM, BIOSFile->data, 1024 * 1024);
-   PCFX_ApplyBIOSPatchesToLoadedROM();
-
-   file_close(BIOSFile);
-   BIOSFile = NULL;
+   }
+   if(use_hle)
+   {
+      PCFX_HLEBIOSCallbacks hle_cb;
+      memset(&hle_cb, 0, sizeof(hle_cb));
+      hle_cb.ram = RAM;
+      hle_cb.ram_size = 0x00200000;
+      hle_cb.bios_rom = BIOSROM;
+      hle_cb.backup_ram = BackupRAM;
+      hle_cb.backup_ram_size = 0x8000;
+      hle_cb.ex_backup_ram = ExBackupRAM;
+      hle_cb.ex_backup_ram_size = 0x8000;
+      hle_cb.fxbmp_plugged = PCFX_HLE_FXBMPPlugged;
+      hle_cb.get_cd = PCFX_HLE_GetCD;
+      hle_cb.init_hardware = PCFX_HLE_InitHardware;
+      PCFX_HLEBIOS_BuildROM(BIOSROM);
+      PCFX_HLEBIOS_Init(&hle_cb);
+      CurrentBIOSKind = PCFX_BIOS_HLE;
+      snprintf(CurrentBIOSPath, sizeof(CurrentBIOSPath), "%s", "<HLE BIOS>");
+      CurrentBIOSMD5[0] = 0;
+      fprintf(stderr, "[HLE BIOS] Native HLE BIOS active.\n");
+   }
+   else
+   {
+      PCFX_HLEBIOS_Shutdown();
+      memcpy(BIOSROM, BIOSFile->data, 1024 * 1024);
+      PCFX_ApplyBIOSPatchesToLoadedROM();
+      file_close(BIOSFile);
+      BIOSFile = NULL;
+   }
 
    for(uint_fast8_t i = 0; i < 2; i++)
    {
@@ -1850,6 +1946,8 @@ static void PCFX_PIOTrapReturn(uint32 value)
 
 static bool PCFX_PIOTrap(uint32 trap_id)
 {
+ if(PCFX_HLEBIOS_HandleTrap(trap_id))
+  return true;
  if(trap_id < PCFX_PIO_TRAP_SENDCHK || trap_id > PCFX_PIO_TRAP_ENTRY)
   return false;
 
@@ -2981,6 +3079,7 @@ static void Clean_Emu(void)
    RAINBOW_Close();
    KING_Close();
    SoundBox_Kill();
+   PCFX_HLEBIOS_Shutdown();
    V810_Kill();
 
    // The allocated memory RAM and BIOSROM is free'd in V810_Kill()

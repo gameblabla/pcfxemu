@@ -34,6 +34,7 @@ typedef struct PCFX_HeadlessConfig
     int sound_rate;
     int disable_3d_hardware; /* Nonzero disables the optional HuC6273/Aurora 3D chip. Default is enabled for every BIOS/system mode. */
     int prefer_fxga_bios; /* 0 = force PC-FX, 1 = force PC-FXGA, 2 = Auto based on media. */
+    int hle_bios; /* 0 = auto (real BIOS, fallback to HLE), 1 = force HLE, 2 = real BIOS only. */
     uint32_t bios_patch_flags; /* PCFX_BIOS_PATCH_* flags; applied in memory to known original console BIOS dumps. */
     int cd_speed; /* 1, 2, 4, 8, or 16. 0 = default 2x. */
     int disable_seek_audio_delay; /* Nonzero disables TODO-marked PC-FX SEEK/audio command delays. Default is enabled. */
@@ -116,6 +117,8 @@ int pcfx_headless_3d_hardware_enabled(const PCFX_Headless* emu);
 
 void pcfx_headless_set_bios_patches(PCFX_Headless* emu, uint32_t flags);
 uint32_t pcfx_headless_get_bios_patches(PCFX_Headless* emu);
+void pcfx_headless_set_hle_bios(PCFX_Headless* emu, int mode);
+int pcfx_headless_get_hle_bios(PCFX_Headless* emu);
 void pcfx_headless_set_cd_speed(PCFX_Headless* emu, uint32_t speed);
 uint32_t pcfx_headless_get_cd_speed(PCFX_Headless* emu);
 void pcfx_headless_set_seek_audio_delay(PCFX_Headless* emu, int enabled);

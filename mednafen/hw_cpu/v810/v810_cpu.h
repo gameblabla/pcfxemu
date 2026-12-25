@@ -131,6 +131,7 @@ void V810_SetPR(const unsigned int which, uint32 value);
 typedef bool (*V810_EmuTrapHandler)(uint32 trap_id);
 void V810_SetEmuTrapHandler(V810_EmuTrapHandler handler);
 uint32 V810_GetSR(const unsigned int which);
+void V810_SetSR(const unsigned int which, uint32 value);
 
 #ifdef __cplusplus
 }

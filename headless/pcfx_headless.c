@@ -49,6 +49,8 @@ void PCFX_SetHuC6273Enabled(bool enabled);
 bool PCFX_GetHuC6273Enabled(void);
 void PCFX_SetPreferFXGABIOS(bool enabled);
 void PCFX_SetSystemMode(int mode);
+void PCFX_SetHLEBIOSMode(int mode);
+int PCFX_GetHLEBIOSMode(void);
 void PCFX_SetControllerType(uint8_t type);
 uint8_t PCFX_GetControllerType(void);
 void PCFX_SetControllerTypePort(unsigned port, uint8_t type);
@@ -302,6 +304,7 @@ PCFX_Headless* pcfx_headless_create(const PCFX_HeadlessConfig* config)
     emu->enable_3d_hardware = !(config && config->disable_3d_hardware);
     PCFX_SetHuC6273Enabled(emu->enable_3d_hardware);
     PCFX_SetSystemMode(config ? config->prefer_fxga_bios : 0);
+    PCFX_SetHLEBIOSMode(config ? config->hle_bios : 0);
     pcfx_headless_set_bios_patches(emu, config ? config->bios_patch_flags : 0u);
     pcfx_headless_set_cd_speed(emu, (config && config->cd_speed) ? (uint32_t)config->cd_speed : 2u);
     PCFX_SetSeekAudioDelay(!(config && config->disable_seek_audio_delay));
@@ -620,6 +623,18 @@ void pcfx_headless_set_bios_patches(PCFX_Headless* emu, uint32_t flags)
 {
     (void)emu;
     PCFX_SetBIOSPatches(flags);
+}
+
+void pcfx_headless_set_hle_bios(PCFX_Headless* emu, int mode)
+{
+    (void)emu;
+    PCFX_SetHLEBIOSMode(mode);
+}
+
+int pcfx_headless_get_hle_bios(PCFX_Headless* emu)
+{
+    (void)emu;
+    return PCFX_GetHLEBIOSMode();
 }
 
 uint32_t pcfx_headless_get_bios_patches(PCFX_Headless* emu)

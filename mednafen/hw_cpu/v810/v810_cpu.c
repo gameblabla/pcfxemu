@@ -1109,6 +1109,11 @@ uint32 V810_GetSR(const unsigned int which)
  return(V810_GetSREG(which));
 }
 
+void V810_SetSR(const unsigned int which, uint32 value)
+{
+ V810_SetSREG(0, which, value);
+}
+
 
 #define BSTR_OP_MOV dst_cache &= ~(1 << dstoff); dst_cache |= ((src_cache >> srcoff) & 1) << dstoff;
 #define BSTR_OP_NOT dst_cache &= ~(1 << dstoff); dst_cache |= (((src_cache >> srcoff) & 1) ^ 1) << dstoff;

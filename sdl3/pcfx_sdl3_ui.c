@@ -266,6 +266,7 @@ struct App
     int menu_hover_tab;
     int menu_hover_item;
     uint32_t bios_patch_flags;
+    int hle_bios; /* 0 = auto fallback, 1 = force HLE, 2 = real only */
     int adpcm_buggy_codec_mode;
     bool adpcm_suppress_reset_clicks;
     int cd_speed;
@@ -601,6 +602,8 @@ static void load_sdl3_config(struct App* app, const char* home_dir)
             app->adpcm_buggy_codec_mode = parse_int_clamped(val, app->adpcm_buggy_codec_mode, PCFX_ADPCM_BUGGY_AUTO, PCFX_ADPCM_BUGGY_ON);
         else if(!strcmp(key, "bios_patch_flags"))
             app->bios_patch_flags = parse_u32_value(val, app->bios_patch_flags);
+        else if(!strcmp(key, "hle_bios"))
+            app->hle_bios = parse_int_clamped(val, app->hle_bios, 0, 2);
         else if(!strcmp(key, "game_patches_off"))
             PCFX_GamePatchSetDisabledList(val);
         else if(sscanf(key, "p1_key_%d", &idx) == 1 && idx >= 0 && idx < (int)ARRAY_SIZE(k_bindings))
@@ -650,6 +653,7 @@ static bool save_sdl3_config(const struct App* app, const char* home_dir)
     fprintf(fp, "adpcm_buggy_codec_mode=%d\n", app->adpcm_buggy_codec_mode);
     fprintf(fp, "adpcm_suppress_reset_clicks=%d\n", app->adpcm_suppress_reset_clicks ? 1 : 0);
     fprintf(fp, "bios_patch_flags=0x%08x\n", app->bios_patch_flags);
+    fprintf(fp, "hle_bios=%d\n", app->hle_bios);
     fprintf(fp, "game_patches_off=%s\n", PCFX_GamePatchGetDisabledList());
     for(i = 0; i < ARRAY_SIZE(k_bindings); i++)
         fprintf(fp, "p1_key_%02zu=%d\n", i, (int)app->keymap[0][i]);
@@ -1422,6 +1426,7 @@ static bool recreate_emulator_for_path(struct App* app, const char* selected_pat
     cfg.sound_rate = 44100;
     cfg.disable_3d_hardware = app->enable_3d_hardware ? 0 : 1;
     cfg.prefer_fxga_bios = app->system_mode;
+    cfg.hle_bios = app->hle_bios;
     cfg.bios_patch_flags = app->bios_patch_flags;
     cfg.cd_speed = normalize_cd_speed(app->cd_speed);
     cfg.disable_seek_audio_delay = app->seek_audio_delay ? 0 : 1;
@@ -2855,6 +2860,10 @@ int main(int argc, char** argv)
             app.bios_patch_flags = 0;
         else if(!strncmp(argv[i], "--bios-patches=", 15))
             app.bios_patch_flags = parse_bios_patch_flags(argv[i] + 15);
+        else if(!strcmp(argv[i], "--hle-bios"))
+            app.hle_bios = 1;
+        else if(!strcmp(argv[i], "--no-hle-bios"))
+            app.hle_bios = 2;
 #ifdef PCFX_ENABLE_PHYSICAL_CD
         else if(!strcmp(argv[i], "--cdrom"))
         {

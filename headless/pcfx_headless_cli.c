@@ -611,6 +611,7 @@ int main(int argc, char** argv)
     bool disable_seek_audio_delay = false;
     bool pcfxboot = false;
     int bios_mode = 0;
+    int hle_bios = 0; /* 0 = auto fallback, 1 = force HLE, 2 = real only */
     struct DumpList dumps;
     memset(&dumps, 0, sizeof(dumps));
 
@@ -628,6 +629,8 @@ int main(int argc, char** argv)
             bios_dir = need_arg(&i, argc, argv, a);
             bios_dir_explicit = true;
         }
+        else if(!strcmp(a, "--hle-bios")) hle_bios = 1;
+        else if(!strcmp(a, "--no-hle-bios")) hle_bios = 2;
         else if(!strcmp(a, "--save-dir")) save_dir = need_arg(&i, argc, argv, a);
         else if(!strcmp(a, "--horizontal"))
         {
@@ -815,6 +818,7 @@ int main(int argc, char** argv)
     cfg.sound_rate = 44100;
     cfg.disable_3d_hardware = disable_3d_hardware ? 1 : 0;
     cfg.prefer_fxga_bios = bios_mode;
+    cfg.hle_bios = hle_bios;
     cfg.disable_seek_audio_delay = disable_seek_audio_delay ? 1 : 0;
     PCFX_Headless* emu = pcfx_headless_create(&cfg);
     if(!emu)
