@@ -11,6 +11,8 @@
  */
 
 #include "pcfx_hle_bios.h"
+#include "pcfx_hle_font.h"
+#include <zlib.h>
 #include "../hw_cpu/v810/v810_cpu.h"
 
 #include <ctype.h>
@@ -33,12 +35,12 @@
 #define HLE_ROM_FONT_TBL       0xFFF00030u
 
 /* Clean-room font tables placed inside the HLE BIOS ROM image. */
-#define HLE_FONT_KANJI16_OFF   0x00010000u
-#define HLE_FONT_KANJI12_OFF   0x00010100u
 #define HLE_FONT_ANK8X16_OFF   0x00010200u /* 256 * 16 = 0x1000 */
 #define HLE_FONT_ANK6X12_OFF   0x00011200u /* 256 * 12 = 0x0C00 */
 #define HLE_FONT_ANK8X8_OFF    0x00011E00u /* 256 * 8  = 0x0800 */
 #define HLE_FONT_ANK8X12_OFF   0x00012600u /* 256 * 12 = 0x0C00 */
+#define HLE_FONT_KANJI16_OFF   0x00020000u /* ~215 KB: 0x20000..0x55D42 */
+#define HLE_FONT_KANJI12_OFF   0x00060000u /* ~121 KB: 0x60000..0x7E510 */
 
 /* Zero-page system work area (0x00007F00..0x00007FFF) */
 #define HLE_IPL_70A_AR         0x00007F00u
@@ -312,11 +314,22 @@ static const uint32_t hle_font_offsets[6] = {
 
 static void build_fonts(uint8_t *rom)
 {
-    /* KANJI16x16 and KANJI12x12: 0 ranges (byte 0 reserved, byte 1 range count = 0). */
-    rom[HLE_FONT_KANJI16_OFF + 0] = 0;
-    rom[HLE_FONT_KANJI16_OFF + 1] = 0;
-    rom[HLE_FONT_KANJI12_OFF + 0] = 0;
-    rom[HLE_FONT_KANJI12_OFF + 1] = 0;
+    /* Clean-room Shift-JIS Kanji/Kana tables generated from Noto Sans CJK JP (SIL OFL 1.1). */
+    uLongf dst16_len = (uLongf)PCFX_HLE_KANJI16_RAW_SIZE;
+    if (uncompress(rom + HLE_FONT_KANJI16_OFF, &dst16_len,
+                   pcfx_hle_kanji16_z, (uLong)PCFX_HLE_KANJI16_Z_SIZE) != Z_OK)
+    {
+        rom[HLE_FONT_KANJI16_OFF + 0] = 16;
+        rom[HLE_FONT_KANJI16_OFF + 1] = 0;
+    }
+
+    uLongf dst12_len = (uLongf)PCFX_HLE_KANJI12_RAW_SIZE;
+    if (uncompress(rom + HLE_FONT_KANJI12_OFF, &dst12_len,
+                   pcfx_hle_kanji12_z, (uLong)PCFX_HLE_KANJI12_Z_SIZE) != Z_OK)
+    {
+        rom[HLE_FONT_KANJI12_OFF + 0] = 12;
+        rom[HLE_FONT_KANJI12_OFF + 1] = 0;
+    }
 
     for (unsigned ch = 0x20; ch <= 0x7E; ch++)
     {
@@ -335,6 +348,16 @@ static void build_fonts(uint8_t *rom)
             d8x16[r * 2 + 1] = g[r];
         }
     }
+
+    /* Halfwidth Katakana (0xA1..0xDF) in ANK font tables. */
+    memcpy(rom + HLE_FONT_ANK8X16_OFF + PCFX_HLE_HKANA_FIRST * 16u,
+           pcfx_hle_hkana_8x16, sizeof(pcfx_hle_hkana_8x16));
+    memcpy(rom + HLE_FONT_ANK8X12_OFF + PCFX_HLE_HKANA_FIRST * 12u,
+           pcfx_hle_hkana_8x12, sizeof(pcfx_hle_hkana_8x12));
+    memcpy(rom + HLE_FONT_ANK6X12_OFF + PCFX_HLE_HKANA_FIRST * 12u,
+           pcfx_hle_hkana_6x12, sizeof(pcfx_hle_hkana_6x12));
+    memcpy(rom + HLE_FONT_ANK8X8_OFF  + PCFX_HLE_HKANA_FIRST * 8u,
+           pcfx_hle_hkana_8x8,  sizeof(pcfx_hle_hkana_8x8));
 }
 
 static void build_fake_fsys_structs(uint8_t *rom)
@@ -2449,7 +2472,29 @@ static void handle_font_adrs(void)
     {
         addr = HLE_BIOS_BASE + hle_font_offsets[font] + code * hle_font_glyph_bytes[font];
     }
-    /* Fonts 0 and 1 (Kanji) have 0 ranges in the clean-room HLE ROM -> return 0. */
+    else if ((font == 0 || font == 1) && g_cb.bios_rom)
+    {
+        const uint32_t base_off = hle_font_offsets[font];
+        const uint8_t *tbl = g_cb.bios_rom + base_off;
+        const uint32_t num_ranges = tbl[1];
+        const uint32_t glyph_bytes = hle_font_glyph_bytes[font];
+        const uint32_t glyph_base = base_off + 2u + num_ranges * 4u;
+        uint32_t index = 0;
+
+        for (uint32_t r = 0; r < num_ranges; r++)
+        {
+            const uint32_t start = rd_le16(tbl + 2u + r * 4u);
+            const uint32_t end   = rd_le16(tbl + 4u + r * 4u);
+            if (code >= start && code <= end)
+            {
+                const uint32_t off = glyph_base + (index + (code - start)) * glyph_bytes;
+                if (off + glyph_bytes <= HLE_BIOS_SIZE)
+                    addr = HLE_BIOS_BASE + off;
+                break;
+            }
+            index += (end - start + 1u);
+        }
+    }
     guest_return(addr);
 }
 
