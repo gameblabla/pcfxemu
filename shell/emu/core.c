@@ -525,12 +525,49 @@ static bool PCFX_HLE_FXBMPPlugged(void)
 static void PCFX_HLE_InitHardware(void)
 {
  /* Match sys_init() / irq_init() / boot_exec() state so games start cleanly. */
+ static const uint16 vdc_init_regs[12] = {
+  0x0000, 0x0000, 0x0000, 0x0000, /* CR, RCR, BXR, BYR */
+  0x0050, 0x0202, 0x041F, 0x1102, /* MWR, HSR, HDR, VPR */
+  0x00EF, 0x0002, 0x0000, 0x0000  /* VDW, VCR, DCR, SOUR */
+ };
  ExBusReset = 0;
  BackupControl = 0;
- PCFXIRQ_Write16(0x0E00, 0x0031); /* open 7up A/B, KING, timer */
- PCFXIRQ_Write16(0x0E40, 0x0977);
- PCFXIRQ_Write16(0x0E80, 0x0053);
+
+ /* vdc_init(DEV70A) / vdc_init(DEV70B) */
+ for(int chip = 0; chip < 2; chip++)
+ {
+  for(int r = 0; r < 12; r++)
+  {
+   VDC_Write16(fx_vdc_chips[chip], false, (uint16)(5 + r));
+   VDC_Write16(fx_vdc_chips[chip], true, vdc_init_regs[r]);
+  }
+ }
+
+ /* king_init() / king_reset() */
+ static const uint16 king_zero_regs[] = { 0x08, 0x15, 0x10, 0x40, 0x50, 0x0F };
+ for(unsigned i = 0; i < sizeof(king_zero_regs) / sizeof(king_zero_regs[0]); i++)
+ {
+  KING_Write16(0, 0x0600, king_zero_regs[i]);
+  KING_Write16(0, 0x0604, 0);
+ }
+ KING_Write16(0, 0x0600, 0x08); (void)KING_Read16(0, 0x0604);
+
+ /* init_scsi() */
+ KING_Write16(0, 0x0600, 0x0B); KING_Write16(0, 0x0604, 0); (void)KING_Read16(0, 0x0604);
+ KING_Write16(0, 0x0600, 0x07); (void)KING_Read16(0, 0x0604);
+ KING_Write16(0, 0x0600, 0x00); KING_Write16(0, 0x0604, 0);
+ KING_Write16(0, 0x0600, 0x01); KING_Write16(0, 0x0604, 0);
+ KING_Write16(0, 0x0600, 0x02); KING_Write16(0, 0x0604, 0);
+ KING_Write16(0, 0x0600, 0x03); KING_Write16(0, 0x0604, 0);
+ KING_Write16(0, 0x0600, 0x07); (void)KING_Read16(0, 0x0604);
+
+ /* irq_init() + sys_stop_timer() */
+ PCFXIRQ_Write16(0x0E40, 0x007F); /* mask all before setting priorities */
+ PCFXIRQ_Write16(0x0E80, 0x0977);
+ PCFXIRQ_Write16(0x0EC0, 0x0053);
+ PCFXIRQ_Write16(0x0E40, 0x0031); /* open 7up A/B, KING, timer */
  FXTIMER_Write16(0x0F00, 0x0000, v810_timestamp);
+
  /* Acknowledge any pending VDC/KING interrupts just as boot_exec does. */
  (void)VDC_Read(fx_vdc_chips[0], 0, false);
  (void)VDC_Read(fx_vdc_chips[1], 0, false);
