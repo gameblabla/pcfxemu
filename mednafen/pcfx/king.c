@@ -3394,8 +3394,10 @@ static v810_timestamp_t KING_KBusGrantDeadline(v810_timestamp_t accepted,
  const uint32 fp = (KING_LinePos() + KING_FETCH_LEAD) % KING_LINE_CLK;    /* the dot grid starts with the fetch period */
  uint32 delta = (uint32)(accepted - now);
  unsigned grants = 0;
- /* HuC6261 DCKKR (4-clk dot grid) runs continuously whether or not the BG microprogram is enabled. */
- delta += (4u - ((fp + delta) & 3u)) & 3u;
+ /* Keep the dot-grid snap gated on MPROGControl until KING_KRAMWriteWaitCycles and KING_IOBusWrite share the step-4 frame;
+  * unconditional snapping pushes free-bus wr,seek / seek+1 from 30.3 to 32.1 clk (fe_lab P1/P4). */
+ if(king->MPROGControl & 1u)
+  delta += (4u - ((fp + delta) & 3u)) & 3u;
  for(unsigned guard = 0; guard < 1024 && grants < required_grants; guard++, delta += 4)
  {
   bool grant_dot;
@@ -3676,7 +3678,7 @@ uint32 KING_KRAMReadWaitCycles(v810_timestamp_t timestamp, uint32 A)
   * data to the CPU after ~12 clk (KR;KW = 24.3 clk = 12.1 + a 12.2 clk write). */
  king->KRAMReadBusyUntil = ready + 16;
  const v810_timestamp_t completed=KING_KBusGrantDeadline(ready,timestamp,bank,1,(king->KRAMRA >> 17) & 1u,false);
- const uint32 wait=(uint32)(completed-timestamp+2);
+ const uint32 wait=(uint32)(completed-timestamp+1);
 #ifdef V810_PROFILE
  kbt_read_count++;
  kbt_read_cycles += wait;
