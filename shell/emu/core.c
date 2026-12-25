@@ -206,7 +206,13 @@ static inline v810_timestamp_t PCFX_BusHoldAt(v810_timestamp_t ts, v810_timestam
  * writes have finished, then IOWQ - 1 clk (PCFX_IO_WQ, 0: off).  Hwtest page 11 'tsel' (stopwatch, st.h, out.h 0x300):
  * 13.0 -> 14.2 clk a pass (console 14.2); 'wsk' 35.0 -> 36.3 (37.6).  See docs/BUS_HOLD_MODEL.md. */
 #define IO_WQWAIT	{ if(IOWQ > 0 && (*timestamp) < RAM_WrDone) (*timestamp) = RAM_WrDone + (IOWQ - 1); }
-#define BUSHOLD_R	{ IO_WQWAIT v810_bus_data = 2; KT_SIDE(flags, KT_F_PORT) BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 16 : 64) \
+/* IN_B / IN_H add 3 clk before calling the port read handler (whereas OUT_B / OUT_H add 1).  For glue reads (0xFC0 timer,
+ * etc.), check posted DRAM writes 2 clk earlier at T1 (matching PC-FX_MiSTer's necv810_bus_engine.sv + ga_bus.sv: every
+ * non-store cycle drains the posted write buffer at T1).  Fixes hwtest p11 'tmr' (st.h; in.h 0xFC0) 20.3 -> 21.3 clk (HW 21.3)
+ * while preserving the fitted kswitch_r=3 cost on HuC I/O bus reads (tets/ksta/vdc 29.4..29.5) and fe_lab P2 raster IRQ (0.0). */
+#define IO_WQWAIT_R	{ if(IOWQ > 0 && (*timestamp) - 2 < RAM_WrDone) (*timestamp) = RAM_WrDone + 2 + (IOWQ - 1); }
+#define BUSHOLD_R	{ if(KBUSA(A & 0xFFF) || (A) >= 0xA0000000) { IO_WQWAIT } else { IO_WQWAIT_R } \
+		  v810_bus_data = 2; KT_SIDE(flags, KT_F_PORT) BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 16 : 64) \
 		  if(IODrain) { const uint32 dw_ = KING_IOBusDrain((*timestamp) - (IODrain - 1)); (*timestamp) += dw_; KT_SIDE(flags, KT_F_DRAIN) KT_SIDE(drainw, dw_) } }
 #define BUSHOLD_W	{ IO_WQWAIT v810_bus_data = 2; KT_SIDE(flags, KT_F_PORT) BUSHOLDC(KBUSA(A & 0xFFF) || (A) >= 0xA0000000 ? 32 : 128) }
 /* a DRAM cycle: held like any bus cycle, and a hold since the last DRAM cycle closed the open page */
