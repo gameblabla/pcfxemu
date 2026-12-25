@@ -3394,8 +3394,8 @@ static v810_timestamp_t KING_KBusGrantDeadline(v810_timestamp_t accepted,
  const uint32 fp = (KING_LinePos() + KING_FETCH_LEAD) % KING_LINE_CLK;    /* the dot grid starts with the fetch period */
  uint32 delta = (uint32)(accepted - now);
  unsigned grants = 0;
- if(king->MPROGControl & 1u)
-  delta += (4u - ((fp + delta) & 3u)) & 3u;
+ /* HuC6261 DCKKR (4-clk dot grid) runs continuously whether or not the BG microprogram is enabled. */
+ delta += (4u - ((fp + delta) & 3u)) & 3u;
  for(unsigned guard = 0; guard < 1024 && grants < required_grants; guard++, delta += 4)
  {
   bool grant_dot;

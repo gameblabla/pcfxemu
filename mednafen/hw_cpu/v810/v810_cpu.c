@@ -533,7 +533,11 @@ static uint16 __attribute__((noinline)) V810_RDOP_Slow(v810_timestamp_t *timesta
   /* Advance prefetch queue using bus idle time before any data access or current timestamp */
   if(v810_unc_qlen > 0 && v810_bus_data == 0)
   {
-   while(v810_unc_qlen < 4 && v810_unc_busfree <= *timestamp)
+   const uint16 op0_ = (addr & 2) ? (uint16)(v810_unc_qdata[0] & 0xFFFFu) : 0;
+   const int is_ld_in_ = (addr & 2) && (v810_unc_qaddr == wa) &&
+                         ((op0_ >> 10) == 0x30 || (op0_ >> 10) == 0x31 || (op0_ >> 10) == 0x33 ||
+                          (op0_ >> 10) == 0x38 || (op0_ >> 10) == 0x39 || (op0_ >> 10) == 0x3B);
+   while(!is_ld_in_ && v810_unc_qlen < 4 && v810_unc_busfree <= *timestamp)
    {
     const uint32 pa = v810_unc_qaddr + (uint32)v810_unc_qlen * 4u;
     if((pa >= 0x00200000u && pa < 0xFFF00000u)) break;
