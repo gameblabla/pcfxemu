@@ -38,37 +38,40 @@ typedef struct {
     uint8 CDDAVolumeStateVersion;
     uint8 ADPCMVolume[2][2]; // ADPCMVolume[channel(0 or 1)][left(0) or right(1)]
     uint8 CDDAVolume[2];
-    int32 bigdiv;
-    int32 smalldiv;
+    int32 bigdiv; /* half V810 clocks to the mid-line tick */
 
     int64 ResetAntiClick[2];
     float VolumeFiltered[2][2];
     float vf_xv[2][2][1+1], vf_yv[2][2][1+1];
 
     int32 ADPCMDelta[2];
-    int32 ADPCMHaveDelta[2];
+    int32 ADPCMHaveDelta[2];  /* 31.47 kHz ticks the current nibble still has */
+    uint8 ADPCMDeltaRate[2];  /* it had 1 << this many */
 
     int32 ADPCMPredictor[2];
     int32 StepSizeIndex[2];
 
-    uint32 ADPCMWhichNibble[2];
     uint16 ADPCMHalfWord[2];
-    bool ADPCMHaveHalfWord[2];
+    uint8 ADPCMNibblesLeft[2]; /* of ADPCMHalfWord; none: output-level hold */
     /* HuC6230 §4.2: each channel receives a two-byte capture at a shared
        -HSYNC-synchronized transfer-cycle boundary. The nibble decoder does
        not directly access KING/KRAM. */
     uint16 ADPCMInputWord[2];
     bool ADPCMInputValid[2];
     uint8 ADPCMTransferPhase;          /* elapsed HSYNCs since the last capture */
+    uint8 ADPCMTransferRate;           /* the divider that cycle goes by, as of the last -HSYNC */
     bool ADPCMTransferEstablished;
     uint8 ADPCMInputStateVersion;
-    /* Free-running nibble slot (0, 4, 8, 12) relative to the word transfer
-       cycle, and the slot latched when a channel leaves single-channel reset.
-       Hardware only realigns this on a simultaneous dual-channel R10 reset
-       (0x30); single-channel reset (0x10/0x20) leaves it shifted, rotating
-       the four nibbles of every 16-bit halfword. */
-    uint8 ADPCMNibblePhase[2];
-    uint8 ADPCMWordPhase[2];
+    /* Which nibble of a word is played is counted once for both channels, in
+       ticks of the R10 rate, and goes on whatever the channels do: through
+       holds, single-channel resets and rate changes. Only a reset of both
+       channels stops it; the first word after that is where it begins at 0.
+       Where the rate has changed since, the count no longer agrees with the
+       transfer cycle and every word is played rotated (2,3,0,1 / 3,0,1,2):
+       measured on a console, docs/HUC6230_ADPCM_MEASURED.md. */
+    uint8 ADPCMNibble;                 /* 0..3 */
+    uint8 ADPCMNibbleTick;             /* ticks into it */
+    bool ADPCMNibbleWaiting;           /* for that first word */
 
     int32 ADPCM_last[2][2];
 } t_soundbox;

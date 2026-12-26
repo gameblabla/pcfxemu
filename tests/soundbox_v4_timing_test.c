@@ -13,12 +13,11 @@ void PCE_PSG_Write(PCE_PSG *p, int32 timestamp, uint8 address, uint8 value) { (v
 void SCSICD_SetCDDAVolume(float l, float r) { last_l=l; last_r=r; }
 uint16 KING_GetADPCMHalfWord(int ch) { (void)ch; return 0; }
 void KING_RequestADPCMHalfWord(int ch) { SoundBox_ADPCMReceiveWord(ch, KING_GetADPCMHalfWord(ch)); }
-void PCFX_RawAudio_AddDelta(PCFX_RawAudioMixer *m, uint32 t, int32 l, int32 r)
+void PCFX_RawAudio_AddDeltaADPCM(PCFX_RawAudioMixer *m, uint32 t, int32 l, int32 r)
 { (void)m; (void)t; (void)l; (void)r; }
 int main(void)
 {
  psg.bigdiv=1365;
- psg.smalldiv=1;
  SoundBox_Write(0x20, 0x10, 10);
  assert(psg.ADPCMControl==0 && psg.ADPCMPendingValid);
  assert(gfx_sync_count > 0);

@@ -62,6 +62,8 @@ PCFX_RawAudioMixer *SoundBox_GetRawMixer(void) { return &FXRawMixer; }
 static PCE_PSG *pce_psg = NULL;
 static bool SoundEnabled;
 static uint32 adpcm_lastts;
+/* No tick due before the next -HSYNC. */
+#define ADPCM_NO_TICK (1 << 28)
 
 static t_soundbox psg;
 static float ADPCMVolTable[0x40];
@@ -217,10 +219,13 @@ static uint32 KINGADPCMControl;
    whether a channel supplies a word at that boundary. */
 void SoundBox_ADPCMTransferHSync(void)
 {
- const unsigned period = 2u << ((KINGADPCMControl >> 2) & 3u);
+ /* A rate written since the last -HSYNC counts from this one on: a cycle that
+    ends here still ends by the old rate. */
+ const unsigned last = (2u << psg.ADPCMTransferRate) - 1u;
  /* R10 software reset holds the respective decoder and invalidates the
     captured transfer. A reset of both channels restarts the common phase. */
  unsigned eligible = KINGADPCMControl & 3u;
+ psg.ADPCMTransferRate = (KINGADPCMControl >> 2) & 3u;
  for(unsigned ch = 0; ch < 2; ch++)
   if(psg.ADPCMControl & (0x10u << ch))
   {
@@ -232,15 +237,13 @@ void SoundBox_ADPCMTransferHSync(void)
   if(!eligible)
    return;
   psg.ADPCMTransferEstablished = true;
-  psg.ADPCMTransferPhase = 0;
  }
- else
+ else if((psg.ADPCMTransferPhase & last) != last)
  {
-  psg.ADPCMTransferPhase++;
-  if(psg.ADPCMTransferPhase < period)
-   return;
-  psg.ADPCMTransferPhase = 0;
+  psg.ADPCMTransferPhase = (psg.ADPCMTransferPhase + 1u) & 15u;
+  return;
  }
+ psg.ADPCMTransferPhase = 0;
  for(unsigned ch = 0; ch < 2; ch++)
  {
   if(eligible & (1u << ch))
@@ -315,15 +318,8 @@ static void SoundBox_PCMAdvance(v810_timestamp_t elapsed)
                         0.50f * psg.CDDACurrentLevel[1] / 1023.0f);
 }
 
-/* Called at TETSU start-of-HBlank, the falling edge of active-low HSYNC.
-   The V810 clock timestamp comes from the SAME timeline as register writes. */
-void SoundBox_HSync(v810_timestamp_t timestamp)
+static void SoundBox_ADPCMControlLatch(void)
 {
- SoundBox_PCMAdvance(timestamp - last_pcm_hsync_ts);
- last_pcm_hsync_ts = timestamp;
- if(!psg.ADPCMPendingValid) return;
-
- SoundBox_ADPCMUpdate(timestamp);
  const uint16 V = psg.ADPCMPendingControl;
  psg.ADPCMPendingValid = false;
  for(unsigned ch = 0; ch < 2; ch++)
@@ -342,27 +338,36 @@ void SoundBox_HSync(v810_timestamp_t timestamp)
       first held output or the next unrelated sound. */
    psg.ADPCMDelta[ch] = 0;
    psg.ADPCMHaveDelta[ch] = 0;
-   psg.ADPCMWhichNibble[ch] = 0;
-   psg.ADPCMHaveHalfWord[ch] = false;
+   psg.ADPCMNibblesLeft[ch] = 0;
    psg.ADPCMInputValid[ch] = false;
   }
-  else if((psg.ADPCMControl & (0x10u << ch)) && !(V & (0x10u << ch)))
-  {
-   psg.ADPCMWordPhase[ch] = psg.ADPCMNibblePhase[ch];
-  }
  }
- /* HuC6230 §4.2: resetting both channels re-establishes the common
-    input cycle. Single-channel reset must not rephase the other one
-    or realign the nibble slot within incoming 16-bit halfwords. */
+ /* HuC6230 §4.2: only a reset of both channels ends the common cycle; the
+    first word after it sets a new one, and with it the nibble count. */
  if((V & 0x30u) == 0x30u && (psg.ADPCMControl & 0x30u) != 0x30u)
  {
   psg.ADPCMTransferEstablished = false;
   psg.ADPCMTransferPhase = 0;
   psg.ADPCMInputValid[0] = psg.ADPCMInputValid[1] = false;
-  psg.ADPCMNibblePhase[0] = psg.ADPCMNibblePhase[1] = 0;
-  psg.ADPCMWordPhase[0] = psg.ADPCMWordPhase[1] = 0;
+  psg.ADPCMNibbleWaiting = true;
  }
  psg.ADPCMControl = V;
+}
+
+/* Called at TETSU start-of-HBlank, the falling edge of active-low HSYNC.
+   The V810 clock timestamp comes from the SAME timeline as register writes.
+   It is also the first of the line's two 31.47 kHz ticks: R10 is taken before
+   it, a word KING sends on this edge comes after it. */
+void SoundBox_HSync(v810_timestamp_t timestamp)
+{
+ SoundBox_PCMAdvance(timestamp - last_pcm_hsync_ts);
+ last_pcm_hsync_ts = timestamp;
+ SoundBox_ADPCMUpdate(timestamp);
+ if(psg.ADPCMPendingValid)
+  SoundBox_ADPCMControlLatch();
+ psg.bigdiv = 0;
+ SoundBox_ADPCMUpdate(timestamp);
+ psg.bigdiv = 1365;
 }
 
 /* Digital filter designed by mkfilter/mkshape/gencode   A.J. Fisher
@@ -377,6 +382,82 @@ static void DoVolumeFilter(int ch, int lr)
 	psg.VolumeFiltered[ch][lr] = psg.vf_yv[ch][lr][1];
 }
 
+/* One of the 31.47 kHz ticks: the nibble count, and what begins with a nibble. */
+static void SoundBox_ADPCMNibbleTick(void)
+{
+	const unsigned rate = psg.ADPCMControl & 3u;
+	bool begins = false;
+
+	if(psg.ADPCMNibbleWaiting)
+	{
+		if(!psg.ADPCMInputValid[0] && !psg.ADPCMInputValid[1])
+			return;
+		psg.ADPCMNibbleWaiting = false;
+		psg.ADPCMNibble = 0;
+		psg.ADPCMNibbleTick = 0;
+		begins = true;
+	}
+	else if(++psg.ADPCMNibbleTick >= (1u << rate))
+	{
+		psg.ADPCMNibbleTick = 0;
+		psg.ADPCMNibble = (psg.ADPCMNibble + 1u) & 3u;
+		begins = true;
+	}
+	if(!begins)
+		return;
+
+	for(uint_fast8_t ch = 0; ch < 2; ch++)
+	{
+		if(psg.ADPCMControl & (0x10u << ch))
+			continue;
+		if(psg.ADPCMInputValid[ch])
+		{
+			psg.ADPCMHalfWord[ch] = psg.ADPCMInputWord[ch];
+			psg.ADPCMInputValid[ch] = false;
+			psg.ADPCMNibblesLeft[ch] = 4;
+		}
+		if(!psg.ADPCMNibblesLeft[ch])
+			continue; /* no valid two-byte capture: output-level hold */
+		psg.ADPCMNibblesLeft[ch]--;
+
+		const uint8 nibble = (psg.ADPCMHalfWord[ch] >> (4u * psg.ADPCMNibble)) & 0xF;
+		int32 BaseStepSize = StepSizes[psg.StepSizeIndex[ch]];
+
+		if(EmulateBuggyCodec)
+		{
+			if(BaseStepSize == 1552)
+				BaseStepSize = 1522;
+			BaseStepSize *= 2;
+		}
+		psg.ADPCMDelta[ch] = BaseStepSize * ((nibble & 0x7) + 1);
+		if(nibble & 0x8)
+			psg.ADPCMDelta[ch] = -psg.ADPCMDelta[ch];
+		psg.ADPCMDeltaRate[ch] = rate;
+		psg.ADPCMHaveDelta[ch] = 1 << rate;
+
+		psg.StepSizeIndex[ch] += StepIndexDeltas[nibble];
+		SoundBox_Clamp32(&psg.StepSizeIndex[ch], 0, 48);
+	}
+}
+
+/* What a tick adds. With interpolation the level goes to the nibble's value in
+   equal parts, one a tick, and arrives at all of it: nothing is lost to
+   rounding. Without, it changes on the nibble's last tick. (Measured at
+   15.73 kHz; for the two slower rates by analogy.) */
+static int32 SoundBox_ADPCMPart(unsigned ch)
+{
+	const unsigned rate = psg.ADPCMDeltaRate[ch];
+	const int32 all = 1 << rate, k = all - psg.ADPCMHaveDelta[ch];
+	const int32 size = abs(psg.ADPCMDelta[ch]);
+	int32 part;
+
+	if(psg.ADPCMControl & (0x4u << ch))
+		part = ((size * (k + 1)) >> rate) - ((size * k) >> rate);
+	else
+		part = k == all - 1 ? size : 0;
+	return psg.ADPCMDelta[ch] < 0 ? -part : part;
+}
+
 v810_timestamp_t SoundBox_ADPCMUpdate(const v810_timestamp_t timestamp)
 {
 	int32 run_time = timestamp - adpcm_lastts;
@@ -385,105 +466,29 @@ v810_timestamp_t SoundBox_ADPCMUpdate(const v810_timestamp_t timestamp)
 
 	while(psg.bigdiv <= 0)
 	{
-		psg.smalldiv--;
-		while(psg.smalldiv <= 0)
-		{
-			psg.smalldiv += 1 << ((KINGADPCMControl >> 2) & 0x3);
-			for(uint_fast8_t ch = 0; ch < 2; ch++)
-			{
-				if((psg.ADPCMControl & 0x30u) != 0x30u)
-					psg.ADPCMNibblePhase[ch] = (uint8)((psg.ADPCMNibblePhase[ch] + 4u) & 0xFu);
-
-				// Keep playing our last halfword fetched even if KING ADPCM is disabled
-				if(psg.ADPCMHaveHalfWord[ch] || psg.ADPCMInputValid[ch])
-				{
-						if(!psg.ADPCMWhichNibble[ch])
-						{
-						 if(!psg.ADPCMInputValid[ch])
-						  continue; /* no valid two-byte capture: output-level hold */
-						 psg.ADPCMHalfWord[ch] = psg.ADPCMInputWord[ch];
-						 psg.ADPCMInputValid[ch] = false;
-						 psg.ADPCMHaveHalfWord[ch] = TRUE;
-						}
-
-						// If the channel's reset bit is set, don't update its ADPCM state.
-						if(psg.ADPCMControl & (0x10 << ch))
-						{
-							psg.ADPCMDelta[ch] = 0;
-						}
-						else
-						{
-							uint8 nibble = (psg.ADPCMHalfWord[ch] >> ((psg.ADPCMWordPhase[ch] + psg.ADPCMWhichNibble[ch]) & 0xFu)) & 0xF;
-							int32 BaseStepSize = StepSizes[psg.StepSizeIndex[ch]];
-							
-							if(EmulateBuggyCodec)
-							{
-								if(BaseStepSize == 1552)
-									BaseStepSize = 1522;
-								psg.ADPCMDelta[ch] = BaseStepSize * ((nibble & 0x7) + 1) * 2;
-							}
-							else
-								psg.ADPCMDelta[ch] = BaseStepSize * ((nibble & 0x7) + 1);
-
-							// Linear interpolation turned on?
-							if(psg.ADPCMControl & (0x4 << ch))
-								psg.ADPCMDelta[ch] >>= (KINGADPCMControl >> 2) & 0x3;
-
-							if(nibble & 0x8)
-								psg.ADPCMDelta[ch] = -psg.ADPCMDelta[ch];
-
-							psg.StepSizeIndex[ch] += StepIndexDeltas[nibble];
-
-							if(psg.StepSizeIndex[ch] < 0)
-								psg.StepSizeIndex[ch] = 0;
-
-							if(psg.StepSizeIndex[ch] > 48)
-								psg.StepSizeIndex[ch] = 48;
-						}
-						psg.ADPCMHaveDelta[ch] = 1;
-
-						// Linear interpolation turned on?
-						if(psg.ADPCMControl & (0x4 << ch))
-							psg.ADPCMHaveDelta[ch] = 1 << ((KINGADPCMControl >> 2) & 0x3);
-
-						psg.ADPCMWhichNibble[ch] = (psg.ADPCMWhichNibble[ch] + 4) & 0xF;
-
-						if(!psg.ADPCMWhichNibble[ch])
-							psg.ADPCMHaveHalfWord[ch] = FALSE;
-				}
-			} // for(int ch...)
-		} // while(psg.smalldiv <= 0)
+		SoundBox_ADPCMNibbleTick();
 
 		for(uint_fast8_t ch = 0; ch < 2; ch++)
 		{
-			//static int32 last_synthtime = 0;
-			//uint32 synthtime = (timestamp + psg.bigdiv / 2) / 3;
-			// This is as correct as the divide(I think), but may be faster(or maybe not?)
 			uint32 synthtime = (timestamp - ((0 - psg.bigdiv) >> 1)) / 3;
 
-			if(psg.ADPCMHaveDelta[ch]) 
+			if(psg.ADPCMHaveDelta[ch] > 0)
 			{
-				psg.ADPCMPredictor[ch] += psg.ADPCMDelta[ch];
+				psg.ADPCMPredictor[ch] += SoundBox_ADPCMPart(ch);
 				psg.ADPCMHaveDelta[ch]--;
-
-				if(psg.ADPCMPredictor[ch] > 0x3FFF) psg.ADPCMPredictor[ch] = 0x3FFF;
-				if(psg.ADPCMPredictor[ch] < -0x4000) psg.ADPCMPredictor[ch] = -0x4000;
+				SoundBox_Clamp32(&psg.ADPCMPredictor[ch], -0x4000, 0x3FFF);
 			}
 
 			if(SoundEnabled)
 			{
+				/* The D/A converter has the upper 10 of the 15 bits. */
+				float level = (float)(((psg.ADPCMPredictor[ch] + (int32)(psg.ResetAntiClick[ch] >> 32)) >> 5) * 32);
 				int32 samp[2];
 				if(EmulateBuggyCodec)
-				{
-					samp[0] = (int32)(((psg.ADPCMPredictor[ch] >> 1) + (psg.ResetAntiClick[ch] >> 33)) * psg.VolumeFiltered[ch][0]);
-					samp[1] = (int32)(((psg.ADPCMPredictor[ch] >> 1) + (psg.ResetAntiClick[ch] >> 33)) * psg.VolumeFiltered[ch][1]);
-				}
-				else
-				{
-					samp[0] = (int32)((psg.ADPCMPredictor[ch] + (psg.ResetAntiClick[ch] >> 32)) * psg.VolumeFiltered[ch][0]);
-					samp[1] = (int32)((psg.ADPCMPredictor[ch] + (psg.ResetAntiClick[ch] >> 32)) * psg.VolumeFiltered[ch][1]);
-				}
-				PCFX_RawAudio_AddDelta(&FXRawMixer, synthtime, (samp[0] - psg.ADPCM_last[ch][0]) / 2, (samp[1] - psg.ADPCM_last[ch][1]) / 2);
+					level *= 0.5f;
+				for(uint_fast8_t lr = 0; lr < 2; lr++)
+					samp[lr] = (int32)(level * psg.VolumeFiltered[ch][lr] * (0.5f * PCFX_RAW_AUDIO_FINE));
+				PCFX_RawAudio_AddDeltaADPCM(&FXRawMixer, synthtime, samp[0] - psg.ADPCM_last[ch][0], samp[1] - psg.ADPCM_last[ch][1]);
 				psg.ADPCM_last[ch][0] = samp[0];
 				psg.ADPCM_last[ch][1] = samp[1];
 			}
@@ -501,7 +506,7 @@ v810_timestamp_t SoundBox_ADPCMUpdate(const v810_timestamp_t timestamp)
 				DoVolumeFilter(ch, lr);
 			}
 		}
-		psg.bigdiv += 1365 * 2 / 2;
+		psg.bigdiv += ADPCM_NO_TICK;
 	}
 
 	return(timestamp + (psg.bigdiv + 1) / 2);
@@ -556,22 +561,24 @@ void SoundBox_Reset(const v810_timestamp_t timestamp)
 		psg.StepSizeIndex[ch] = 0;
 	}
 
-	memset(psg.ADPCMWhichNibble, 0, sizeof(psg.ADPCMWhichNibble));
 	memset(psg.ADPCMHalfWord, 0, sizeof(psg.ADPCMHalfWord));
-	memset(psg.ADPCMHaveHalfWord, 0, sizeof(psg.ADPCMHaveHalfWord));
+	memset(psg.ADPCMNibblesLeft, 0, sizeof(psg.ADPCMNibblesLeft));
+	memset(psg.ADPCMDelta, 0, sizeof(psg.ADPCMDelta));
+	memset(psg.ADPCMHaveDelta, 0, sizeof(psg.ADPCMHaveDelta));
  memset(psg.ADPCMInputWord, 0, sizeof(psg.ADPCMInputWord));
  memset(psg.ADPCMInputValid, 0, sizeof(psg.ADPCMInputValid));
  psg.ADPCMTransferPhase = 0;
  psg.ADPCMTransferEstablished = false;
- psg.ADPCMInputStateVersion = 2;
- memset(psg.ADPCMNibblePhase, 0, sizeof(psg.ADPCMNibblePhase));
- memset(psg.ADPCMWordPhase, 0, sizeof(psg.ADPCMWordPhase));
+ psg.ADPCMTransferRate = 0;
+ psg.ADPCMInputStateVersion = 3;
+ psg.ADPCMNibble = 0;
+ psg.ADPCMNibbleTick = 0;
+ psg.ADPCMNibbleWaiting = true;
 	memset(psg.ADPCM_last, 0, sizeof(psg.ADPCM_last));
 
 	SCSICD_SetCDDAVolume(0.50f * psg.CDDAVolume[0] / 63, 0.50f * psg.CDDAVolume[1] / 63);
 
-	psg.bigdiv = 2;	// TODO: KING->SBOX ADPCM Synch //(1365 - 85 * 4) * 2; //1365 * 2 / 2;
-	psg.smalldiv = 0;
+	psg.bigdiv = ADPCM_NO_TICK; /* the first -HSYNC starts them */
 	adpcm_lastts = 0;
 }
 
@@ -579,7 +586,7 @@ int SoundBox_StateAction(StateMem *sm, int load, int data_only)
 {
 	int ret = 1;
  psg.CDDAVolumeStateVersion = load ? 0 : 1;
- psg.ADPCMInputStateVersion = load ? 0 : 2;
+ psg.ADPCMInputStateVersion = load ? 0 : 3;
 
 	ret &= PCE_PSG_StateAction(pce_psg, sm, load, data_only);
 
@@ -595,7 +602,6 @@ int SoundBox_StateAction(StateMem *sm, int load, int data_only)
 		SFARRAYN(&psg.ADPCMVolume[0][0], 2 * 2, "ADPCMVolume"),
 		SFARRAYN(psg.CDDAVolume, 2, "CDDAVolume"),
 		SFVARN(psg.bigdiv, "bigdiv"),
-		SFVARN(psg.smalldiv, "smalldiv"),
 
 		SFARRAY64N(&psg.ResetAntiClick[0], 2, "ResetAntiClick"),
 		SFARRAYDN(&psg.VolumeFiltered[0][0], 2 * 2, "VolumeFiltered"),
@@ -604,20 +610,22 @@ int SoundBox_StateAction(StateMem *sm, int load, int data_only)
 
 		SFARRAY32N(psg.ADPCMDelta, 2, "ADPCMDelta"),
 		SFARRAY32N(psg.ADPCMHaveDelta, 2, "ADPCMHaveDelta"),
+		SFARRAYN(psg.ADPCMDeltaRate, 2, "ADPCMDeltaRate"),
 
 		SFARRAY32N(&psg.ADPCMPredictor[0], 2, "ADPCMPredictor"),
 		SFARRAY32N(&psg.StepSizeIndex[0], 2, "ADPCMStepSizeIndex"),
 
-		SFARRAY32N(psg.ADPCMWhichNibble, 2, "ADPCMWNibble"),
 		SFARRAY16N(psg.ADPCMHalfWord, 2, "ADPCMHalfWord"),
-		SFARRAYBN(psg.ADPCMHaveHalfWord, 2, "ADPCMHHW"),
+		SFARRAYN(psg.ADPCMNibblesLeft, 2, "ADPCMNibblesLeft"),
         SFARRAY16N(psg.ADPCMInputWord, 2, "ADPCMInputWord"),
         SFARRAYBN(psg.ADPCMInputValid, 2, "ADPCMInputValid"),
         SFVARN(psg.ADPCMTransferPhase, "ADPCMTransferPhase"),
+        SFVARN(psg.ADPCMTransferRate, "ADPCMTransferRate"),
         SFVARN(psg.ADPCMTransferEstablished, "ADPCMTransferEstablished"),
         SFVARN(psg.ADPCMInputStateVersion, "ADPCMInputStateVersion"),
-        SFARRAYN(psg.ADPCMNibblePhase, 2, "ADPCMNibblePhase"),
-        SFARRAYN(psg.ADPCMWordPhase, 2, "ADPCMWordPhase"),
+        SFVARN(psg.ADPCMNibble, "ADPCMNibble"),
+        SFVARN(psg.ADPCMNibbleTick, "ADPCMNibbleTick"),
+        SFVARN(psg.ADPCMNibbleWaiting, "ADPCMNibbleWaiting"),
 		SFEND
 	};
  
@@ -632,9 +640,10 @@ int SoundBox_StateAction(StateMem *sm, int load, int data_only)
 			if(!ResetAntiClickEnabled)
 				psg.ResetAntiClick[ch] = 0;
 			SoundBox_Clamp32(&psg.StepSizeIndex[ch], 0, 48);
-			SoundBox_Clamp32(&psg.bigdiv, 1, 1365);
-			SoundBox_Clamp32(&psg.smalldiv, 1, 8);
-
+			SoundBox_Clamp32(&psg.bigdiv, 1, ADPCM_NO_TICK);
+			psg.ADPCMDeltaRate[ch] &= 3u;
+			SoundBox_Clamp32(&psg.ADPCMHaveDelta[ch], 0, 1 << psg.ADPCMDeltaRate[ch]);
+			SoundBox_Clamp32(&psg.ADPCMDelta[ch], -2 * 8 * 1552, 2 * 8 * 1552);
 		}
         if(!psg.CDDAVolumeStateVersion)
         {
@@ -645,25 +654,25 @@ int SoundBox_StateAction(StateMem *sm, int load, int data_only)
          psg.ADPCMPendingValid = false;
         }
         psg.CDDAVolumeStateVersion = 1;
-        if(!psg.ADPCMInputStateVersion)
+        if(psg.ADPCMInputStateVersion < 3)
         {
-         /* Old states had no KRAM input latch. Preserve the in-progress
-            decoder word and establish a fresh cycle at the next HSYNC. */
+         /* Older states had no common nibble count: hold until the next word,
+            which begins a fresh cycle. */
          memset(psg.ADPCMInputWord, 0, sizeof(psg.ADPCMInputWord));
          memset(psg.ADPCMInputValid, 0, sizeof(psg.ADPCMInputValid));
+         memset(psg.ADPCMNibblesLeft, 0, sizeof(psg.ADPCMNibblesLeft));
+         memset(psg.ADPCMHaveDelta, 0, sizeof(psg.ADPCMHaveDelta));
+         psg.ADPCMNibbleWaiting = true;
+         psg.ADPCMTransferRate = (KINGADPCMControl >> 2) & 3u;
          psg.ADPCMTransferPhase = 0;
          psg.ADPCMTransferEstablished = false;
         }
-        if(psg.ADPCMInputStateVersion < 2)
-        {
-         memset(psg.ADPCMNibblePhase, 0, sizeof(psg.ADPCMNibblePhase));
-         memset(psg.ADPCMWordPhase, 0, sizeof(psg.ADPCMWordPhase));
-        }
-        psg.ADPCMInputStateVersion = 2;
-        psg.ADPCMNibblePhase[0] &= 12u;
-        psg.ADPCMNibblePhase[1] &= 12u;
-        psg.ADPCMWordPhase[0] &= 12u;
-        psg.ADPCMWordPhase[1] &= 12u;
+        psg.ADPCMInputStateVersion = 3;
+        psg.ADPCMNibble &= 3u;
+        psg.ADPCMNibbleTick &= 7u;
+        psg.ADPCMTransferRate &= 3u;
+        for(unsigned ch = 0; ch < 2; ch++)
+         if(psg.ADPCMNibblesLeft[ch] > 4u) psg.ADPCMNibblesLeft[ch] = 4;
         psg.ADPCMTransferPhase &= 15u;
         last_pcm_hsync_ts = 0;
         SCSICD_SetCDDAVolume(0.50f * psg.CDDACurrentLevel[0] / 1023.0f,
