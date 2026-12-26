@@ -59,15 +59,17 @@ static const int scale_tab[] =
         0x10, 0x13, 0x15, 0x17, 0x19, 0x1B, 0x1D, 0x1F
 };
 
-static inline int32 PCE_PSG_ScaleDelta(PCE_PSG *pce, int32 delta)
+static inline int32 PCE_PSG_ScaleLevel(PCE_PSG *pce, int32 level)
 {
- return (int32)((float)delta * pce->volume);
+ return (int32)((float)level * pce->volume);
 }
 
-static inline void PCE_PSG_AddOutputDelta(PCE_PSG *pce, int32 timestamp, int32 dl, int32 dr)
+/* From one level to the next.  The levels are scaled, not their difference:
+   what each difference lost to rounding added up to an offset. */
+static inline void PCE_PSG_ChangeOutput(PCE_PSG *pce, int32 timestamp, const int32 *from, const int32 *to)
 {
  if(pce->mixer)
-  PCFX_RawAudio_AddDelta(pce->mixer, (uint32)timestamp, PCE_PSG_ScaleDelta(pce, dl), PCE_PSG_ScaleDelta(pce, dr));
+  PCFX_RawAudio_AddDelta(pce->mixer, (uint32)timestamp, PCE_PSG_ScaleLevel(pce, to[0]) - PCE_PSG_ScaleLevel(pce, from[0]), PCE_PSG_ScaleLevel(pce, to[1]) - PCE_PSG_ScaleLevel(pce, from[1]));
 }
 
 #define CLOCK_LFSR(lfsr) { unsigned int newbit = ((lfsr >> 0) ^ (lfsr >> 1) ^ (lfsr >> 11) ^ (lfsr >> 12) ^ (lfsr >> 17)) & 1; lfsr = (lfsr >> 1) | (newbit << 17); }
@@ -80,7 +82,7 @@ static void PCE_PSG_UpdateOutput_Norm(PCE_PSG *pce, const int32 timestamp, psg_c
  samp[0] = dbtable[ch->vl[0]][sv];
  samp[1] = dbtable[ch->vl[1]][sv];
 
- PCE_PSG_AddOutputDelta(pce, timestamp, samp[0] - ch->raw_prev_samp[0], samp[1] - ch->raw_prev_samp[1]);
+ PCE_PSG_ChangeOutput(pce, timestamp, ch->raw_prev_samp, samp);
 
  ch->raw_prev_samp[0] = samp[0];
  ch->raw_prev_samp[1] = samp[1];
@@ -94,7 +96,7 @@ static void PCE_PSG_UpdateOutput_Noise(PCE_PSG *pce, const int32 timestamp, psg_
  samp[0] = dbtable[ch->vl[0]][sv];
  samp[1] = dbtable[ch->vl[1]][sv];
 
- PCE_PSG_AddOutputDelta(pce, timestamp, samp[0] - ch->raw_prev_samp[0], samp[1] - ch->raw_prev_samp[1]);
+ PCE_PSG_ChangeOutput(pce, timestamp, ch->raw_prev_samp, samp);
 
  ch->raw_prev_samp[0] = samp[0];
  ch->raw_prev_samp[1] = samp[1];
@@ -106,7 +108,7 @@ static void PCE_PSG_UpdateOutput_Off(PCE_PSG *pce, const int32 timestamp, psg_ch
 
  samp[0] = samp[1] = 0;
 
- PCE_PSG_AddOutputDelta(pce, timestamp, samp[0] - ch->raw_prev_samp[0], samp[1] - ch->raw_prev_samp[1]);
+ PCE_PSG_ChangeOutput(pce, timestamp, ch->raw_prev_samp, samp);
 
  ch->raw_prev_samp[0] = samp[0];
  ch->raw_prev_samp[1] = samp[1];
@@ -120,7 +122,7 @@ static void PCE_PSG_UpdateOutput_Accum(PCE_PSG *pce, const int32 timestamp, psg_
  samp[0] = ((int32)dbtable_volonly[ch->vl[0]] * ((int32)ch->samp_accum - 496)) >> (8 + 5);
  samp[1] = ((int32)dbtable_volonly[ch->vl[1]] * ((int32)ch->samp_accum - 496)) >> (8 + 5);
 
- PCE_PSG_AddOutputDelta(pce, timestamp, samp[0] - ch->raw_prev_samp[0], samp[1] - ch->raw_prev_samp[1]);
+ PCE_PSG_ChangeOutput(pce, timestamp, ch->raw_prev_samp, samp);
 
  ch->raw_prev_samp[0] = samp[0];
  ch->raw_prev_samp[1] = samp[1];

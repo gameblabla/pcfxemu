@@ -4426,7 +4426,8 @@ void SCSICD_GetCDDAValues(int16 *left, int16 *right)
  }
 }
 
-static inline int32 scale_cdda_delta(int32 v)
+/* Of a level, not of a difference: what those lose to rounding adds up. */
+static inline int32 scale_cdda(int32 v)
 {
 	return (v >= 0) ? ((v + 8) / 16) : ((v - 8) / 16);
 }
@@ -4770,7 +4771,7 @@ static inline void RunCDDA(uint32 system_timestamp, int32 run_time)
 			}
 
 			if(cdda_mixer)
-				PCFX_RawAudio_AddDelta(cdda_mixer, synthtime, scale_cdda_delta(sample[0] - cdda.last_sample[0]), scale_cdda_delta(sample[1] - cdda.last_sample[1]));
+				PCFX_RawAudio_AddDelta(cdda_mixer, synthtime, scale_cdda(sample[0]) - scale_cdda(cdda.last_sample[0]), scale_cdda(sample[1]) - scale_cdda(cdda.last_sample[1]));
 
 			cdda.last_sample[0] = sample[0];
 			cdda.last_sample[1] = sample[1];
@@ -4785,7 +4786,7 @@ static inline void RunCDDA(uint32 system_timestamp, int32 run_time)
 		{
 			uint32 synthtime = system_timestamp / cdda.CDDATimeDiv;
 			if(cdda_mixer)
-				PCFX_RawAudio_AddDelta(cdda_mixer, synthtime, scale_cdda_delta(-cdda.last_sample[0]), scale_cdda_delta(-cdda.last_sample[1]));
+				PCFX_RawAudio_AddDelta(cdda_mixer, synthtime, -scale_cdda(cdda.last_sample[0]), -scale_cdda(cdda.last_sample[1]));
 			cdda.last_sample[0] = 0;
 			cdda.last_sample[1] = 0;
 		}
