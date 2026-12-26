@@ -63,6 +63,23 @@ int main(void)
  SoundBox_HSync(730);
  SoundBox_ADPCMTransferHSync();
  assert(psg.ADPCMTransferEstablished);
- puts("HuC6230 shared HSYNC capture, last-word latch, rate and reset: PASS");
+ /* Single-channel reset (0x10) must NOT realign ADPCMNibblePhase;
+    leaving reset latches the shifted phase so nibbles rotate within
+    every 16-bit halfword until a dual-channel reset (0x30). */
+ psg.ADPCMNibblePhase[0] = 8;
+ psg.ADPCMPendingControl = 0x10;
+ psg.ADPCMPendingValid = true;
+ SoundBox_HSync(750);
+ assert(psg.ADPCMNibblePhase[0] == 8);
+ psg.ADPCMPendingControl = 0x00;
+ psg.ADPCMPendingValid = true;
+ SoundBox_HSync(770);
+ assert(psg.ADPCMWordPhase[0] == 8);
+ /* Dual-channel reset (0x30) realigns both channels back to 0. */
+ psg.ADPCMPendingControl = 0x30;
+ psg.ADPCMPendingValid = true;
+ SoundBox_HSync(790);
+ assert(psg.ADPCMNibblePhase[0] == 0 && psg.ADPCMWordPhase[0] == 0);
+ puts("HuC6230 shared HSYNC capture, last-word latch, rate, nibble phase and reset: PASS");
  return 0;
 }

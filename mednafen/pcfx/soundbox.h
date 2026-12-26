@@ -62,6 +62,13 @@ typedef struct {
     uint8 ADPCMTransferPhase;          /* elapsed HSYNCs since the last capture */
     bool ADPCMTransferEstablished;
     uint8 ADPCMInputStateVersion;
+    /* Free-running nibble slot (0, 4, 8, 12) relative to the word transfer
+       cycle, and the slot latched when a channel leaves single-channel reset.
+       Hardware only realigns this on a simultaneous dual-channel R10 reset
+       (0x30); single-channel reset (0x10/0x20) leaves it shifted, rotating
+       the four nibbles of every 16-bit halfword. */
+    uint8 ADPCMNibblePhase[2];
+    uint8 ADPCMWordPhase[2];
 
     int32 ADPCM_last[2][2];
 } t_soundbox;
