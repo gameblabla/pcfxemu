@@ -91,6 +91,23 @@ All other 9 `p11` bodies are exact integers with `PCFX_BUSHOLD_W=0`: `-` `12.0`,
   - Aborting speculative prefetch (`v810_ifetch_flag = 3`) when `t < RAM_WrDone`: left `H clear` at `17.26 ms` (because the `4n+2` second halfword triggers a demand miss), hurt `H xform` (`3.25 → 3.37`), and dropped `p11` `48 → 46 ok`.
   - `PCFX_BUSHOLD_R=1104 W=20 mask=0xFF` on current base periods: fixes `-` (`64/0 → 1/5`), `nop` (`82/0 → 1/4`), and `stw`/`tmr`/`wsk` positions, but drops `p11` to `43/63 ok` while `stw`/`krd`/`wsk`/`nc` base periods remain off (`W=21` → `40/63`, `W=22` → `34/63`).
 
+## Session findings (2026-12-26 continuation)
+
+- **Kept fix: cache-on `V810_IFill` waits for `RAM_WrDone` (`fill_hold_i`)** — [core.c](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/shell/emu/core.c#L627):
+  - Matches MiSTer's [necv810_fetch.sv](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/PC-FX_MiSTer/rtl/cpu/v810/necv810_fetch.sv#L40-L42) and [NECv810.sv](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/PC-FX_MiSTer/rtl/cpu/v810/NECv810.sv#L306) (`fill_hold_i(data_busy_w || data_busy_q)`), where cache fill word launches wait while posted DRAM stores are buffered.
+  - Motivated by `tank_speed_lab` diagnostics (`g_tank_cnt = (quads=20, rows=308, spans=275, pairs=2135)`): `PCFXEMU_FIT_FILL_LAT=14` moved `G raster` (`+0.25 ms`) 2.5× more than `A raster` (`+0.10 ms`).
+  - Verified across 5 suites (rebuilt cleanly into `pcfx-headless`):
+    - `tank_speed_lab`: `2 FAIL` → **`PASS` (0 FAIL)** (`A`/`D` raster now `ok` at `8.09` vs `8.50 ms`; `G` total/raster `FAIL → GAP` at `14.81`/`8.85 ms`; `F`/`L` improved to `8.43`/`10.01 ms`).
+    - `fe_hwt`: `16 ok, 1 gap, 2 FAIL` → **`16 ok, 2 gaps, 1 FAIL`** (`T5 irqs` `1343 (+11.9%, FAIL) → 1163 (-3.1%, GAP)` vs HW `1200`; `T4 ns` unchanged at `11079`).
+    - `fe_lab`: `162/174 ok, 8 gaps, 4 FAIL` → **`163/174 ok, 8 gaps, 3 FAIL`** (`P3 IRQ warm empty` **now passes**; `P3 IRQ warm battle` error halved `281.8 → 303.5` vs HW `325.0`; `P2 blank set` `15.0 → 16.0` vs HW `17.0`; `P3 IRQ cold battle` shifted `450.8 → 477.9` vs HW `422.8`).
+    - `fe_hwt_page7`: unchanged (`110/126 ok, 14 gaps, 2 FAIL`).
+    - `hw13_lab`: unchanged (`59/61 ok, 0 gaps, 2 FAIL`: `K19 warm S2` `162.8`, `K19 warm S16` `166.7 → 167.2`).
+- **Ruled out: removing `KRAMReadBusyUntil = ready + 16` in `king.c`** — [king.c](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/mednafen/pcfx/king.c#L3681-L3684):
+  - Testing MiSTer's [king_cpu_kram.sv](file:///home/anonymous/Documents/DEV/DoomPCFX/pcfxemu/PC-FX_MiSTer/rtl/chips/huc6272/king_cpu_kram.sv) read path (no `ready + 16` hold + `+2` return) did not fix `fe_hwt T4 ns` (`12754`, `+16.4%`) or `T5 irqs` (`1446`), and regressed `fe_lab P3 KRAM rd none` (`13.7` vs `16.8 clk`, `-18.5%`).
+  - `T4` jumps from `11079 ns` (~5.73 reads/line) to `12754 ns` (`1365 / 5 = 273 clk = 12711 ns`, exactly 5.0 reads/line) solely from the 1-clock `+1 → +2` shift pushing the 6th read past the 333-clk active-line free window. Reverted to `+1` with `ready + 16`.
+- **Remaining `MODE_SINK` delta in `tank_speed_lab`**:
+  - `G - A = 0.74 ms` emu vs `1.40 ms` HW (`-0.66 ms`); `H - C = 0.38 ms` emu vs `1.10 ms` HW (`-0.72 ms`). Both cache-on and cache-off are ~`0.70 ms` fast on `st.h` → `ld.h` across the `2,135` pairs / `275` spans.
+
 ## Prioritized next steps to reach parity
 
 1. **Fix V810 cache-off prefetch queue (`nc` -4.2 clk, `K17 I$off` +18..29%, `K19 I$off` gap, `tank` cache-off):**

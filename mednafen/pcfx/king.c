@@ -3678,6 +3678,10 @@ uint32 KING_KRAMReadWaitCycles(v810_timestamp_t timestamp, uint32 A)
   * data to the CPU after ~12 clk (KR;KW = 24.3 clk = 12.1 + a 12.2 clk write). */
  king->KRAMReadBusyUntil = ready + 16;
  const v810_timestamp_t completed=KING_KBusGrantDeadline(ready,timestamp,bank,1,(king->KRAMRA >> 17) & 1u,false);
+ /* NOTE: +2 (matching MiSTer's mid-dot ph==4 return) fixes fe_hwt_p11 krd (44.0 -> 44.7),
+  * but regresses fe_hwt T4 ns from 11079 (+1.1%) to 12754 (+16.4%), T5 irqs 1343 -> 1446,
+  * and fe_lab P6 cold DMA RAM map from 33.0 to 40.0 fld. Removing ready+16 also breaks
+  * fe_lab P3 KRAM rd none (13.7 vs 16.8 clk) without fixing T4 (still 12754). */
  const uint32 wait=(uint32)(completed-timestamp+1);
 #ifdef V810_PROFILE
  kbt_read_count++;
