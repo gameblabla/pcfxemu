@@ -4174,6 +4174,8 @@ static void DoREADSUBCHANNEL(const uint8 *cdb)
 *	PC-FX CD Command 0xDD - READ SUB Q		*
 *				  			*
 ********************************************************/
+static bool PCFXSubQHangDone;	/* once per run */
+
 static void DoNEC_READSUBQ(const uint8 *cdb)
 {
 	uint8 *SubQBuf = cd.SubQBuf[QMode_Time];
@@ -4205,6 +4207,26 @@ static void DoNEC_READSUBQ(const uint8 *cdb)
 	data_in[7] = SubQBuf[7];	// M(abs)
 	data_in[8] = SubQBuf[8];	// S(abs)
 	data_in[9] = SubQBuf[9];	// F(abs)
+
+	/* Fault injection (PCFX_CD_SUBQ_HANG, docs/cd-subq-hang.md): the drive keeps BSY and never raises REQ again, so the
+	 * bus stays in COMMAND, half way through DATA IN, or in STATUS.  Only RST gets it out of there. */
+	if(pcfx_env.cd_subq_hang && !PCFXSubQHangDone && WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && data_in[0] == 3)
+	{
+		PCFXSubQHangDone = true;
+		PCFXCDTRACE("injected hang in the reply to READ SUB Q (%d)", pcfx_env.cd_subq_hang);
+		if(pcfx_env.cd_subq_hang == 2)
+		{
+			DoSimpleDataIn(data_in, alloc_size / 2);
+			cd.data_transfer_done = false;
+		}
+		else if(pcfx_env.cd_subq_hang == 3)
+		{
+			ChangePhase(PHASE_STATUS);
+			PCFXReqWait = -1;
+			SetREQ(false);
+		}
+		return;
+	}
 
 	DoSimpleDataIn(data_in, alloc_size);
 }

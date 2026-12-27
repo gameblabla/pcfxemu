@@ -200,6 +200,7 @@ void PCFXEnv_Reload(void)
   E->cd_bad_lba[E->cd_bad_count++] = (unsigned)lba;
   e = *end ? end + 1 : NULL;
  }
+ e = S("PCFX_CD_SUBQ_HANG"); E->cd_subq_hang = !e ? 0 : e[0] == 'c' ? 1 : e[0] == 'd' ? 2 : e[0] == 's' ? 3 : 0;
  E->cd_trace = On("PCFXEMU_CD_TRACE");
  { unsigned id; e = S("PCFXEMU_CD_DISC_ID"); E->cd_disc_id = (e && sscanf(e, "%x", &id) == 1 && id <= 0xFF) ? (int)id : -1; }
 

@@ -102,6 +102,7 @@ struct PCFXEnv
  unsigned cd_stall_fields[32];
  unsigned cd_bad_count;         /* PCFX_CD_BAD=lba,...: sectors no reread gets (every read fails) */
  unsigned cd_bad_lba[32];
+ int cd_subq_hang;              /* PCFX_CD_SUBQ_HANG=command|data|status (1..3): the first DDh after the end of the audio never ends */
  int cd_trace;                  /* PCFXEMU_CD_TRACE */
  int cd_disc_id;                /* PCFXEMU_CD_DISC_ID (hex, -1: none) */
 
