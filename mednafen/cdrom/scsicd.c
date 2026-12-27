@@ -2968,6 +2968,51 @@ static void DoREADCDCAP10(const uint8 *cdb)
  DoSimpleDataIn(data_in, 8);
 }
 
+/* A data track behind an audio track is found by way of the end of its pregap: the head lands before the sector asked for and has to follow
+ * the sectors up to it.  Where the last ones cannot be read, have a bad EDC, or lie on the disc unscrambled, it does not get there: retries, then
+ * a medium error, and the BIOS takes the disc for none.  Inferred from burned discs: docs/cd-run-in.md */
+enum { PCFX_RUN_IN = 4 };
+
+/* A payload that is the scrambler's own sequence (ECMA-130 annex B) is nothing but 00 on the disc. */
+static bool PCFXUnscrambled(const uint8 *raw)
+{
+	unsigned r = 1;
+	for(int i = 12; i < 16 + 2048; i++)
+	{
+		if(i >= 16 && raw[i] != (r & 0xFF))
+			return false;
+		for(int k = 0; k < 8; k++)
+			r = (r >> 1) | (((r ^ (r >> 1)) & 1) << 14);
+	}
+	return true;
+}
+
+static bool PCFXRunInBad(uint32 lba)
+{
+	static const uint8 sync[12] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+	uint8 raw[2352 + 96];
+	const int track = TOC_FindTrackByLBA(&toc, lba);
+
+	if(!pcfx_env.cd_run_in || track <= toc.first_track || track > 99 ||
+	   !(toc.tracks[track].control & 0x4) || (toc.tracks[track - 1].control & 0x4))
+		return false;
+	const uint32 start = toc.tracks[track].lba;
+	if(lba - start >= PCFX_RUN_IN || start < PCFX_RUN_IN)
+		return false;
+	for(uint32 at = lba - PCFX_RUN_IN; at < start; at++)
+	{
+		const bool got = CDIF_ReadRawSector_C(Cur_CDIF, raw, at);
+		const char *fault = !got ? "cannot be read" : memcmp(raw, sync, 12) || raw[15] != 1 ? NULL :
+		                    !edc_check(raw, false) ? "has a bad EDC" : PCFXUnscrambled(raw) ? "is unscrambled" : NULL;
+		if(fault)
+		{
+			PCFXCDTRACE("LBA %u: not found, pregap sector %u before it %s", lba, at, fault);
+			return true;
+		}
+	}
+	return false;
+}
+
 static void DoREADHEADER10(const uint8 *cdb)
 {
  uint8 data_in[8192];
@@ -3022,6 +3067,13 @@ static void DoREADHEADER10(const uint8 *cdb)
    PCFX_DeferCC(20000.0f, SENSEKEY_MEDIUM_ERROR, NSE_NOT_DATA_TRACK, 0);
    return;
   }
+ }
+
+ if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && PCFXRunInBad(HeaderLBA))
+ {
+  PCFXSetSenseInfo(HeaderLBA);
+  PCFX_DeferCC((PCFXMode.retry + 1) * PCFX_RETRY_FIELDS * PCFX_FIELD_MS, SENSEKEY_MEDIUM_ERROR, NSE_HEADER_READ_ERROR, 0);
+  return;
  }
 
  CDIF_ReadRawSector_C(Cur_CDIF, raw_buf, HeaderLBA);	//, HeaderLBA + 1);
@@ -3706,6 +3758,16 @@ static void DoREADBase(uint32 sa, uint32 sc)
 		return;
 	}
  
+	if(sc && WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && !(PCFXRAValid && sa >= PCFXRAStart && sa < PCFXRAStart + PCFXReadAheadGot()) &&
+	   PCFXRunInBad(sa))
+	{
+		PCFXEndReadAhead();
+		PCFXSetSenseInfo(sa);
+		cdda.CDDAStatus = CDDASTATUS_STOPPED;
+		PCFX_DeferCC((PCFXMode.retry + 1) * PCFX_RETRY_FIELDS * PCFX_FIELD_MS, SENSEKEY_MEDIUM_ERROR, NSE_HEADER_READ_ERROR, 0);
+		return;
+	}
+
 	SectorAddr = sa;
 	SectorCount = sc;
 	if(SectorCount)

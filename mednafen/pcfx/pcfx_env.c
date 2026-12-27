@@ -203,6 +203,8 @@ void PCFXEnv_Reload(void)
   E->cd_bad_lba[E->cd_bad_count++] = (unsigned)lba;
   e = *end ? end + 1 : NULL;
  }
+ e = S("PCFX_CD_RUN_IN");
+ E->cd_run_in = !(e && !strcmp(e, "off"));
  E->cd_hang_count = 0;
  e = S("PCFX_CD_HANG");
  E->cd_hang_starting = !e;

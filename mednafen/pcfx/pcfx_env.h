@@ -103,6 +103,7 @@ struct PCFXEnv
  unsigned cd_stall_fields[32];
  unsigned cd_bad_count;         /* PCFX_CD_BAD=lba,...: sectors no reread gets (every read fails) */
  unsigned cd_bad_lba[32];
+ int cd_run_in;                 /* PCFX_CD_RUN_IN=off: a data track is found whatever the end of its pregap is like (docs/cd-run-in.md) */
  int cd_hang_starting;          /* PCFX_CD_HANG unset or "starting" (off: none): GET DIR INFO sent while the drive starts up after a reset is never answered */
  unsigned cd_hang_count;        /* PCFX_CD_HANG=OP:N,@LBA,...: the N-th command OP (hex) is never answered; a read stops at LBA */
  int cd_hang_op[32];            /* -1: an LBA */

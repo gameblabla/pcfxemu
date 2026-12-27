@@ -16,6 +16,11 @@ else
 DEFINES += -DWANT_16BPP -DFRONTEND_SUPPORTS_RGB565
 endif
 
+# cdrom:/dev/sr0 as the disc, as in Makefile.sdl3
+ifeq ($(shell uname -s 2>/dev/null),Linux)
+DEFINES += -DPCFX_ENABLE_PHYSICAL_CD
+endif
+
 ifeq ($(CHD),YES)
 INCLUDES += -Ideps/libchdr/include -Ideps/lzma-19.00/include
 DEFINES += -DHAVE_CHD -D_7ZIP_ST

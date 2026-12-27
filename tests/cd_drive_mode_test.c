@@ -194,6 +194,16 @@ static void put_sector(FILE *f, int mode, unsigned lba, unsigned fill)
 			encode_mode1_sector(lba + 150, s);
 			s[2064] ^= 0xFF;
 		}
+		else if(mode == 5)				/* Mode 1, only 00 on the disc: scrambled twice */
+		{
+			unsigned r = 1;
+			for(int i = 12; i < 16 + 2048; i++)
+			{
+				s[i] = (uint8_t)r;
+				for(int k = 0; k < 8; k++) r = (r >> 1) | (((r ^ (r >> 1)) & 1) << 14);
+			}
+			encode_mode1_sector(lba + 150, s);
+		}
 	}
 	fwrite(s, 1, 2352, f);
 }
@@ -873,6 +883,32 @@ int main(void)
 		pf_ok[1] = 0x02;
 		assert(scsi(pf_ok, 10, NULL, 0, NULL, 0, NULL) != 0);
 		puts("ok  TYPE addressing, up-front EOV, READ CAP/HEADER/SUBQ, 3Bh/3Ch, VERIFY, PREFETCH, 1Bh/DBh");
+	}
+
+	/* ---------- a data track behind audio is found by way of the end of its pregap (docs/cd-run-in.md) ---------- */
+	{
+		const uint8_t head[10] = { 0x44, 0, 0, 0, 600 >> 8, 600 & 0xFF, 0, 0, 8, 0 };
+		uint8_t h[8];
+		char p[512];
+		/* none; the pregap's last sector with a bad EDC, unscrambled; the same far before the end */
+		static const struct { int mode, at, ok; } RUN[5] = { { 1, 224, 1 }, { 4, 224, 0 }, { 5, 224, 0 }, { 4, 200, 1 }, { 5, 200, 1 } };
+		for(int bad = 0; bad < 5; bad++)
+		{
+			make_split_disc("runin.cue", "");
+			fname(p, "t2.bin");
+			FILE *f = fopen(p, "r+b");
+			fseek(f, RUN[bad].at * 2352L, SEEK_SET); put_sector(f, RUN[bad].mode, 375 + RUN[bad].at, 0);
+			fclose(f);
+			load("runin.cue");
+			const int want = RUN[bad].ok;
+			assert((scsi(head, 10, NULL, 0, h, sizeof(h), &n) == 0) == want);
+			if(!want) assert(sense_key() == 3);
+			assert((do_read(600, 1, buf, sizeof(buf), &n) == 0) == want);
+			if(!want) assert(sense_key() == 3);
+			assert(do_read(610, 1, buf, sizeof(buf), &n) == 0);
+		}
+		make_split_disc("split.cue", "");
+		puts("ok  bad end of the pregap -> the data track's first sectors: MEDIUM ERROR");
 	}
 
 	/* ---------- the stop time and CD-DA (DOCUMENTATION: SCSICMD.TXT 1-34, drive firmware $13D1..$13F2, $287A) ---------- */
