@@ -1200,8 +1200,8 @@ uint8 VDC_Read(VDC *vdc, uint32 A, bool peek)
              if(!peek)
              {
 	      pending_read = TRUE;
-	      pending_read_addr = MARR;
 	      MARR += vram_inc_tab[(CR >> 11) & 0x3];
+	      pending_read_addr = MARR;
 
 	      VDC_CheckAndCommitPending(vdc);
              }
@@ -1239,8 +1239,9 @@ uint16 VDC_Read16(VDC *vdc, bool A, bool peek)
    if(!peek)
    {
     pending_read = TRUE;
-    pending_read_addr = MARR;
+    /* The step is the one that CR has at the read, not at the write to MARR: pcfxengine's hardware test A03, console 2026-12-27 */
     MARR += vram_inc_tab[(CR >> 11) & 0x3];
+    pending_read_addr = MARR;
 
     VDC_CheckAndCommitPending(vdc);
    }
@@ -1311,8 +1312,7 @@ void VDC_Write(VDC *vdc, uint32 A, uint8 V)
 			VDC_DoWaitStates(vdc);
 
 			pending_read = TRUE;
-			pending_read_addr = MARR;
-	                MARR += vram_inc_tab[(CR >> 11) & 0x3];
+			pending_read_addr = MARR;	/* MARR moves on when VRR is read, see VDC_Read16 */
 
 			VDC_CheckAndCommitPending(vdc);
                        }
@@ -1452,9 +1452,7 @@ void VDC_Write16(VDC *vdc, bool A, uint16 V)
 		       VDC_DoWaitStates(vdc);
 
 		       pending_read = TRUE;
-		       pending_read_addr = MARR;
-
-	               MARR += vram_inc_tab[(CR >> 11) & 0x3];
+		       pending_read_addr = MARR;	/* MARR moves on when VRR is read, see VDC_Read16 */
 
 		       VDC_CheckAndCommitPending(vdc);
                        break;

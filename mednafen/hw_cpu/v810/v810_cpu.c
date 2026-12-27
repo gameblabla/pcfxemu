@@ -918,8 +918,10 @@ static inline uint32 V810_GetSREG(unsigned int which)
    difference is I/O: a misaligned in.h / in.w reads all ones (v810_oploop.inc).  The NMI the dev disc's catcher saw at the zstd
    decoder's misaligned table load had another cause.  The modes stay as a lint: misaligned accesses are still a bug in a program.
    PCFXEMU_MISALIGN=3 raises an NMI instead of reporting (the access completes masked, then FEPC = the next instruction, FEPSW =
-   PSW, FECC = FFD0, PSW NP and ID set, PC = 0xFFFFFFD0; none while NP is already set): NOT what a console does, kept only for
-   exercising NMI handlers. */
+   PSW, FECC = FFD0, PSW NP and ID set, PC = 0xFFFFFFD0; none while NP is already set).  PCFXEMU_MISALIGN=n from 16 on does so for
+   one in n of these accesses.  A console does it rarely, if this is the cause at all: two programs that make such loads all the time
+   were stopped by an NMI right after one (the zstd decoder, 2026-12-07; pcfxengine with Fray, 2026-12-27, FEPC = the instruction
+   after a ld.w at 0013100D, whose register had been loaded).  What else it takes is not known, so the default raises none. */
 static int v810_misalign_mode = -1;
 static unsigned long v810_misalign_count;
 static uint32 v810_misalign_pcs[256];
@@ -934,11 +936,12 @@ static void v810_misalign(uint32 pc, uint32 addr, int size, const char *op)
  if(v810_misalign_mode < 0)
  {
   v810_misalign_mode = pcfx_env.misalign;
-  if(v810_misalign_mode && v810_misalign_mode != 3) atexit(v810_misalign_report);
+  if(v810_misalign_mode && v810_misalign_mode != 3 && v810_misalign_mode < 16) atexit(v810_misalign_report);
  }
  if(!v810_misalign_mode) return;
- if(v810_misalign_mode == 3)
+ if(v810_misalign_mode == 3 || v810_misalign_mode >= 16)
  {
+  if(v810_misalign_mode >= 16 && ++v810_misalign_count % v810_misalign_mode) return;
   (void)addr; (void)size; (void)op;
   if(S_REG[PSW] & PSW_NP) return;
   S_REG[FEPC] = V810_GetPC();		/* the op has already moved PC on: the next instruction */
