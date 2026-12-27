@@ -83,6 +83,10 @@ uint16 FXTIMER_Read16(uint32 A, const v810_timestamp_t timestamp)
       case 0xF80:
          return(period);
       case 0xFC0:
+         /* The counter is 0 for a moment before it starts again from the period: T03 of pcfxengine's hardware tests (console
+          * 2026-12-27) read both 0 and the period.  How long is not measured: 3 clk is the shortest
+          * that the test sees here. */
+         if((control & 0x2) && (uint32)(timestamp - fire_ts) < 3u) return 0;
          return((counter + 14) / 15);
    }
 

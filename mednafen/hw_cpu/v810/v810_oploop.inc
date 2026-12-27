@@ -282,7 +282,7 @@
 
 	    (void)arg2;		// arg2 is unused.
 
-            ADDCLOCK(V810_TAKEN_CLK);
+            ADDCLOCK(V810_TAKEN_CLK + V810_BUSY_CLK); v810_busy = 0;
             RB_SETPC((P_REG[arg1] & 0xFFFFFFFE));
 	    if(RB_AccurateMode)
 	     BRANCH_ALIGN_CHECK(PC);
@@ -491,7 +491,7 @@
 		if(cond) 				\
 		{ 					\
 		 V810_PROF_BRANCH(1);			\
-		 ADDCLOCK(V810_TAKEN_CLK);		\
+		 ADDCLOCK(V810_TAKEN_CLK + V810_BUSY_CLK); v810_busy = 0;	\
 		 RB_PCRELCHANGE(sign_9(arg1) & 0xFFFFFFFE);	\
 		 if(RB_AccurateMode)			\
 		  BRANCH_ALIGN_CHECK(PC);		\
@@ -528,7 +528,7 @@
 	BEGIN_OP(BR);
 		// Unconditional: does not read a flag, so no flag-use stall (unlike Bcc).
 		V810_PROF_BRANCH(1);
-		ADDCLOCK(V810_TAKEN_CLK);
+		ADDCLOCK(V810_TAKEN_CLK + V810_BUSY_CLK); v810_busy = 0;
 		RB_PCRELCHANGE(sign_9(arg1) & 0xFFFFFFFE);
 		if(RB_AccurateMode)
 		 BRANCH_ALIGN_CHECK(PC);
@@ -572,7 +572,7 @@
 	END_OP();
 
 	BEGIN_OP(JR);
-            ADDCLOCK(V810_TAKEN_CLK);
+            ADDCLOCK(V810_TAKEN_CLK + V810_BUSY_CLK); v810_busy = 0;
             RB_PCRELCHANGE(sign_26(arg1) & 0xFFFFFFFE);
             if(RB_AccurateMode)
              BRANCH_ALIGN_CHECK(PC);
@@ -580,7 +580,7 @@
 	END_OP();
 
 	BEGIN_OP(JAL);
-            ADDCLOCK(V810_TAKEN_CLK);
+            ADDCLOCK(V810_TAKEN_CLK + V810_BUSY_CLK); v810_busy = 0;
 	    P_REG[31] = RB_GETPC() + 4;
             RB_PCRELCHANGE(sign_26(arg1) & 0xFFFFFFFE);
             if(RB_AccurateMode)
@@ -632,6 +632,7 @@
 
 	// LD.B
 	BEGIN_OP(LD_B);
+	     v810_busy = 1;
 			V810_AGEN_WAIT(arg2);
 		        ADDCLOCK(1);
 			tmp2 = (sign_16(arg1)+P_REG[arg2])&0xFFFFFFFF;
@@ -656,6 +657,7 @@
 
 	// LD.H
 	BEGIN_OP(LD_H);
+	     v810_busy = 1;
 			V810_AGEN_WAIT(arg2);
                         ADDCLOCK(1);
 			tmp2 = (sign_16(arg1)+P_REG[arg2]);
@@ -680,6 +682,7 @@
 
 	// LD.W
 	BEGIN_OP(LD_W);
+	     v810_busy = 1;
 			V810_AGEN_WAIT(arg2);
                         ADDCLOCK(1);
 
@@ -729,6 +732,7 @@
 
 	// ST.B
 	BEGIN_OP(ST_B);
+	     v810_busy = 1;
              V810_AGEN_WAIT(arg3);
              ADDCLOCK(1);
              MemWrite8(&timestamp, sign_16(arg2)+P_REG[arg3], P_REG[arg1] & 0xFF);
@@ -742,6 +746,7 @@
 
 	// ST.H
 	BEGIN_OP(ST_H);
+	     v810_busy = 1;
              V810_AGEN_WAIT(arg3);
              ADDCLOCK(1);
 
@@ -757,6 +762,7 @@
 
 	// ST.W
 	BEGIN_OP(ST_W);
+	     v810_busy = 1;
              V810_AGEN_WAIT(arg3);
              ADDCLOCK(1);
   	     tmp2 = (sign_16(arg2)+P_REG[arg3]);
@@ -789,6 +795,7 @@
 
 	// IN.B
 	BEGIN_OP(IN_B);
+	     v810_busy = 1;
 	    {
              ADDCLOCK(3);
              SetPREG(arg3, IORead8(&timestamp, sign_16(arg1)+P_REG[arg2]));
@@ -799,6 +806,7 @@
 
 	// IN.H
 	BEGIN_OP(IN_H);
+	     v810_busy = 1;
 	    {
              ADDCLOCK(3);
              V810_MISALIGN_CHK(sign_16(arg1)+P_REG[arg2], 2, "in.h");
@@ -814,6 +822,7 @@
 
 	// IN.W
 	BEGIN_OP(IN_W);
+	     v810_busy = 1;
 	     V810_MISALIGN_CHK(sign_16(arg1)+P_REG[arg2], 4, "in.w");
 	     if((sign_16(arg1)+P_REG[arg2]) & 3)	/* all ones, as in.h above (hwtest2 page 1) */
 	     {
@@ -843,6 +852,7 @@
 
 	// OUT.B
 	BEGIN_OP(OUT_B);
+	     v810_busy = 1;
              ADDCLOCK(1);
              IOWrite8(&timestamp, sign_16(arg2)+P_REG[arg3],P_REG[arg1]&0xFF);
 
@@ -856,6 +866,7 @@
 
 	// OUT.H
 	BEGIN_OP(OUT_H);
+	     v810_busy = 1;
              ADDCLOCK(1);
              V810_MISALIGN_CHK(sign_16(arg2)+P_REG[arg3], 2, "out.h");
              IOWrite16(&timestamp, (sign_16(arg2)+P_REG[arg3])&0xFFFFFFFE,P_REG[arg1]&0xFFFF);
@@ -870,6 +881,7 @@
 
 	// OUT.W
 	BEGIN_OP(OUT_W);
+	     v810_busy = 1;
              ADDCLOCK(1);
 
 	     V810_MISALIGN_CHK(sign_16(arg2)+P_REG[arg3], 4, "out.w");
@@ -931,6 +943,7 @@
 	END_OP();
 
 	BEGIN_OP(MUL);
+	     v810_busy = 1;
              ADDCLOCK(13);
 
              uint64 temp = (int64)(int32)P_REG[arg1] * (int32)P_REG[arg2];
@@ -943,6 +956,7 @@
 	END_OP_SKIPLO();
 
 	BEGIN_OP(MULU);
+	     v810_busy = 1;
              ADDCLOCK(13);
              uint64 temp = (uint64)P_REG[arg1] * (uint64)P_REG[arg2];
 

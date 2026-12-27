@@ -402,6 +402,13 @@ static int v810_ic_brtarget;                     /* the next fetch is a taken br
  * clk, 'div; k movea; add; bne' 18.00 + k. */
 static v810_timestamp_t v810_div_end = V810_IC_PAST;
 #define V810_TAKEN_CLK (timestamp == v810_div_end ? 1 : 3)
+/* A taken branch costs 1 clk more if a load, a store, a port access or a MUL / MULU ran since the last taken one, however long ago and
+ * however many.  pcfxengine's hardware tests C03 to C11, K03 and K04 (console 2026-12-27 18-17-27.mkv, clk a pass with / without it / console):
+ * ld 12.2 / 11.1 / 12.2, 3 st 12.2 / 11.2 / 12.2, mul 21.0 / 20.0 / 21.0, in 14.2 / 13.2 / 14.2, out 8.0 / 7.0 / 8.1; not nop 10.0 and div 46.1.
+ * The KRAM lab's loops fit with it too ('A +16' 873 ns, 862 without; '+32' 1699, 1675), and page 7's without a fetch (1300, 1261).  Fitted,
+ * the reason is not known.  PCFXEMU_FIT_BUSY=0 turns it off. */
+static int v810_busy;
+#define V810_BUSY_CLK (v810_busy && (S_REG[CHCW] & 0x3) ? v810_fit_busy : 0)
 void V810_ICacheRebase(v810_timestamp_t d)
 {
  for(int i = 0; i < 128; i++)
@@ -688,6 +695,7 @@ void V810_Reset()
 	 op_flag_lat[i] = (uint8)(lat + 1);
 	}
 	v810_bt2 = 0;
+	v810_busy = 0;
 	v810_setf_post_branch = 0;
 	v810_unc_word = ~0u;
 	V810_ICacheTimesReset();
@@ -1710,7 +1718,7 @@ int V810_StateAction(StateMem *sm, int load, int data_only)
   SFEND
  };
 
- if(load) { v810_flagset = 0; v810_bt2 = 0; v810_setf_post_branch = 0; v810_unc_word = ~0u; V810_ICacheTimesReset(); }  /* fallback for pre-v8 states with no flag history */
+ if(load) { v810_flagset = 0; v810_bt2 = 0; v810_busy = 0; v810_setf_post_branch = 0; v810_unc_word = ~0u; V810_ICacheTimesReset(); }  /* fallback for pre-v8 states with no flag history */
  int ret = MDFNSS_StateAction(sm, load, data_only, StateRegs, "V810", false);
 
  if(load)

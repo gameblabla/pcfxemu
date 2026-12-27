@@ -148,7 +148,7 @@ extern uint32 v810_ram_data_n;
  *   1 RAM loads  2 RAM stores (CPU)  4 RAM stores (DRAM side)  8 cache-off / refill fetches  16 KING-bus reads (before)
  *   32 KING-bus writes  64 system board reads (timer)  128 system board writes  0x100 KING-bus reads (the data's return)
  * 0x14C fits page 11 best and keeps T4.  Base costs fitted with it (page 11), each with a knob:
- *   PCFX_TIMER_EXTRA=1   a 0xFC0 timer read costs 4 clk, not 3 (page 11 '-' 12.1, 'tmr' 21.3; lab D40 read stays 3.5)
+ *   PCFX_TIMER_EXTRA=1   a 0xFC0 timer read right behind another bus access costs 4 clk, not 3 (see TIMER_NEAR; page 11 'tmr' 21.3)
  *   PCFX_KSWITCH_R=3     a KING-bus read right after a RAM / system board access costs 3 more (page 11 tets/ksta/vdc 29.5)
  *   PCFX_IODRAIN         an I/O read waits until the posted I/O writes have drained (default 3) */
 extern v810_timestamp_t KING_LineZeroTS;
@@ -159,10 +159,10 @@ static int IODrain = 0, TimerExtra = 0, KingSwitchR = 0, BusLastKING = 0;
  * 22-01-42.mkv): 'in.h 0x300; d nops; in.h 0x300' tears and takes clk a pair exactly as this emulator did with d+1 nops, for
  * every d 0..10 (d=2: 33.30 clk, 0 torn; d=7: 38.46 clk, 115 torn / emulator d=8: 38.46, 116): one clk more between the two
  * samples and one more a pass, so it is the first read's (~19 clk after the last one), not the second's (3..13 clk).
- * PCFX_KREAD_FIRST=0 turns it off.  With the bus hold it fits hwtest6's TORN table (clk/pair within 0.35 clk over d=0..10). */
+ * PCFX_KREAD_FIRST=1 turns it on.  Off since the CPU's loops have the clock a pass that this stood for (v810_fit_busy).  With the bus hold it fits hwtest6's TORN table (clk/pair within 0.35 clk over d=0..10). */
 static int IOWQ = 1;
-static int KReadFirst = 1, KReadIdle = 16, KReadPend = 0;
-static v810_timestamp_t KBusLastEnd = -0x20000000;
+static int KReadFirst = 0, KReadIdle = 16, KReadPend = 0;
+static v810_timestamp_t KBusLastEnd = -0x20000000, TimerLast = -0x20000000;
 static v810_timestamp_t RAM_LastTS;	/* the last DRAM cycle, to see whether a hold (refresh) came between */
 static v810_timestamp_t BH_LineZero, BH_FreeLo = 1, BH_FreeHi = 0, BH_Start;
 static void BusHoldInit(void)
@@ -202,6 +202,10 @@ static inline v810_timestamp_t PCFX_BusHoldAt(v810_timestamp_t ts, v810_timestam
 #define KBUS_RDONE	{ KBusLastEnd = (*timestamp); (*timestamp) += KReadPend; KReadPend = 0; }
 #define KBUS_W		{ BusLastKING = 1; KBusLastEnd = (*timestamp); }
 #define OBUS		{ BusLastKING = 0; }
+/* TimerExtra only for a timer read right behind another bus access (a store, an I/O write that it waited for, a KING-bus or timer read): page 11's
+ * 'tmr' and 'wsk'.  The stopwatch read at the top of its loops ('-' 12.1 clk) has none: its extra clk was the loop's (v810_fit_busy). */
+#define TIMER_NEAR	{ if((*timestamp) - RAM_WrDone <= 3 || (*timestamp) - 3 - TimerLast <= 1 || (*timestamp) - 3 - KBusLastEnd <= 1 || KING_IOBusDrain((*timestamp) - 3)) (*timestamp) += TimerExtra; \
+			  TimerLast = (*timestamp); }
 /* The board's write buffer sits in front of the whole bus: an I/O cycle (KING bus or system board) waits until the posted DRAM
  * writes have finished, then IOWQ - 1 clk (PCFX_IO_WQ, 0: off).  Hwtest page 11 'tsel' (stopwatch, st.h, out.h 0x300):
  * 13.0 -> 14.2 clk a pass (console 14.2); 'wsk' 35.0 -> 36.3 (37.6).  See docs/BUS_HOLD_MODEL.md. */
@@ -765,6 +769,9 @@ static void RebaseTS(const v810_timestamp_t timestamp, const v810_timestamp_t ne
 	next_king_ts -= (timestamp - new_base_timestamp);
 	RAM_WrDone = (RAM_WrDone > timestamp) ? new_base_timestamp + (RAM_WrDone - timestamp) : 0;
 	RAM_LastTS = new_base_timestamp - (timestamp - RAM_LastTS);
+	/* (these only matter within a few clk, so they stop at a time long past) */
+	KBusLastEnd = (timestamp - KBusLastEnd > 1000) ? new_base_timestamp - 1000 : new_base_timestamp - (timestamp - KBusLastEnd);
+	TimerLast = (timestamp - TimerLast > 1000) ? new_base_timestamp - 1000 : new_base_timestamp - (timestamp - TimerLast);
 	RAM_WrPrev = (RAM_WrPrev > timestamp) ? new_base_timestamp + (RAM_WrPrev - timestamp) : 0;
 	//printf("RTS: %d %d %d %d\n", next_pad_ts, next_timer_ts, next_adpcm_ts, next_king_ts);
 }
@@ -928,6 +935,7 @@ static void PCFX_Reset(void)
  RAM_LPA = 0;
  RAM_WrDone = 0;
  RAM_LastTS = 0;
+ KBusLastEnd = TimerLast = -1000;
  RAM_WrPrev = 0;
  RAM_WrPrevWord = 0;
  RAM_WrDoneWord = 0;

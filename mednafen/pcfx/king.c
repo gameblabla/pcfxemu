@@ -3226,8 +3226,8 @@ static void kbt_report(unsigned long long frames)
  *     Why is not known.  The FE_game hardware test disc's T3/T5 (a KRAM word every ~14 clk of loop work, 2466 ns on the
  *     console) get none either, so the spacing is 18 clk, not 14;
  *   - the write's bus cycle is held until the latch takes the word, then completes like any I/O write (IOBUS_WRITE_CLK). */
-#define KING_FETCH_LEAD          73
-#define KING_FETCH_CLK           1032
+#define KING_FETCH_LEAD          64    /* 73 and 1032 until the CPU's loops got their missing clock (v810_fit_busy) */
+#define KING_FETCH_CLK           1028
 #define KING_CPU_GRANT_DOTS      160
 #define KING_SPACED_WRITE_CLK    18
 #define KING_KRAM_LATCH_RECOVERY 8     /* after the grant dot (4 clk): 12 clk per write */
@@ -3239,7 +3239,8 @@ static void iobus_fit_init(void)
 }
 #define IOBUS_WRITE_CLK          (iobus_fit_w < 0 ? (iobus_fit_init(), iobus_fit_w) : iobus_fit_w)     /* see KING_IOBusWrite */
 #define IOBUS_ISSUE_CLK          (iobus_fit_w < 0 ? (iobus_fit_init(), iobus_fit_i) : iobus_fit_i)
-#define VDC_VRAM_WRITE_CLK       18    /* a VDC VRAM data write (VWR) while the VDC fetches for the picture: FE_game hardware test T6 */
+#define VDC_VRAM_WRITE_CLK       17    /* a VDC VRAM data write (VWR) while the VDC fetches for the picture: FE_game hardware test T6, A07 of pcfxengine's hardware tests */
+#define VDC_VRAM_READ_EXTRA      2     /* and a read (VRR), over vdc_fit_r: A10 there (console 2026-12-27: 25.9 clk, 24.4 without the picture) */
 /* A VDC VRAM data access with the VDC not fetching (no background or sprites, or outside the picture) is slow too.  FE_game
  * hwtest4 page 1 (c) (console capture hw_test/test1-6.mkv, 2026-12-12), VDC 0 with CR = 0, 128 halfwords at VRAM 0x7000:
  * 'st.h ->0xB4000000' 2100..2115 clk (16.5 a write), MOVBSU into 0xB4000000 2115..2130, MOVBSU from 0xA4000000 3180..3195
@@ -3527,7 +3528,7 @@ uint32 KING_IOBusRead(const v810_timestamp_t timestamp, uint32 A)
   if(vc >= 0 && VDC_VRAMDataSelected(fx_vdc_chips[vc]))
   {
    if(vdc_fit_w < 0) vdc_fit_init();
-   cost += (uint32)vdc_fit_r;
+   cost += (uint32)(vdc_fit_r + (VDC_VRAMWriteSlotted(fx_vdc_chips[vc]) ? VDC_VRAM_READ_EXTRA : 0));
   }
  }
  king->IOBusPrevUntil = king->IOBusBusyUntil = timestamp + cost;
@@ -3682,7 +3683,10 @@ uint32 KING_KRAMReadWaitCycles(v810_timestamp_t timestamp, uint32 A)
   * but regresses fe_hwt T4 ns from 11079 (+1.1%) to 12754 (+16.4%), T5 irqs 1343 -> 1446,
   * and fe_lab P6 cold DMA RAM map from 33.0 to 40.0 fld. Removing ready+16 also breaks
   * fe_lab P3 KRAM rd none (13.7 vs 16.8 clk) without fixing T4 (still 12754). */
- const uint32 wait=(uint32)(completed-timestamp+1);
+ /* That was before the CPU's loops got their missing clock (v810_fit_busy).  With it, and with the fetch period fitted again, 2 fits T4,
+  * the lab and K04 of pcfxengine's hardware tests (console 2026-12-27: 36.9 clk a pass, 32.5 with 1) while the microprogram runs, and
+  * 0 the reads of page 7 without one (RR 3370 ns: 3412, 3474 with 1).  Why it differs is not known. */
+ const uint32 wait=(uint32)(completed-timestamp+((king->MPROGControl & 1u) ? 2 : 0));
 #ifdef V810_PROFILE
  kbt_read_count++;
  kbt_read_cycles += wait;

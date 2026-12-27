@@ -119,7 +119,7 @@ extern struct PCFXEnv pcfx_env;
 extern int v810_fit_refill, v810_fit_unc_seq, v810_fit_unc_data, v810_fit_unc_io, v810_fit_unc_branch, v810_fit_irq_pre,
            v810_fit_irq_post, v810_fit_rom_wait;
 extern int v810_fit_fill_lat, v810_fit_fill_word, v810_fit_fill_ahead, v810_fit_fill_bre, v810_fit_fill_ad;
-extern int v810_fit_div_short;
+extern int v810_fit_div_short, v810_fit_busy;
 
 /* Reads the environment once (later calls do nothing).  Called at emulator init (LoadCommon, SCSICD_Init, ...). */
 void PCFXEnv_Init(void);

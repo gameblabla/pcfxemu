@@ -67,7 +67,7 @@ static uint8 MDFN_FASTCALL port_rbyte_(v810_timestamp_t *timestamp, uint32 A)
  }
  else if(A >= 0xf00 && A <= 0xfff)
  {
-  OBUS (*timestamp) += TimerExtra;
+  OBUS TIMER_NEAR
   return(FXTIMER_Read8(A, (*timestamp)));
  }
  #ifdef HAVE_HUC6273
@@ -145,7 +145,7 @@ static uint16 MDFN_FASTCALL port_rhword_(v810_timestamp_t *timestamp, uint32 A)
  }
  else if(A >= 0xf00 && A <= 0xfff)
  {
-  OBUS (*timestamp) += TimerExtra;
+  OBUS TIMER_NEAR
   return(FXTIMER_Read16(A, (*timestamp)));
  }
  #ifdef HAVE_HUC6273

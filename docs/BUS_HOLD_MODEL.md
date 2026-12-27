@@ -10,9 +10,10 @@ Earlier status: `docs/HWTEST_P11_REPORT.md`.
 | Bus hold, once a line, at KING line position R for W clk | R 1115, W 22 | `PCFX_BUSHOLD_R`, `PCFX_BUSHOLD_W` (0 = off) | hwtest page 11: held passes end at line position 1260–1320 with +23..32 clk, in the display and in the vertical blank |
 | What the hold stops | mask 0x14C | `PCFX_BUSHOLD_MASK` | page 11: RAM stores (DRAM side), cache-off fetches, 0xFC0 timer reads, KING-bus read data return; not RAM loads (ldw), not posted KING writes (kwr) |
 | KING_IOHold window at line position 330 | off | `PCFX_IOHOLD_B=28` restores it | page 11 shows no hold there (tets/ksta/vdc would be held at ~500) |
-| Timer (0xFC0) read | 4 clk | `PCFX_TIMER_EXTRA` (1) | page 11 '-' 12.1, 'tmr' 21.3 |
+| Timer (0xFC0) read | 3 clk, 4 right behind another bus access | `PCFX_TIMER_EXTRA` (1) | page 11 '-' 12.1, 'tmr' 21.3 |
+| Taken branch, cache on, if a load, store, port access or MUL ran since the last taken one | +1 clk | `PCFXEMU_FIT_BUSY` (1) | pcfxengine's hardware tests C03 to C11, K03, K04 (2026-12-27); all 13 loop times of page 11 |
 | KING-bus read right after a RAM / board access | +3 clk | `PCFX_KSWITCH_R` (3) | page 11 tets / ksta / vdc 29.5 |
-| KING-bus read after >= 16 clk of I/O-bus idle | data 1 clk late | `PCFX_KREAD_FIRST` (1), `PCFX_KREAD_IDLE` (16) | hwtest6 page 1 TORN: clk a pair within 0.35 clk for d = 0..10 |
+| KING-bus read after >= 16 clk of I/O-bus idle | off since 2026-12-27: it stood for the taken branch's clock | `PCFX_KREAD_FIRST` (0; 1 = data 1 clk late), `PCFX_KREAD_IDLE` (16) | hwtest6 page 1 TORN: clk a pair within 0.35 clk for d = 0..10 |
 | **New:** an I/O cycle waits for the posted DRAM writes | wait, +0 clk | `PCFX_IO_WQ` (1 = wait + 0; 0 = off) | page 11 tsel 13.0 → 14.2 (console 14.2), wsk 35.0 → 36.3 (37.6) |
 
 ### What the hold probably is

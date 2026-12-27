@@ -5,10 +5,10 @@
 #include "pcfx_env.h"
 
 /* V810 fit knobs: the defaults are the fitted values (rationale in v810_cpu.c, next to v810_ram_data_n). */
-int v810_fit_refill = 6, v810_fit_unc_seq = 0, v810_fit_unc_data = 1, v810_fit_unc_io = 2, v810_fit_unc_branch = 0, v810_fit_irq_pre = 14,
+int v810_fit_refill = 6, v810_fit_unc_seq = 0, v810_fit_unc_data = 1, v810_fit_unc_io = 2, v810_fit_unc_branch = 1, v810_fit_irq_pre = 14,
     v810_fit_irq_post = 36, v810_fit_rom_wait = 2;
 int v810_fit_fill_lat = 11, v810_fit_fill_word = 1, v810_fit_fill_ahead = 0, v810_fit_fill_bre = 0, v810_fit_fill_ad = 0;
-int v810_fit_div_short = 1;
+int v810_fit_div_short = 1, v810_fit_busy = 1;
 
 struct PCFXEnv pcfx_env =
 {
@@ -17,14 +17,14 @@ struct PCFXEnv pcfx_env =
  .late_irq = -1,
  .bushold_r = 1115, .bushold_w = 22, .bushold_mask = 0x14C, .bushold_close = 1,
  .iodrain = 3, .timer_extra = 1, .kswitch_r = 3,
- .kread_first = 1, .kread_idle = 16, .io_wq = 1,
+ .kread_first = 0, .kread_idle = 16, .io_wq = 1,
  .fit_lddrain = 0, .fit_ldadj = -3, .fit_ldwin = 3,
  .watch_max = 64,
  .king_pio_erratum = 1,
  .king_rst_irq_hold = 1,
  .palette_dots = 1,
  .fit_iow = 6, .fit_ioi = 0, .fit_ior = 4,
- .fit_vdcw = 16, .fit_vdcr = 17,
+ .fit_vdcw = 16, .fit_vdcr = 16,
  .hidden_rot_fetch = 1,
  .iohold_a = 330, .iohold_b = 0,
  .fit_irq_kramw = 36,
@@ -63,7 +63,7 @@ void PCFXEnv_Reload(void)
   { "PCFXEMU_FIT_IRQ_POST", &v810_fit_irq_post }, { "PCFXEMU_FIT_ROM_WAIT", &v810_fit_rom_wait },
   { "PCFXEMU_FIT_FILL_LAT", &v810_fit_fill_lat }, { "PCFXEMU_FIT_FILL_WORD", &v810_fit_fill_word }, { "PCFXEMU_FIT_FILL_AHEAD", &v810_fit_fill_ahead },
   { "PCFXEMU_FIT_FILL_BRE", &v810_fit_fill_bre }, { "PCFXEMU_FIT_FILL_AD", &v810_fit_fill_ad },
-  { "PCFXEMU_FIT_DIV_SHORT", &v810_fit_div_short } };
+  { "PCFXEMU_FIT_DIV_SHORT", &v810_fit_div_short }, { "PCFXEMU_FIT_BUSY", &v810_fit_busy } };
  unsigned i;
  for(i = 0; i < sizeof(K) / sizeof(K[0]); i++) I(K[i].n, K[i].v);
 

@@ -115,7 +115,11 @@ def s32(v): return v - (1 << 32) if v & 0x80000000 else v
 
 tmp = tempfile.mkdtemp()
 atexit.register(shutil.rmtree, tmp, True)      # RAM dumps and saves: /tmp is a small tmpfs here
-w = run(5, tmp)
+# the five runs of the disc do not depend on each other
+from concurrent.futures import ThreadPoolExecutor
+FAST = bool(os.environ.get('LAB_FAST'))                         # fitting: pages 1..4 only
+with ThreadPoolExecutor(3) as ex: runs = dict(zip([5, 6, 1, 2, 3, 4], ex.map(lambda v: run(v, tmp), [1] if FAST else [5, 6, 1, 2, 3, 4])))
+w = runs[5]
 if w[0] != MAGIC: sys.exit('lab did not finish (magic %08x)' % w[0])
 tab, ph = w[2:46], w[46:59]
 for r in range(11):
@@ -137,6 +141,9 @@ for b in range(2):
 sk = w[107:128]
 for r in range(7):
     for c in range(3): check('P4 %s %s' % (P4N[r], ('none act', 'map act', 'map vbl')[c]), sk[3 * r + c] / 10, P4[r][c], 'clk')
+if FAST:
+    print('%d rows: %d ok, %d known gaps, %d FAIL' % (nrows[0], nrows[0] - len(fail) - len(gaps), len(gaps), len(fail)))
+    sys.exit(1 if fail else 0)
 # page 6: every read completes with the right data, in about the fields the console took
 CDN = ['PIO RAM map', 'PIO KR1 map', 'DMA KR1 off', 'DMA KR1 map', 'DMA RAM map']
 P6COLD = [103, 89, 45, 22, 33]                                  # hardware_test_alternative.mp4, first run after idle
@@ -145,14 +152,14 @@ for i, n in enumerate(CDN):
     check('P6 %s ok' % n, w[146 + i], 1, 'val')
     check('P6 %s bad' % n, w[156 + i], 0, 'val')
     check('P6 cold %s fields' % n, w[151 + i], P6COLD[i], 'fld', 0.15)
-x = run(6, tmp)
+x = runs[6]
 for i, n in enumerate(CDN):
     lo, hi = P6WARM[i]
     got = x[151 + i]
     check('P6 warm %s fields' % n, got, min(max(got, lo), hi), 'fld', 0.12)
     check('P6 warm %s bad' % n, x[156 + i], 0, 'val')
 for v in range(1, 5):
-    x = run(v, tmp)
+    x = runs[v]
     check('P5 0x%x reads' % v, x[130], P5READ[v], 'val')
     check('P5 0x%x KRAM bad' % v, x[132], 0, 'val')
     for i in range(6): check('P5 0x%x %s' % (v, P5N[i]), x[133 + i] / 10, P5[v][i], 'clk')
