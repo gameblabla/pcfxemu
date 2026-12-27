@@ -4596,6 +4596,12 @@ static void PCFXRunDeferredCommand(void)
 		/* NEC uPD78C10 drive firmware (CALL 01F9h -> 618Eh) and SCSICMD_E 1-2: while the drive is still
 		 * initialising after power-on/reset (before TOC read completes and C400h leaves 00h), TEST UNIT READY,
 		 * READ TOC, GET DIR INFO, READ CAPACITY, etc. return CHECK CONDITION / NOT READY / DRIVE NOT READY (02/04h). */
+		if(cmd == 0xDE && pcfx_env.cd_hang_starting)
+		{
+			PCFXHung = true;	/* docs/cd-hang.md */
+			fprintf(stderr, "[SCSICD] the drive hangs: GET DIR INFO while it starts up after a reset (PCFX_CD_HANG=off: it does not)\n");
+			return;
+		}
 		PCFXCDTRACE("drive still initialising after reset: DRIVE NOT READY");
 		CommandCCError(SENSEKEY_NOT_READY, NSE_DRIVE_NOT_READY);
 		return;

@@ -240,15 +240,27 @@ int main(void)
 	make_long_disc("long.cue");
 	load("long.cue");
 
-	assert(pcfx_env.cd_subq_hang == 2);
+	/* the default: GET DIR INFO while the drive starts up after a reset, once it has told of the reset */
+	{
+		static const uint8_t de[10] = { 0xDE }, tur[6] = { 0 };
+		assert(pcfx_env.cd_subq_hang == 0 && pcfx_env.cd_hang_starting == 1 && pcfx_env.cd_hang_count == 0);
+		assert(scsi(de, 10, NULL, 0, NULL, 0, NULL) == 0);
+		pulse_rst(RST_BIOS_CLOCKS);
+		assert(scsi(de, 10, NULL, 0, NULL, 0, NULL) > 0 && sense_key() == 6);
+		hangs(de, 10, 0);
+		assert(scsi(de, 10, NULL, 0, NULL, 0, NULL) == 0);
+		pcfx_env.cd_hang_starting = 0;
+		pulse_rst(RST_BIOS_CLOCKS);
+		assert(scsi(tur, 6, NULL, 0, NULL, 0, NULL) > 0);
+		assert(scsi(de, 10, NULL, 0, NULL, 0, NULL) > 0 && sense_key() == 2);
+		settle();
+		puts("ok  default: GET DIR INFO hangs while the drive starts up, and not when it is ready; off: NOT READY");
+	}
+
 	assert(scsi(dd, 10, NULL, 0, q, 10, &n) == 0 && n == 10 && q[0] == 3);
 	song(LONG_T2, LONG_T2 + 150);
 	assert(scsi(dd, 10, NULL, 0, q, 10, &n) == 0 && n == 10 && q[0] == 0);
 	wait_s(6);
-	hangs(dd, 10, 5);
-	assert(scsi(dd, 10, NULL, 0, q, 10, &n) == 0 && n == 10 && q[0] == 3);
-	puts("ok  default: DDh with no music and while it plays is answered; after its end it stops half way, until a bus reset");
-
 	for(int mode = 0; mode < 4; mode++)
 	{
 		pcfx_env.cd_subq_hang = mode;
@@ -274,6 +286,9 @@ int main(void)
 	puts("ok  PCFX_CD_HANG: the second READ, and a read at LBA 3, once each");
 	setenv("PCFX_CD_HANG", "28", 1); PCFXEnv_Reload(); assert(pcfx_env.cd_hang_count == 0);
 	setenv("PCFX_CD_HANG", "zz:1", 1); PCFXEnv_Reload(); assert(pcfx_env.cd_hang_count == 0);
+	setenv("PCFX_CD_HANG", "off", 1); PCFXEnv_Reload(); assert(pcfx_env.cd_hang_count == 0 && !pcfx_env.cd_hang_starting);
+	setenv("PCFX_CD_HANG", "starting,dd:2", 1); PCFXEnv_Reload(); assert(pcfx_env.cd_hang_count == 1 && pcfx_env.cd_hang_starting);
+	setenv("PCFX_CD_HANG", "dd:2", 1); PCFXEnv_Reload(); assert(pcfx_env.cd_hang_count == 1 && !pcfx_env.cd_hang_starting);
 	printf("PASS cd_hang_test (%s)\n", dir);
 	return 0;
 }

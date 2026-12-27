@@ -35,7 +35,7 @@ struct PCFXEnv pcfx_env =
  .sel_bsy_us = { -1, -1 }, .status_req_us = { -1, -1 }, .bsy_free_us = { -1, -1 },
  .subq_byte_us = -1,
  .cd_disc_id = -1,
- .cd_subq_hang = 2,
+ .cd_hang_starting = 1,
  .xa_dropout_count = 0,
 };
 
@@ -204,9 +204,17 @@ void PCFXEnv_Reload(void)
  }
  E->cd_hang_count = 0;
  e = S("PCFX_CD_HANG");
+ E->cd_hang_starting = !e;
+ if(e && !strcmp(e, "off")) e = NULL;
  while(e)
  {
   char *end;
+  if(!strncmp(e, "starting", 8) && (!e[8] || e[8] == ','))
+  {
+   E->cd_hang_starting = 1;
+   e = e[8] ? e + 9 : NULL;
+   continue;
+  }
   const int at = *e == '@';
   unsigned long a = strtoul(e + at, &end, at ? 10 : 16), n = a;
   int bad = end == e + at || (at ? a >= 450000 : a > 0xFF) || E->cd_hang_count >= 32;
@@ -217,8 +225,9 @@ void PCFXEnv_Reload(void)
   }
   if(bad || (*end && *end != ','))
   {
-   fprintf(stderr, "[SCSICD] PCFX_CD_HANG expects up to 32 comma-separated OP:N (hex, decimal) or @LBA entries; disabled\n");
+   fprintf(stderr, "[SCSICD] PCFX_CD_HANG expects up to 32 comma-separated OP:N (hex, decimal), @LBA or starting entries, or off; disabled\n");
    E->cd_hang_count = 0;
+   E->cd_hang_starting = 0;
    break;
   }
   E->cd_hang_op[E->cd_hang_count] = at ? -1 : (int)a;
