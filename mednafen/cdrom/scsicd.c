@@ -738,8 +738,35 @@ static void PCFXGiveUpSector(uint32 lba);
  * Diagnostic stimuli, like PCFX_XA_DROPOUT. */
 static uint32 CDStallsUsed;
 
+/* A drive that stops answering (PCFX_CD_HANG, PCFX_CD_SUBQ_HANG; docs/cd-hang.md): it keeps BSY and raises REQ no more.  Only RST ends it. */
+static bool PCFXHung;
+static uint32 CDHangsUsed, CDHangSeen[32];	/* since power-on or the loading of a state */
+
+static bool PCFXHangCommand(uint8 op)
+{
+    bool hang = false;
+    for(unsigned i = 0; i < pcfx_env.cd_hang_count; i++)
+        if(pcfx_env.cd_hang_op[i] == op && ++CDHangSeen[i] == pcfx_env.cd_hang_at[i]) hang = true;
+    if(hang) fprintf(stderr, "[SCSICD] injected hang: command %02x is never answered\n", op);
+    return hang;
+}
+
 static bool PCFXStallSector(uint32 lba)
 {
+    for(unsigned i = 0; i < pcfx_env.cd_hang_count && !PCFXHung; i++)
+    {
+        if(pcfx_env.cd_hang_op[i] < 0 && pcfx_env.cd_hang_at[i] == lba && !(CDHangsUsed & (1u << i)))
+        {
+            CDHangsUsed |= 1u << i;
+            PCFXHung = true;
+            fprintf(stderr, "[SCSICD] injected hang: the read stops at LBA %u\n", lba);
+        }
+    }
+    if(PCFXHung)
+    {
+        CDReadTimer = 0x40000000;
+        return true;
+    }
     for(unsigned i = 0; i < pcfx_env.cd_bad_count; i++)
     {
         if(lba == pcfx_env.cd_bad_lba[i])
@@ -809,6 +836,8 @@ static int32 PCFX_MSToClocks(float ms);
 static void PCFX_DeferCC(float ms, int key, int asc, int ascq);
 static bool PCFXEccWindowMode2(const uint8 *raw);
 
+static bool PCFXAudioRanOut;	/* CD-DA has played to its end, and no DDh or new song has come since */
+
 static void VirtualReset(void)
 {
 	InitModePages();
@@ -818,6 +847,8 @@ static void VirtualReset(void)
 	            PCFXMode.ej, PCFXMode.retry, PCFXSectorBytes);
 
 	SCSI_FIFO_Flush(din);
+	PCFXHung = false;
+	PCFXAudioRanOut = false;
 
 	cdda.CDDADivAcc = (int64)System_Clock * 65536 / 44100;
 	CDReadTimer = 0;
@@ -895,7 +926,9 @@ static void VirtualReset(void)
 void SCSICD_Power(scsicd_timestamp_t system_timestamp)
 {
 	XADropoutsUsed = 0;
-	CDStallsUsed = 0;
+	CDStallsUsed = CDHangsUsed = 0;
+	memset(CDHangSeen, 0, sizeof(CDHangSeen));
+	PCFXHung = false;
 	memset(&cd, 0, sizeof(scsicd_t));
 	memset(&cd_bus, 0, sizeof(scsicd_bus_t));
 
@@ -4188,8 +4221,6 @@ static void DoREADSUBCHANNEL(const uint8 *cdb)
 *	PC-FX CD Command 0xDD - READ SUB Q		*
 *				  			*
 ********************************************************/
-static bool PCFXSubQHangDone;	/* once per run */
-
 static void DoNEC_READSUBQ(const uint8 *cdb)
 {
 	uint8 *SubQBuf = cd.SubQBuf[QMode_Time];
@@ -4222,25 +4253,31 @@ static void DoNEC_READSUBQ(const uint8 *cdb)
 	data_in[8] = SubQBuf[8];	// S(abs)
 	data_in[9] = SubQBuf[9];	// F(abs)
 
-	/* Fault injection (PCFX_CD_SUBQ_HANG, docs/cd-subq-hang.md): the drive keeps BSY and never raises REQ again, so the
-	 * bus stays in COMMAND, half way through DATA IN, or in STATUS.  Only RST gets it out of there. */
-	if(pcfx_env.cd_subq_hang && !PCFXSubQHangDone && WhichSystem == SCSICD_PCFX && !PCFXLegacyCD && data_in[0] == 3)
+	/* The first DDh after CD-DA has played to its end (PCFX_CD_SUBQ_HANG, docs/cd-hang.md): the bus stays in COMMAND, half way through
+	 * DATA IN, or in STATUS. */
+	if(PCFXAudioRanOut && data_in[0] == 3 && WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
 	{
-		PCFXSubQHangDone = true;
-		PCFXCDTRACE("injected hang in the reply to READ SUB Q (%d)", pcfx_env.cd_subq_hang);
-		if(pcfx_env.cd_subq_hang == 2)
+		PCFXAudioRanOut = false;
+		PCFXCDTRACE("READ SUB Q after the audio's end (hang: %d)", pcfx_env.cd_subq_hang);
+		if(pcfx_env.cd_subq_hang)
 		{
-			DoSimpleDataIn(data_in, alloc_size / 2);
-			cd.data_transfer_done = false;
+			PCFXHung = true;
+			if(pcfx_env.cd_subq_hang == 2)
+			{
+				DoSimpleDataIn(data_in, alloc_size / 2);
+				cd.data_transfer_done = false;
+			}
+			else if(pcfx_env.cd_subq_hang == 3)
+			{
+				ChangePhase(PHASE_STATUS);
+				PCFXReqWait = -1;
+				SetREQ(false);
+			}
+			return;
 		}
-		else if(pcfx_env.cd_subq_hang == 3)
-		{
-			ChangePhase(PHASE_STATUS);
-			PCFXReqWait = -1;
-			SetREQ(false);
-		}
-		return;
 	}
+	else if(data_in[0] != 3)
+		PCFXAudioRanOut = false;
 
 	DoSimpleDataIn(data_in, alloc_size);
 }
@@ -4684,10 +4721,12 @@ static inline void RunCDDA(uint32 system_timestamp, int32 run_time)
 						case PLAYMODE_MONO_RIGHT:
 							cdda.CDDAStatus = CDDASTATUS_STOPPED;
 							cdda.AudioCompleted = true;
+							PCFXAudioRanOut = true;
 						break;
 						case PLAYMODE_INTERRUPT:
 							cdda.CDDAStatus = CDDASTATUS_STOPPED;
 							cdda.AudioCompleted = true;
+							PCFXAudioRanOut = true;
 							CDIRQCallback(SCSICD_IRQ_DATA_TRANSFER_DONE);
 						break;
 						case PLAYMODE_LOOP:
@@ -4836,7 +4875,7 @@ static inline void RunCDRead(int32 run_time)
 	if(CDReadTimer > 0)
 	{
 		CDReadTimer -= run_time;
-		if(CDReadTimer <= 0 && (pcfx_env.cd_stall_count || pcfx_env.cd_bad_count) && WhichSystem == SCSICD_PCFX && !PCFXLegacyCD &&
+		if(CDReadTimer <= 0 && (pcfx_env.cd_stall_count || pcfx_env.cd_bad_count || pcfx_env.cd_hang_count || PCFXHung) && WhichSystem == SCSICD_PCFX && !PCFXLegacyCD &&
 		   PCFXStallSector(SectorAddr))
 			return;
 		if(CDReadTimer <= 0)
@@ -5237,7 +5276,13 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 
 			   PCFXCmdWaitingForExec = true;
 
-			   if(op == 0x12 || op == 0x03 || op == 0x0D)
+			   if(PCFXHangCommand(op))
+			   {
+			    PCFXHung = true;
+			    PCFXCmdTimer = 0;
+			    PCFXReqWait = -1;
+			   }
+			   else if(op == 0x12 || op == 0x03 || op == 0x0D)
 			   {
 			    /* Immediate commands (no UA consumption, no firmware delay):
 			     * still check Control byte bits 0..5 ($498E) and LUN != 0 (for 03h). */
@@ -5810,6 +5855,8 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 			SFVARN(PCFXStatusReqPending, "pfx_streqp"),
 			SFVARN(XADropoutsUsed, "pfx_xa_drop"),
 			SFVARN(CDStallsUsed, "pfx_cd_stall"),
+			SFVARN(PCFXHung, "pfx_hung"),
+			SFVARN(PCFXAudioRanOut, "pfx_ranout"),
 			SFEND
 		};
 		char lname[64];
@@ -5817,7 +5864,9 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 		if(load)
 		{
 			XADropoutsUsed = 0;
-			CDStallsUsed = 0;
+			CDStallsUsed = CDHangsUsed = 0;
+			memset(CDHangSeen, 0, sizeof(CDHangSeen));
+			PCFXHung = PCFXAudioRanOut = false;
 			/* Clear transient/reset-model state first so older savestates lacking this
 			 * optional section do not inherit boot-time PCFXUnitAttention/PCFXInitTimer. */
 			PCFXBsyHoldTimer = -1;
