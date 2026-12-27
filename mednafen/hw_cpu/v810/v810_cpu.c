@@ -192,11 +192,12 @@ static inline void V810_RecalcIPendingCache(void)
 void V810_CacheClear(uint32 start, uint32 count)
 {
 	//printf("Cache clear: %08x %08x\n", start, count);
-	/* the range wraps past entry 127 to entry 0: FE_game hwtest4 page 2 C5 (console 2026-12-12), CEN 126 CEC 4 cleared
-	   entry 0 (a patched line there ran its new code) */
-	for(uint32_t i = 0; i < count && i < 128; i++)
+	/* the range ends at entry 127, it does not wrap: FE_game hwtest4 page 2 C5 (console 2026-12-12, CEN 126 CEC 4) and C19 of
+	   pcfxengine's hardware tests (console 2026-12-27, CEN 125 CEC 4): the line of entry 0 still ran its old code */
+	start &= 0x7F;
+	for(uint32_t i = start; i < 128 && i - start < count; i++)
 	{
-		memset(&Cache[(i + start) & 0x7F], 0, sizeof(V810_CacheEntry_t));
+		memset(&Cache[i], 0, sizeof(V810_CacheEntry_t));
 	}
 }
 
@@ -912,16 +913,16 @@ static inline uint32 V810_GetSREG(unsigned int which)
 
 /* PCFXEMU_MISALIGN=1: report every load/store whose address is not a multiple of its size (once per instruction address, the
    first 256, then a count at exit). PCFXEMU_MISALIGN=2 also stops the run at the first one (exit code 3).
-   A console does what the V810 manual says and this core does: the low address bits are masked and no exception is taken (FE_game
-   hwtest2 page 1, console 2026-12-07 18-56-39.mkv: 0 NMIs in 8 tries for every misaligned ld.h / ld.w / st.h / st.w in RAM, ld.h /
-   ld.w in the BIOS ROM and in.h / in.w / out.h; loads delivered the masked word, stores wrote the masked halfword or word). The one
-   difference is I/O: a misaligned in.h / in.w reads all ones (v810_oploop.inc).  The NMI the dev disc's catcher saw at the zstd
-   decoder's misaligned table load had another cause.  The modes stay as a lint: misaligned accesses are still a bug in a program.
+   The access itself is as the V810 manual says and this core does: the low address bits are masked, loads deliver the masked word,
+   stores write the masked halfword or word (FE_game hwtest2 page 1, console 2026-12-07 18-56-39.mkv); a misaligned in.h / in.w reads
+   all ones (v810_oploop.inc).  But a console often raises an NMI after it: pcfxengine's hardware tests N01-N05 (console 2026-12-27
+   04-15-57.mkv), 2 million loads in tight loops from misaligned addresses in RAM: 193261 NMIs for ld.w, 159870 for ld.h, 150110 and
+   173698 with stores between them, 0 for the same loads from aligned addresses.  hwtest2 had 0 in 8 tries of each kind.
    PCFXEMU_MISALIGN=3 raises an NMI instead of reporting (the access completes masked, then FEPC = the next instruction, FEPSW =
    PSW, FECC = FFD0, PSW NP and ID set, PC = 0xFFFFFFD0; none while NP is already set).  PCFXEMU_MISALIGN=n from 16 on does so for
-   one in n of these accesses.  A console does it rarely, if this is the cause at all: two programs that make such loads all the time
-   were stopped by an NMI right after one (the zstd decoder, 2026-12-07; pcfxengine with Fray, 2026-12-27, FEPC = the instruction
-   after a ld.w at 0013100D, whose register had been loaded).  What else it takes is not known, so the default raises none. */
+   one in n of these accesses; those loops had one in 10 to 13.  Two programs were stopped by one (the zstd decoder, 2026-12-07;
+   pcfxengine with Fray, 2026-12-27, FEPC = the instruction after a ld.w at 0013100D, whose register had been loaded).  What decides
+   which access raises it is not known, so the default raises none. */
 static int v810_misalign_mode = -1;
 static unsigned long v810_misalign_count;
 static uint32 v810_misalign_pcs[256];

@@ -23,7 +23,9 @@ static uint8 MDFN_FASTCALL port_rbyte_(v810_timestamp_t *timestamp, uint32 A)
  {
   KBUS_R
   (*timestamp) += KING_IOBusRead(*timestamp, A);
-  return(VDC_Read16(fx_vdc_chips[(A >> 8) & 0x1], (A & 4) >> 2, false));
+  /* A byte access is a whole one: the odd address has the upper half, and either moves MARR on. pcfxengine's hardware tests
+     A43-A46 (console 2026-12-27) */
+  return(VDC_Read16(fx_vdc_chips[(A >> 8) & 0x1], (A & 4) >> 2, false) >> ((A & 1) << 3));
  }
  else if(A >= 0x600 && A <= 0x6FF)
  {
@@ -185,12 +187,14 @@ static void MDFN_FASTCALL port_wbyte(v810_timestamp_t *timestamp, uint32 A, uint
    KBUS_W
    (*timestamp) += KING_IOBusWrite(*timestamp, A);
 
+   /* A byte writes a whole word: at the odd address it is the upper half, and the other half is 0 (A43-A46, see port_rbyte_). */
+   const uint16 V16 = (A & 1) ? V << 8 : V;
    if(!(A & 4))
-    Last_VDC_AR[(A >> 8) & 0x1] = V;
+    Last_VDC_AR[(A >> 8) & 0x1] = V16;
    { static unsigned n;
-     if(pcfx_env.vdc_trace == 1 && (A & 4) && (Last_VDC_AR[(A >> 8) & 0x1] & 0x1F) == 5 && (unsigned)V810_GetPC() < 0xFFF00000u && n++ < 300) fprintf(stderr, "[VDCCR] chip %d CR=%04x pc %08x\n", (A >> 8) & 1, V, (unsigned)V810_GetPC()); }
+     if(pcfx_env.vdc_trace == 1 && (A & 4) && (Last_VDC_AR[(A >> 8) & 0x1] & 0x1F) == 5 && (unsigned)V810_GetPC() < 0xFFF00000u && n++ < 300) fprintf(stderr, "[VDCCR] chip %d CR=%04x pc %08x\n", (A >> 8) & 1, V16, (unsigned)V810_GetPC()); }
 
-   VDC_Write16(fx_vdc_chips[(A >> 8) & 0x1], (A & 4) >> 2, V);
+   VDC_Write16(fx_vdc_chips[(A >> 8) & 0x1], (A & 4) >> 2, V16);
   }
   else if(A >= 0x600 && A <= 0x6FF)
   {
