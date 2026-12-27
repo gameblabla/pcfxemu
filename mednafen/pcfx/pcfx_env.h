@@ -114,6 +114,7 @@ struct PCFXEnv
  /* ---- frontend-side core knobs ---- */
  int gamepatch_debug;           /* PCFX_GAMEPATCH_DEBUG */
  int odd_field_top;             /* PCFXEMU_ODD_FIELD_TOP=1 */
+ int warn_root_save;            /* PCFX_WARN_ROOT_SAVE=0 silences BIOS root file warnings */
  int hle_bios;                  /* PCFX_HLE_BIOS: 0=auto fallback, 1=force HLE, 2=real only */
 };
 

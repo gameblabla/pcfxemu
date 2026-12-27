@@ -10,6 +10,14 @@ Features :
 - Many accuracy improvements, useful in particular for homebrew games, but also applies to a few commercial games that may run too fast.
 - Has a headless mode and can be ported to other devices
 
+## Backup save warning
+
+By default, `pcfx-headless` prints a warning to stderr when a game asks the BIOS
+to open a file for writing directly under `/SRAM` or `/CARD`. The BIOS save
+manager cannot delete loose files. Create a game directory first and save to
+a path such as `/SRAM/MYGAME/SAVE.DAT`. The warning leaves the operation
+unchanged. Set `PCFX_WARN_ROOT_SAVE=0` to silence it.
+
 # TODO
 
 - Android version

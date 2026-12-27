@@ -1824,6 +1824,31 @@ static void PCFX_ReadRAMString(uint32 addr, char* out, size_t out_size)
  out[i] = 0;
 }
 
+/* Both retail BIOSes dispatch filesystem calls at FFF5A000 (also via
+ * the JR at FFF00008). HLE handles that vector directly with a trap.
+ * Check open attempts before the BIOS runs, including failed creates. */
+void PCFX_CheckRootSave(void)
+{
+ char path[256];
+ /* r10 = fsys_open, r7 = WRITE, APPEND, CREATE or TRUNCATE. */
+ if(!pcfx_env.warn_root_save || V810_GetPR(10) != 7 ||
+    !(V810_GetPR(7) & (0x02 | 0x08 | 0x200 | 0x400)))
+  return;
+
+ PCFX_ReadRAMString(V810_GetPR(6), path, sizeof(path));
+ const char *volume = path;
+ if(!strncasecmp(volume, "/DOS/", 5))
+  volume += 4;
+ if(strncasecmp(volume, "/SRAM/", 6) && strncasecmp(volume, "/CARD/", 6))
+  return;
+
+ const char *name = volume + 6;
+ while(*name == '/')
+  name++;
+ if(*name && !strchr(name, '/') && strcmp(name, ".") && strcmp(name, ".."))
+  fprintf(stderr, "WARNING : FILE SAVED AT ROOT, BIOS CANNOT DELETE SUCH A FILE\n");
+}
+
 static void PCFX_PathDirname(const char* path, char* out, size_t out_size)
 {
  if(!out_size)
@@ -2007,6 +2032,8 @@ static void PCFX_PIOTrapReturn(uint32 value)
 
 static bool PCFX_PIOTrap(uint32 trap_id)
 {
+ if(trap_id == PCFX_HLE_TRAP_SYSFUNC && PCFX_HLEBIOS_IsActive())
+  PCFX_CheckRootSave();
  if(PCFX_HLEBIOS_HandleTrap(trap_id))
   return true;
  if(trap_id < PCFX_PIO_TRAP_SENDCHK || trap_id > PCFX_PIO_TRAP_ENTRY)

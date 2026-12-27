@@ -20,6 +20,7 @@ struct PCFXEnv pcfx_env =
  .kread_first = 0, .kread_idle = 16, .io_wq = 1,
  .fit_lddrain = 0, .fit_ldadj = -3, .fit_ldwin = 3,
  .watch_max = 64,
+ .warn_root_save = 1,
  .king_pio_erratum = 1,
  .king_rst_irq_hold = 1,
  .palette_dots = 1,
@@ -241,6 +242,7 @@ void PCFXEnv_Reload(void)
  /* frontend-side */
  E->gamepatch_debug = getenv("PCFX_GAMEPATCH_DEBUG") != NULL;
  E->odd_field_top = Is1("PCFXEMU_ODD_FIELD_TOP");
+ E->warn_root_save = Not0("PCFX_WARN_ROOT_SAVE", 1);
  I("PCFX_HLE_BIOS", &E->hle_bios);
 #endif
 }

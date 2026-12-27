@@ -73,6 +73,7 @@ uint8_t PCFX_GetControllerType(void);
 void PCFX_SetControllerTypePort(unsigned port, uint8_t type);
 uint8_t PCFX_GetControllerTypePort(unsigned port);
 void PCFX_SoftReset(void);
+void PCFX_CheckRootSave(void);
 
 
 

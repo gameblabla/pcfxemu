@@ -47,7 +47,6 @@ found freely through public domain sources.
 #include "mednafen/mednafen-endian.h"
 #include <mednafen/masmem.h>
 
-//#include "pcfx.h"
 //#include "debug.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -59,6 +58,7 @@ found freely through public domain sources.
 #include "v810_cpu.h"
 #include "v810_profile.h"
 #include "v810_ktrace.h"
+#include "../../pcfx/pcfx.h"
 
 #include "../../state_helpers.h"
 
@@ -655,6 +655,13 @@ static uint16 __attribute__((noinline)) V810_RDOP_Slow(v810_timestamp_t *timesta
 #else
 #define KT_UNC_BRANCH()
 #endif
+/* Observe jumps to the BIOS filesystem dispatcher even on I-cache hits. */
+static inline void V810_CheckBIOSJump(uint32 target)
+{
+ if(MDFN_UNLIKELY(target == 0xFFF5A000u))
+  PCFX_CheckRootSave();
+}
+
 #define BRANCH_ALIGN_CHECK(x)	{ v810_setf_post_branch = 1; if(S_REG[CHCW] & 0x3) { S_REG[CHCW] = 0x2; v810_bt2 = ((x) & 0x2) != 0; v810_ic_brtarget = 1; } else { v810_unc_word = ~0u; ADDCLOCK(V810_UNC_BRANCH); KT_UNC_BRANCH() } }
 
 // Reinitialize the defaults in the CPU

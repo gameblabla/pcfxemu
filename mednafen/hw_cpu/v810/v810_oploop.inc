@@ -286,6 +286,7 @@
             RB_SETPC((P_REG[arg1] & 0xFFFFFFFE));
 	    if(RB_AccurateMode)
 	     BRANCH_ALIGN_CHECK(PC);
+	    V810_CheckBIOSJump(RB_GETPC());
 	    RB_ADDBT(old_PC, RB_GETPC(), 0);
 	END_OP();
 
@@ -576,6 +577,7 @@
             RB_PCRELCHANGE(sign_26(arg1) & 0xFFFFFFFE);
             if(RB_AccurateMode)
              BRANCH_ALIGN_CHECK(PC);
+            V810_CheckBIOSJump(RB_GETPC());
             RB_ADDBT(old_PC, RB_GETPC(), 0);
 	END_OP();
 
@@ -585,6 +587,7 @@
             RB_PCRELCHANGE(sign_26(arg1) & 0xFFFFFFFE);
             if(RB_AccurateMode)
              BRANCH_ALIGN_CHECK(PC);
+            V810_CheckBIOSJump(RB_GETPC());
             RB_ADDBT(old_PC, RB_GETPC(), 0);
 	END_OP();
 
