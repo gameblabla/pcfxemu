@@ -397,6 +397,7 @@ static int32 PCFXBsyHoldTimer;		/* MESSAGE IN: clocks BSY stays asserted after A
  * and 14 of ~38 subchannel queries left a 4..52-line black band from the horizon down (docs/cd-drive-model.md).
  * PCFX_CD_SEL_TICK=0 answers at once, as before. */
 static uint8 PCFXSelWait, PCFXSelOK;
+static int32 PCFXSelTimer;		/* selection of an idle drive: clocks until it answers (0: not selected, -1: answers now) */
 static bool PCFXSelTick(void)
 {
 	static int v = -1;
@@ -490,6 +491,19 @@ static int32 PCFXStatusReqClocks(void)
 	}
 	PCFXStatusReqSeed = PCFXStatusReqSeed * 1664525u + 1013904223u;
 	return (int32)((int64)System_Clock * (lo + (int64)((PCFXStatusReqSeed >> 8) % (uint32)(hi - lo + 1))) / 1000000000);
+}
+/* SEL -> BSY of an idle drive: the main loop of its MCU looks at the bus only now and then. 343..4265 us in the 23 transactions
+ * of the 50 MHz DSLogic boot capture (SCSI_KNOWN_GAPS.txt 6).  PCFXEMU_SEL_BSY_US=lo,hi overrides (0,0: at once, as before). */
+#define PCFX_SEL_BSY_MIN_US 343
+#define PCFX_SEL_BSY_MAX_US 4265
+static uint32 PCFXSelSeed = 0x1B873593u;	/* its own, so that the times of the other phases do not depend on it */
+static int32 PCFXSelBsyClocks(void)
+{
+	int lo = PCFX_SEL_BSY_MIN_US, hi = PCFX_SEL_BSY_MAX_US;
+	if(pcfx_env.sel_bsy_us[0] >= 0) { lo = pcfx_env.sel_bsy_us[0]; hi = pcfx_env.sel_bsy_us[1]; }
+	if(hi < lo) hi = lo;
+	PCFXSelSeed = PCFXSelSeed * 1664525u + 1013904223u;
+	return (int32)((int64)System_Clock * (lo + (PCFXSelSeed >> 8) % (uint32)(hi - lo + 1)) / 1000000);
 }
 static int32 PCFXNSToClocks(int64 ns)
 {
@@ -5101,7 +5115,10 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 	else if(CurrentPhase == PHASE_BUS_FREE)
 	{
 		if(!SEL_signal)
+		{
 			PCFXSelWait = PCFXSelOK = 0;
+			PCFXSelTimer = 0;
+		}
 		else if(WhichSystem == SCSICD_PCFX && !PCFXLegacyCD)
 		{
 			/* Firmware $45B0-$45EC: drive target ID is 2 (bit mask 0x04).
@@ -5134,8 +5151,16 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 				{
 					PCFXSelWait = 1;
 				}
+				else if(!PCFXSelOK && PCFXSelTimer == 0 && (PCFXSelTimer = PCFXSelBsyClocks()) > 0)
+				{
+					/* answers when the timer is over, see below */
+				}
+				else if(!PCFXSelOK && PCFXSelTimer > 0 && (PCFXSelTimer -= run_time) > 0)
+				{
+				}
 				else
 				{
+					PCFXSelTimer = 0;
 					PCFXSelWait = PCFXSelOK = 0;
 					PCFXInitiatorID = (init_count == 1) ? init_id : 2;
 					/* Firmware $45F5: if ATN is asserted with SEL, enter MESSAGE OUT before COMMAND. */
@@ -5554,6 +5579,9 @@ uint32 SCSICD_Run(scsicd_timestamp_t system_timestamp)
 	if(PCFXReqWait > 0 && PCFXReqWait < next_time)
 		next_time = PCFXReqWait;
 
+	if(PCFXSelTimer > 0 && CurrentPhase == PHASE_BUS_FREE && PCFXSelTimer < next_time)
+		next_time = PCFXSelTimer;
+
 	if(PCFXStatusPhaseTimer > 0 && PCFXStatusPhaseTimer < next_time)
 		next_time = PCFXStatusPhaseTimer;
 
@@ -5710,6 +5738,8 @@ int SCSICD_StateAction(StateMem* sm, const unsigned load, const bool data_only, 
 	  SFVAR(PCFXReqWait),
 	  SFVAR(PCFXSelWait),
 	  SFVAR(PCFXSelOK),
+	  SFVAR(PCFXSelTimer),
+	  SFVAR(PCFXSelSeed),
 	  SFVAR(PCFXRAStart),
 	  SFVAR(PCFXRATime),
 	  SFVAR(PCFXRAValid),

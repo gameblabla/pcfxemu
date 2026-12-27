@@ -32,7 +32,7 @@ struct PCFXEnv pcfx_env =
  .huc_log_to = 1 << 30,
  .cd_seek_scale = 0.90f,
  .cd_sel_tick = 1,
- .status_req_us = { -1, -1 }, .bsy_free_us = { -1, -1 },
+ .sel_bsy_us = { -1, -1 }, .status_req_us = { -1, -1 }, .bsy_free_us = { -1, -1 },
  .subq_byte_us = -1,
  .cd_disc_id = -1,
  .xa_dropout_count = 0,
@@ -137,6 +137,7 @@ void PCFXEnv_Reload(void)
  E->cd_seek_old = On("PCFXEMU_CD_SEEK_OLD");
  e = S("PCFXEMU_CD_SEEK_SCALE"); if(e) E->cd_seek_scale = (float)atof(e) / 100.0f;
  E->cd_sel_tick = Not0("PCFX_CD_SEL_TICK", 1);
+ Pair("PCFXEMU_SEL_BSY_US", E->sel_bsy_us);
  Pair("PCFXEMU_STATUS_REQ_US", E->status_req_us);
  Pair("PCFXEMU_BSY_FREE_US", E->bsy_free_us);
  I("PCFXEMU_SUBQ_BYTE_US", &E->subq_byte_us);

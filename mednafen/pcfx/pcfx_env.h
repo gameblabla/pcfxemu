@@ -86,6 +86,7 @@ struct PCFXEnv
  int cd_seek_old;               /* PCFXEMU_CD_SEEK_OLD */
  float cd_seek_scale;           /* PCFXEMU_CD_SEEK_SCALE / 100 (0.90) */
  int cd_sel_tick;               /* PCFX_CD_SEL_TICK (1; =0 off) */
+ int sel_bsy_us[2];             /* PCFXEMU_SEL_BSY_US=a[,b] (-1: default) */
  int status_req_us[2];          /* PCFXEMU_STATUS_REQ_US=a[,b] (-1: default) */
  int bsy_free_us[2];            /* PCFXEMU_BSY_FREE_US=a[,b] (-1: default) */
  int subq_byte_us;              /* PCFXEMU_SUBQ_BYTE_US (-1: default) */

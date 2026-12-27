@@ -582,7 +582,9 @@ int32 VDC_Run(VDC *vdc, int32 clocks, uint16 *pixels, bool skip)
 
 
 
-  if(DMAPending && burst_mode)
+  /* A copy that was asked for during the picture starts with the vertical blank, after the one of the sprite table if there is one.
+   * It used to need that one, as only its end set burst_mode. */
+  if(DMAPending && sat_dma_counter <= 0 && (burst_mode || VPhase != VPHASE_VDW))
   {
    //VDC_DEBUG("DMA Started");
    DMAPending = false;
