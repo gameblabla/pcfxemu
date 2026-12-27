@@ -354,6 +354,13 @@ int v810_bus_data = 0;                    /* the last bus cycle: 0 a fetch, 1 a 
 static uint32 v810_irq_bits = 0;          /* a bit per open EIPC entry, newest lowest: 1 an interrupt (its RETI pays irq_post), 0 an exception */
 #define V810_REFILL v810_fit_refill
 #define V810_UNC_WORD (v810_bus_data == 2 ? v810_fit_unc_io : v810_bus_data ? v810_fit_unc_data : v810_fit_unc_seq)
+/* Turning the cache on takes effect at the first fetch after what the prefetch queue holds (4 words, hwtest6 page 4 QOFF; the LDSR's 17
+ * clk are enough to fill it) or at a taken branch: the queue's words run from there and do not get into the cache.  Until then
+ * S_REG[CHCW] is the end of these words | 1, with bit 1 (on) still clear; GetSREG hides that.
+ * Known from ZFighter 3D, which works on a console: the BIOS starts it with the cache off, its loader at 0x8000 turns it on at 0x8054
+ * and jumps to a copy of itself.  That unpacks the program over the loader, and the program's crt0 runs through 0x8054 with the cache on.
+ * No clear on the way clears anything (0xFFFF8001), so the words at 0x8054 must not have been cached. */
+#define V810_CHCW_QUEUE(pc) ((((pc) & ~3u) + 16u) | 1u)
 static uint32 v810_unc_word = ~0u;        /* address of the code word in the (uncached) fetch buffer */
 static uint32 v810_unc_qaddr = ~0u;       /* 4-word (16-byte) cache-off prefetch queue base address */
 static uint32 v810_unc_qdata[4];
@@ -427,6 +434,14 @@ static void V810_IFill(v810_timestamp_t start, uint32 wa)
   const uint32 d = V810_FILLWORD(&t, wa);       /* its DRAM page change / ROM wait */
   t += (i ? V810_FILL_WORD : V810_FILL_LAT);
   (void)t0;
+  /* A word that is valid already stays as it is: C01, C02 of pcfxengine's hardware tests (console 2026-12-27 18-17-27.mkv).  New code
+   * from entry 127 into entries 0 and 1, of which only 127 was cleared: the miss at 127 did not replace the old words behind it.  The burst
+   * takes its time all the same: the loops of FE_game's hwtest pages 1 and 7 fit worse if such a word is there at once. */
+  if(Cache[CI].tag == (wa >> 10) && Cache[CI].data_valid[SBI])
+  {
+   v810_ic_arrive[CI][SBI] = t;
+   continue;
+  }
   if(Cache[CI].tag != (wa >> 10))
   {
    Cache[CI].tag = wa >> 10;
@@ -515,6 +530,8 @@ static uint16 __attribute__((noinline)) V810_RDOP_Slow(v810_timestamp_t *timesta
 {
  uint16 ret;
 
+ if((S_REG[CHCW] & 0x1) && (v810_unc_word == ~0u || (S_REG[CHCW] & ~3u) - (addr & ~3u) - 1u >= 16u))
+  S_REG[CHCW] = 0x2;		/* past the words of the queue: the cache is on from here */
  if(S_REG[CHCW] & 0x2)
  {
   uint32 d32 = V810_RDCACHE(timestamp, addr);
@@ -631,7 +648,7 @@ static uint16 __attribute__((noinline)) V810_RDOP_Slow(v810_timestamp_t *timesta
 #else
 #define KT_UNC_BRANCH()
 #endif
-#define BRANCH_ALIGN_CHECK(x)	{ v810_setf_post_branch = 1; if(S_REG[CHCW] & 0x2) { v810_bt2 = ((x) & 0x2) != 0; v810_ic_brtarget = 1; } else { v810_unc_word = ~0u; ADDCLOCK(V810_UNC_BRANCH); KT_UNC_BRANCH() } }
+#define BRANCH_ALIGN_CHECK(x)	{ v810_setf_post_branch = 1; if(S_REG[CHCW] & 0x3) { S_REG[CHCW] = 0x2; v810_bt2 = ((x) & 0x2) != 0; v810_ic_brtarget = 1; } else { v810_unc_word = ~0u; ADDCLOCK(V810_UNC_BRANCH); KT_UNC_BRANCH() } }
 
 // Reinitialize the defaults in the CPU
 void V810_Reset() 
@@ -863,7 +880,12 @@ static inline void V810_SetSREG(v810_timestamp_t *timestamp, unsigned int which,
 		break;
 
 	 case CHCW:
-              	S_REG[CHCW] = value & 0x2;
+              	if(!(value & 0x2))
+              	{
+              	 if(S_REG[CHCW] & 0x2) v810_unc_word = ~0u;	/* the queue starts empty, not with words from before the cache was on */
+              	 S_REG[CHCW] = 0;
+              	}
+              	else if(!(S_REG[CHCW] & 0x3)) S_REG[CHCW] = V810_CHCW_QUEUE(V810_GetPC());	/* on, but not for what is in the queue */
 
               	switch(value & 0x31)
               	{
@@ -873,12 +895,10 @@ static inline void V810_SetSREG(v810_timestamp_t *timestamp, unsigned int which,
               	 case 0x00: break;
 
               	 case 0x01: {
-                            /* A start past entry 127 clears from entry 0. The manual says that nothing is cleared then, but libpcfx's
-                             * crt0 and program loaders write 0xFFFF8001 (movea sign-extends 0x8001: CEN 4095, CEC 3968) to clear all.
-                             * ZFighter 3D unpacks itself over its loader at 0x8000, does this and jumps there: it works on a console,
-                             * but runs the loader's old lines if nothing, or only entry 127, is cleared. */
-                            uint32 first = (value >> 20) & 0xFFF;
-                            if(first >= 128) first = 0;
+                            /* a start past entry 127 clears nothing, as the manual says, also with 0xFFFF8001 (libpcfx's crt0 and
+                             * loaders): C22 to C28 of pcfxengine's hardware tests (console 2026-12-27 18-17-27.mkv).  ZFighter 3D works
+                             * with that because its loader is never in the cache, see V810_CHCW_QUEUE. */
+                            const uint32 first = (value >> 20) & 0xFFF;
                             V810_CacheClear(first, (value >> 8) & 0xFFF);
 #ifdef V810_PROFILE
                             if(v810kt_on) v810kt_cache_op(1, first, (value >> 8) & 0xFFF);
@@ -914,6 +934,8 @@ static inline uint32 V810_GetSREG(unsigned int which)
 		return 0x00000006;
 
 	ret = S_REG[which];
+	if(which == CHCW)
+		ret = (ret & 0x3) ? 0x2 : 0;	/* see V810_CHCW_QUEUE */
 
 	return(ret);
 }
@@ -925,6 +947,7 @@ static inline uint32 V810_GetSREG(unsigned int which)
    all ones (v810_oploop.inc).  But a console often raises an NMI after it: pcfxengine's hardware tests N01-N05 (console 2026-12-27
    04-15-57.mkv), 2 million loads in tight loops from misaligned addresses in RAM: 193261 NMIs for ld.w, 159870 for ld.h, 150110 and
    173698 with stores between them, 0 for the same loads from aligned addresses.  hwtest2 had 0 in 8 tries of each kind.
+   A later run (18-17-27.mkv, N06-N11): one misaligned load per round of a loop has an NMI in exactly every second round.
    PCFXEMU_MISALIGN=3 raises an NMI instead of reporting (the access completes masked, then FEPC = the next instruction, FEPSW =
    PSW, FECC = FFD0, PSW NP and ID set, PC = 0xFFFFFFD0; none while NP is already set).  PCFXEMU_MISALIGN=n from 16 on does so for
    one in n of these accesses; those loops had one in 10 to 13.  Two programs were stopped by one (the zstd decoder, 2026-12-07;
