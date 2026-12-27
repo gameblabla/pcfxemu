@@ -194,7 +194,6 @@ void V810_CacheClear(uint32 start, uint32 count)
 	//printf("Cache clear: %08x %08x\n", start, count);
 	/* the range ends at entry 127, it does not wrap: FE_game hwtest4 page 2 C5 (console 2026-12-12, CEN 126 CEC 4) and C19 of
 	   pcfxengine's hardware tests (console 2026-12-27, CEN 125 CEC 4): the line of entry 0 still ran its old code */
-	start &= 0x7F;
 	for(uint32_t i = start; i < 128 && i - start < count; i++)
 	{
 		memset(&Cache[i], 0, sizeof(V810_CacheEntry_t));
@@ -873,10 +872,18 @@ static inline void V810_SetSREG(v810_timestamp_t *timestamp, unsigned int which,
 
               	 case 0x00: break;
 
-              	 case 0x01: V810_CacheClear((value >> 20) & 0xFFF, (value >> 8) & 0xFFF);
+              	 case 0x01: {
+                            /* A start past entry 127 clears from entry 0. The manual says that nothing is cleared then, but libpcfx's
+                             * crt0 and program loaders write 0xFFFF8001 (movea sign-extends 0x8001: CEN 4095, CEC 3968) to clear all.
+                             * ZFighter 3D unpacks itself over its loader at 0x8000, does this and jumps there: it works on a console,
+                             * but runs the loader's old lines if nothing, or only entry 127, is cleared. */
+                            uint32 first = (value >> 20) & 0xFFF;
+                            if(first >= 128) first = 0;
+                            V810_CacheClear(first, (value >> 8) & 0xFFF);
 #ifdef V810_PROFILE
-                            if(v810kt_on) v810kt_cache_op(1, (value >> 20) & 0xFFF, (value >> 8) & 0xFFF);
+                            if(v810kt_on) v810kt_cache_op(1, first, (value >> 8) & 0xFFF);
 #endif
+                            }
                             /* FE_game hwtest page 12 (console 2026-12-01): clearing 1 entry costs 36 clk over the LDSR, all
                              * 128 cost 295 (K2 43.1, K1 309.2 clk per LDSR; the LDSR itself 7, 13 for a clear-all) */
                             { uint32 n = (value >> 8) & 0xFFF; n = n > 128 ? 128 : n;
