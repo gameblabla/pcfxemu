@@ -160,6 +160,9 @@ int pcfx_headless_save_screenshot_ppm(PCFX_Headless* emu, const char* path);
 /* Save the visible display as an 8-bit RGBA PNG (preferred; correct colour and
  * pitch for every build format and graphics mode). */
 int pcfx_headless_save_screenshot_png(PCFX_Headless* emu, const char* path);
+/* Any RGBA image as PNG, and a malloc'd copy of the visible display. */
+int pcfx_headless_write_png(PCFX_Headless* emu, const char* path, const uint8_t* rgba, int width, int height);
+uint8_t* pcfx_headless_copy_rgba(PCFX_Headless* emu, int* width, int* height);
 int pcfx_headless_open_y4m(PCFX_Headless* emu, const char* path);
 int pcfx_headless_close_y4m(PCFX_Headless* emu);
 int pcfx_headless_open_wav(PCFX_Headless* emu, const char* path);

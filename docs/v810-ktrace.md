@@ -23,6 +23,10 @@ V810_KTRACE_OUT=roam.kt V810_KTRACE_FROM=3000 V810_KTRACE_FIELDS=4 \
   parameters in force, so a replay starts exactly where the emulator was. Since 2026-12-13 also the once-a-line bus hold (`rsv[0]`
   its phase at the first instruction, `rsv[1]` W | mask << 8 | close << 20 | 1 << 31) and the cache-off prefetch queue (address,
   length, bus-free time and word times, relative to the first instruction; header 1,328 bytes, was 1,300). Older headers still load.
+- Since 2026-12-29 the header (1,344 bytes) also has the end of the last posted store, the last DRAM cycle (relative) and the state and size of the
+  taken-branch clock (`v810_fit_busy`): what a replay's cache-off fetch needs. Older headers still load.
+- Without a file: `pcfx-headless-prof --elf GAME.elf --profile-top 20 --profile-range 20-59` adds the same records up by address while running
+  (`v810kt_count_start()`), so whole runs can be profiled; `--profile-csv` writes v810sim's columns. The totals equal v810sim's of the same window.
 - Format: `mednafen/hw_cpu/v810/v810_ktrace.c`. The v2 additions only record (under `V810_PROFILE`; the other build compiles with
   them as empty macros). Not yet re-checked against an older build byte for byte: do that before relying on a profile's timing
   against the non-profile build.

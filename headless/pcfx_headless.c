@@ -842,25 +842,8 @@ static int png_write_chunk(FILE* fp, const char type[4], const uint8_t* data, si
     return fwrite(crcbe, 1, 4, fp) == 4;
 }
 
-/* Save the visible display area as an 8-bit RGBA PNG.  Colour is taken through
- * the format-agnostic RGBA accessor, so it is correct for every build format
- * (RGB565, RGBA8888, ...) and every graphics mode (PC-FX BIOS, Doom, ...); the
- * display rect crops out of the 512-wide framebuffer so the pitch is honoured. */
-int pcfx_headless_save_screenshot_png(PCFX_Headless* emu, const char* path)
+static int write_png(PCFX_Headless* emu, const char* path, const uint8_t* rgba, int rw, int rh, int pitch)
 {
-    if(!emu || !path)
-        return 0;
-    int w = 0, h = 0, pitch = 0;
-    const uint8_t* rgba = pcfx_headless_video_rgba8888(&w, &h, &pitch);
-    if(!rgba)
-        return set_error(emu, "no video buffer available");
-    int rx = 0, ry = 0, rw = w, rh = h;
-    pcfx_headless_video_get_display_rect(&rx, &ry, &rw, &rh);
-    if(rx < 0 || ry < 0 || rw <= 0 || rh <= 0 || rx + rw > w || ry + rh > h)
-    {
-        rx = 0; ry = 0; rw = w; rh = h;
-    }
-
     /* Raw image for zlib: each scanline is a filter byte (0 = None) followed by
      * rw RGBA pixels, cropped from the pitch-wide source. */
     const size_t raw_stride = (size_t)rw * 4u + 1u;
@@ -872,7 +855,7 @@ int pcfx_headless_save_screenshot_png(PCFX_Headless* emu, const char* path)
     {
         uint8_t* row = raw + (size_t)yy * raw_stride;
         row[0] = 0;
-        memcpy(row + 1, rgba + ((size_t)(ry + yy) * (size_t)pitch + (size_t)rx) * 4u, (size_t)rw * 4u);
+        memcpy(row + 1, rgba + (size_t)yy * (size_t)pitch * 4u, (size_t)rw * 4u);
     }
 
     uLongf comp_len = compressBound((uLong)raw_size);
@@ -920,6 +903,49 @@ int pcfx_headless_save_screenshot_png(PCFX_Headless* emu, const char* path)
     if(!ok)
         return set_error(emu, "failed while writing screenshot: %s", path);
     return 1;
+}
+
+/* Save the visible display area as an 8-bit RGBA PNG.  Colour is taken through
+ * the format-agnostic RGBA accessor, so it is correct for every build format
+ * (RGB565, RGBA8888, ...) and every graphics mode (PC-FX BIOS, Doom, ...); the
+ * display rect crops out of the 512-wide framebuffer so the pitch is honoured. */
+int pcfx_headless_save_screenshot_png(PCFX_Headless* emu, const char* path)
+{
+    if(!emu || !path)
+        return 0;
+    int w = 0, h = 0, pitch = 0;
+    const uint8_t* rgba = pcfx_headless_video_rgba8888(&w, &h, &pitch);
+    if(!rgba)
+        return set_error(emu, "no video buffer available");
+    int rx = 0, ry = 0, rw = w, rh = h;
+    pcfx_headless_video_get_display_rect(&rx, &ry, &rw, &rh);
+    if(rx < 0 || ry < 0 || rw <= 0 || rh <= 0 || rx + rw > w || ry + rh > h)
+    {
+        rx = 0; ry = 0; rw = w; rh = h;
+    }
+
+    return write_png(emu, path, rgba + ((size_t)ry * (size_t)pitch + (size_t)rx) * 4u, rw, rh, pitch);
+}
+
+int pcfx_headless_write_png(PCFX_Headless* emu, const char* path, const uint8_t* rgba, int width, int height)
+{
+    return emu && path && rgba && width > 0 && height > 0 && write_png(emu, path, rgba, width, height, width);
+}
+
+uint8_t* pcfx_headless_copy_rgba(PCFX_Headless* emu, int* width, int* height)
+{
+    int w = 0, h = 0, pitch = 0;
+    const uint8_t* rgba = emu ? pcfx_headless_video_rgba8888(&w, &h, &pitch) : NULL;
+    int rx = 0, ry = 0, rw = w, rh = h;
+    if(!rgba) return NULL;
+    pcfx_headless_video_get_display_rect(&rx, &ry, &rw, &rh);
+    if(rx < 0 || ry < 0 || rw <= 0 || rh <= 0 || rx + rw > w || ry + rh > h) { rx = 0; ry = 0; rw = w; rh = h; }
+    uint8_t* out = (uint8_t*)malloc((size_t)rw * (size_t)rh * 4u);
+    if(!out) return NULL;
+    for(int y = 0; y < rh; y++)
+        memcpy(out + (size_t)y * (size_t)rw * 4u, rgba + ((size_t)(ry + y) * (size_t)pitch + (size_t)rx) * 4u, (size_t)rw * 4u);
+    *width = rw; *height = rh;
+    return out;
 }
 
 int pcfx_headless_open_y4m(PCFX_Headless* emu, const char* path)

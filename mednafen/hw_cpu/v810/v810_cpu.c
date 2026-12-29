@@ -1757,6 +1757,7 @@ void V810_KTSnapshot(uint32_t tag[128], uint8_t valid[128][2], uint32_t *unc_wor
 	for(int i = 0; i < 128; i++) { tag[i] = Cache[i].tag; valid[i][0] = Cache[i].data_valid[0]; valid[i][1] = Cache[i].data_valid[1]; }
 	*unc_word = v810_unc_word; *bus_data = v810_bus_data; *bt2 = v810_bt2;
 }
+void V810_KTBusy(int32_t par[2]) { par[0] = v810_busy; par[1] = v810_fit_busy; }
 void V810_KTParams(int32_t par[8])
 {
 	PCFXEnv_Init();

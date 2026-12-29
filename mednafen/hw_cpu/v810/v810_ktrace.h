@@ -48,6 +48,17 @@ void v810kt_field_end(void);          /* core.c: a field ended (starts / stops t
 void v810kt_cache_op(int op, uint32_t start, uint32_t count);  /* v810_cpu.c: CHCW cache clear (op 1: entries start.., count) */
 void v810kt_wrap(int which, void *p8, void *p16, void *p32);   /* v810_cpu.c: 0 mem read, 1 mem write, 2 io read, 3 io write */
 
+/* The same instruction records added up by address instead of written: whole runs can be profiled. The columns are v810sim.py's; each is
+ * a part of cycles, but ld_solo (what pairing the load could save), and mul (all clk of MUL and MULU). */
+#define V810KT_SLOTS (0x200000u / 2 + 1)      /* a halfword of RAM each, the last for everything outside */
+typedef struct
+{
+	uint64_t count, cycles, fetch, flag, agen, kram_stall, kbus_wait, ld_wait, dram_pen, dram_queue, kram_writes, kbus_writes, ld_solo, br_busy, mul;
+} v810kt_count_t;
+int v810kt_count_start(uint32_t from, uint32_t to);   /* fields from .. to, before the CPU is set up; 0: no memory */
+const v810kt_count_t *v810kt_counts(void);
+uint32_t v810kt_count_fields(void);                   /* fields counted so far */
+
 /* accessors for the start-of-trace snapshot (v810_cpu.c, core.c, king.c) */
 void V810_KTUncQueue(int32_t ts, uint32_t *qaddr, int32_t *qlen, int32_t *busfree, int32_t qts[4]); /* cache-off queue, times - ts */
 void V810_KTSnapshot(uint32_t tag[128], uint8_t valid[128][2], uint32_t *unc_word, int *bus_data, int *bt2);
@@ -55,6 +66,8 @@ uint32_t PCFX_KTRamLPA(void);
 void PCFX_KTBusHold(int32_t ts, uint32_t hb[2]);                 /* bus hold phase at ts, W | mask << 8 | close << 20 | 1 << 31 */
 void KING_KTState(int32_t ts, int32_t rel[4], int32_t par[4]);   /* rel: prev-until, busy-until, KRAM busy, write issued; par: iow, ior, sys, ioissue */
 void PCFX_KTParams(int32_t par[4]);                              /* IODrain, LdWin, LdAdj, LdDrain */
+void PCFX_KTRamTimes(int32_t ts, int32_t rel[2]);                /* the last posted write's end, the last DRAM cycle; times - ts */
+void V810_KTBusy(int32_t par[2]);                                /* a load, store, port access or MUL since the last taken branch; its clk */
 void V810_KTParams(int32_t par[8]);                              /* refill, unc seq/data/io/branch, irq pre/post, rom wait */
 
 /* load-address wait (v810_oploop.inc V810_AGEN_WAIT): clk added and the base register it read; the register a writer wrote (FLAG_TRACK) */

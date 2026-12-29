@@ -1,5 +1,6 @@
 #include "pcfx_headless.h"
 #include "pcfx_game_patches.h"
+#include "pcfx_headless_tools.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -20,6 +21,25 @@ struct Command
     bool mouse;              /* MOUSE dx dy [LEFT] [RIGHT]: motion and buttons for the mouse port */
     int32_t dx, dy;
     uint16_t buttons;
+};
+
+/* The lines of a command file that wait for the game: done one after another, at most one a field */
+struct Step
+{
+    enum { STEP_WHEN, STEP_AFTER, STEP_UNTIL } kind;
+    pht_cond_t cond;         /* WHEN, UNTIL */
+    uint64_t delay;          /* AFTER: fields since the step before; UNTIL: fields from one press to the next */
+    uint64_t held;           /* UNTIL: fields a press lasts */
+    struct Command cmd;
+};
+
+struct Script
+{
+    struct Step* data;
+    size_t count, cap, next;
+    uint64_t since;          /* the field in which the step before was done */
+    bool begun;              /* UNTIL: the first press was made */
+    uint64_t press;
 };
 
 struct Dump
@@ -52,6 +72,18 @@ static void usage(const char* argv0)
         "  --save-dir DIR          Save root directory (default: $HOME/.pcfxemu; SRAM/NVRAM goes in DIR/sram)\n"
         "  --frames N              Run exactly N emulated frames (default: 1)\n"
         "  --commands FILE         Apply controller command list before each matching frame\n"
+        "  --clock-word ADDR       The numbers in the command file count this RAM word (how far it has gone up since the run began), not fields\n"
+        "  --elf FILE              Take symbol names wherever an address ADDR is wanted: [_]NAME or NUMBER, then +OFFSET, then .b or .h\n"
+        "  --stop-when ADDR OP VALUE  Stop after the field in which it holds (== != < <= > >= &); given twice, all must hold.\n"
+        "                          --frames is the limit then: exit code 3 when it was not reached (outputs are written all the same)\n"
+        "  --print ADDR[:COUNT]    Print COUNT words (.h halfwords, .b bytes) of RAM at the end (repeatable)\n"
+        "  --sheet F1,F2,... FILE  The pictures of these fields side by side in one PNG, each with its number\n"
+        "  --profile-split ADDR    Pictures in fields, a new one whenever this word changes: mean, median, worst\n"
+        "  --split-csv FILE        --profile-split's pictures, a line each\n"
+        "  --worst-state FILE      The state at the end of the field in which --profile-split's longest picture began\n"
+        "  --profile-top N         Profiler build: cycles and stalls of the N largest functions (names with --elf)\n"
+        "  --profile-csv FILE      Profiler build: the same by instruction address (columns of v810sim --csv)\n"
+        "  --profile-range A-B     Fields counted by the three above, both included (default: all)\n"
         "  --auto-run              Pulse RUN/START during early boot; useful for PC-FXGA BIOS CD prompts\n"
         "  --swap-disc FRAME FILE  Replace the CD before zero-based FRAME without resetting\n"
         "  --pad BUTTONS           Initial pad state, e.g. START+A or 0x0081\n"
@@ -90,6 +122,10 @@ static void usage(const char* argv0)
         "  60 +A +RIGHT            relative: press A and RIGHT\n"
         "  90 -A -RIGHT            relative: release A and RIGHT\n"
         "  120 MOUSE 0 24          the mouse (--mouse-port): move by dx dy counts (y down), no buttons\n"
+        "  WHEN ADDR OP VALUE UP   wait until it holds, then the buttons (as above)\n"
+        "  +12 NONE                after a WHEN or UNTIL line: 12 fields after the line before\n"
+        "  UNTIL ADDR OP VALUE EVERY 90 HOLD 40 B   press B for 40 of every 90 fields until it holds, then release\n"
+        "                          WHEN, UNTIL and + lines are done in the order of the file, beside the numbered ones\n"
         "  130 MOUSE 0 0 LEFT      press the left button (LEFT, RIGHT; none listed: released)\n"
         "\n"
         "Button names: A B C X Y Z START SELECT UP DOWN LEFT RIGHT.\n",
@@ -314,7 +350,22 @@ static int command_cmp(const void* ap, const void* bp)
     return 0;
 }
 
-static bool load_commands(const char* path, struct CommandList* commands)
+static bool script_push(struct Script* s, struct Step step)
+{
+    if(s->count == s->cap)
+    {
+        size_t ncap = s->cap ? s->cap * 2 : 16;
+        struct Step* ndata = (struct Step*)realloc(s->data, ncap * sizeof(*ndata));
+        if(!ndata)
+            return false;
+        s->data = ndata;
+        s->cap = ncap;
+    }
+    s->data[s->count++] = step;
+    return true;
+}
+
+static bool load_commands(const char* path, struct CommandList* commands, struct Script* script)
 {
     FILE* fp = fopen(path, "rb");
     if(!fp)
@@ -334,7 +385,51 @@ static bool load_commands(const char* path, struct CommandList* commands)
         if(!tok)
             continue;
         char* end = NULL;
-        uint64_t frame = strtoull(tok, &end, 0);
+        struct Step step;
+        bool in_script = false;
+        uint64_t frame = 0;
+        memset(&step, 0, sizeof(step));
+        char word[64];
+        uppercase_copy(word, sizeof(word), tok);
+        if(!strcmp(word, "WHEN") || !strcmp(word, "UNTIL"))
+        {
+            in_script = true;
+            step.kind = word[0] == 'W' ? STEP_WHEN : STEP_UNTIL;
+            const char* place = strtok(NULL, " \t\r\n");
+            const char* op = strtok(NULL, " \t\r\n");
+            const char* value = strtok(NULL, " \t\r\n");
+            bool good = pht_cond(place, op, value, &step.cond);
+            if(good && step.kind == STEP_UNTIL)
+            {
+                for(int k = 0; k < 2; k++)
+                {
+                    char* e = NULL;
+                    uppercase_copy(word, sizeof(word), strtok(NULL, " \t\r\n"));
+                    const char* n = strtok(NULL, " \t\r\n");
+                    uint64_t v = n ? strtoull(n, &e, 0) : 0;
+                    good = good && n && !*e && v && !strcmp(word, k ? "HOLD" : "EVERY");
+                    if(k) step.held = v; else step.delay = v;
+                }
+                good = good && step.held < step.delay;
+            }
+            if(!good)
+            {
+                fprintf(stderr, "%s:%u: expected WHEN ADDR OP VALUE BUTTONS or UNTIL ADDR OP VALUE EVERY N HOLD M BUTTONS (M < N)\n", path, line_no);
+                fclose(fp);
+                return false;
+            }
+            end = tok + strlen(tok);
+        }
+        else
+        {
+            frame = strtoull(tok, &end, 0);
+            if(tok[0] == '+' && script->count)
+            {
+                in_script = true;
+                step.kind = STEP_AFTER;
+                step.delay = frame;
+            }
+        }
         if(!end || *end)
         {
             fprintf(stderr, "%s:%u: expected frame number\n", path, line_no);
@@ -376,7 +471,8 @@ static bool load_commands(const char* path, struct CommandList* commands)
                         return false;
                     }
                 }
-                if(!command_list_push(commands, cmd))
+                step.cmd = cmd;
+                if(!(in_script ? script_push(script, step) : command_list_push(commands, cmd)))
                 {
                     fprintf(stderr, "out of memory while reading commands\n");
                     fclose(fp);
@@ -440,7 +536,8 @@ static bool load_commands(const char* path, struct CommandList* commands)
             return false;
         }
         cmd.relative = saw_relative && !cmd.clear;
-        if(!command_list_push(commands, cmd))
+        step.cmd = cmd;
+        if(!(in_script ? script_push(script, step) : command_list_push(commands, cmd)))
         {
             fprintf(stderr, "out of memory while reading commands\n");
             fclose(fp);
@@ -474,6 +571,33 @@ static void apply_command(PCFX_Headless* emu, const struct Command* cmd)
     pcfx_headless_set_pad(emu, 0, state);
 }
 
+
+/* Before field f: the script's next step, if its time has come */
+static void run_script(PCFX_Headless* emu, struct Script* s, uint64_t f)
+{
+    if(s->next >= s->count)
+        return;
+    const struct Step* p = &s->data[s->next];
+    if(p->kind == STEP_AFTER ? f < s->since + p->delay : p->kind == STEP_WHEN && !pht_cond_holds(emu, &p->cond))
+        return;
+    if(p->kind == STEP_UNTIL)
+    {
+        if(!pht_cond_holds(emu, &p->cond))
+        {
+            if(!s->begun) { s->begun = true; s->press = f; }
+            const uint64_t at = (f - s->press) % p->delay;
+            if(at == 0) apply_command(emu, &p->cmd);
+            else if(at == p->held) pcfx_headless_set_pad(emu, 0, 0);
+            return;
+        }
+        if(s->begun) pcfx_headless_set_pad(emu, 0, 0);
+        s->begun = false;
+    }
+    else
+        apply_command(emu, &p->cmd);
+    s->since = f;
+    s->next++;
+}
 
 static bool add_auto_run_commands(struct CommandList* commands)
 {
@@ -644,7 +768,26 @@ int main(int argc, char** argv)
     const char* wav = NULL;
     const char* frame_csv = NULL;
     const char* ram_csv = NULL;
-    size_t ram_offsets[16];
+    pht_place_t ram_places[16];
+    const char* elf = NULL;
+    pht_place_t clock_word;
+    bool have_clock = false;
+    pht_cond_t stop[8];
+    size_t stops = 0;
+    const char* prints[32];
+    size_t print_count = 0;
+    pht_sheet_t* sheet = NULL;
+    const char* sheet_path = NULL;
+    pht_place_t split;
+    bool have_split = false;
+    const char* split_csv = NULL;
+    const char* worst_state = NULL;
+    unsigned profile_top = 0;
+    const char* profile_csv = NULL;
+    uint32_t range_from = 0, range_to = UINT32_MAX - 1;
+    pht_picture_t* pictures = NULL;
+    size_t picture_count = 0, picture_cap = 0;
+    char pending_state[1100] = "";
     size_t ram_offset_count = 0;
     FILE* ram_output = NULL;
     struct FrameDiagnostic diagnostic = {0};
@@ -671,6 +814,11 @@ int main(int argc, char** argv)
     int hle_bios = 0; /* 0 = auto fallback, 1 = force HLE, 2 = real only */
     struct DumpList dumps;
     memset(&dumps, 0, sizeof(dumps));
+
+    /* names in the other options need it, so it comes first whatever the order */
+    for(int i = 1; i + 1 < argc; i++)
+        if(!strcmp(argv[i], "--elf") && !pht_elf_load(argv[i + 1]))
+            return 2;
 
     for(int i = 1; i < argc; i++)
     {
@@ -745,11 +893,51 @@ int main(int argc, char** argv)
         else if(!strcmp(a, "--ram-word"))
         {
             const char* val = need_arg(&i, argc, argv, a);
-            char* end = NULL;
-            unsigned long v = strtoul(val, &end, 0);
-            if(!end || *end || ram_offset_count >= 16 || v >= 0x200000 || (v & 3))
+            if(ram_offset_count >= 16 || !pht_place(val, &ram_places[ram_offset_count]))
             { fprintf(stderr,"Invalid --ram-word offset: %s\n", val); return 2; }
-            ram_offsets[ram_offset_count++] = (size_t)v;
+            ram_offset_count++;
+        }
+        else if(!strcmp(a, "--elf")) elf = need_arg(&i, argc, argv, a);
+        else if(!strcmp(a, "--clock-word"))
+        {
+            if(!pht_place(need_arg(&i, argc, argv, a), &clock_word)) return 2;
+            have_clock = true;
+        }
+        else if(!strcmp(a, "--stop-when"))
+        {
+            const char* place = need_arg(&i, argc, argv, a);
+            const char* op = need_arg(&i, argc, argv, a);
+            const char* value = need_arg(&i, argc, argv, a);
+            if(stops == sizeof(stop) / sizeof(stop[0]) || !pht_cond(place, op, value, &stop[stops])) return 2;
+            stops++;
+        }
+        else if(!strcmp(a, "--print"))
+        {
+            const char* what = need_arg(&i, argc, argv, a);
+            if(print_count == sizeof(prints) / sizeof(prints[0]) || !pht_print(NULL, what, NULL)) return 2;
+            prints[print_count++] = what;
+        }
+        else if(!strcmp(a, "--sheet"))
+        {
+            pht_sheet_free(sheet);
+            if(!(sheet = pht_sheet_new(need_arg(&i, argc, argv, a)))) return 2;
+            sheet_path = need_arg(&i, argc, argv, a);
+        }
+        else if(!strcmp(a, "--profile-split"))
+        {
+            if(!pht_place(need_arg(&i, argc, argv, a), &split)) return 2;
+            have_split = true;
+        }
+        else if(!strcmp(a, "--split-csv")) split_csv = need_arg(&i, argc, argv, a);
+        else if(!strcmp(a, "--worst-state")) worst_state = need_arg(&i, argc, argv, a);
+        else if(!strcmp(a, "--profile-top")) profile_top = (unsigned)strtoul(need_arg(&i, argc, argv, a), NULL, 0);
+        else if(!strcmp(a, "--profile-csv")) profile_csv = need_arg(&i, argc, argv, a);
+        else if(!strcmp(a, "--profile-range"))
+        {
+            const char* r = need_arg(&i, argc, argv, a);
+            char tail;
+            if(sscanf(r, "%u-%u%c", &range_from, &range_to, &tail) != 2 || range_to < range_from || range_to == UINT32_MAX)
+            { fprintf(stderr, "Invalid --profile-range (A-B, fields): %s\n", r); return 2; }
         }
 
         else if(!strcmp(a, "--frame-csv-rect"))
@@ -842,9 +1030,18 @@ int main(int argc, char** argv)
         free(dumps.data);
         return 2;
     }
+    if((split_csv || worst_state) && !have_split)
+    {
+        fprintf(stderr, "--split-csv and --worst-state need --profile-split\n");
+        return 2;
+    }
+    if((profile_top || profile_csv) && !pht_profile_start(range_from, range_to))
+        return 2;
+    struct Script script;
+    memset(&script, 0, sizeof(script));
     struct CommandList commands;
     memset(&commands, 0, sizeof(commands));
-    if(command_file && !load_commands(command_file, &commands))
+    if(command_file && !load_commands(command_file, &commands, &script))
     {
         free(dumps.data);
         free(commands.data);
@@ -942,19 +1139,42 @@ int main(int argc, char** argv)
         ram_output=fopen(ram_csv,"w");
         if(!ram_output) { perror(ram_csv); goto out; }
         fputs("frame",ram_output);
-        for(size_t j=0;j<ram_offset_count;j++) fprintf(ram_output,",ram_0x%zx",ram_offsets[j]);
+        for(size_t j=0;j<ram_offset_count;j++) { if(elf) fprintf(ram_output,",%s",ram_places[j].name); else fprintf(ram_output,",ram_0x%x",(unsigned)ram_places[j].addr); }
         fputc('\n',ram_output);
     }
 
-    for(uint64_t f = 0; f < frames; f++)
+    uint32_t clock_start = 0, split_value = 0;
+    uint64_t split_field = 0;
+    unsigned split_worst = 0;
+    bool split_open = false, stopped = false;
+    if(have_clock && !pht_read(emu, &clock_word, &clock_start))
+        goto out;
+    if(worst_state)
+    {
+        snprintf(pending_state, sizeof(pending_state), "%s.next", worst_state);
+        remove(worst_state);
+    }
+    for(uint64_t f = 0; f < frames && !stopped; f++)
     {
         if(swap_path && f == swap_frame && !pcfx_headless_swap_disc(emu, swap_path))
         {
             fprintf(stderr, "Disc swap failed at frame %llu: %s\n", (unsigned long long)f, pcfx_headless_last_error(emu));
             goto out;
         }
-        while(next_cmd < commands.count && commands.data[next_cmd].frame == f)
-            apply_command(emu, &commands.data[next_cmd++]);
+        if(have_clock)
+        {
+            /* the word may skip numbers: of the lines passed, those of one number a field, so that no press is lost */
+            uint32_t now = 0;
+            pht_read(emu, &clock_word, &now);
+            now -= clock_start;
+            const uint64_t due = next_cmd < commands.count ? commands.data[next_cmd].frame : 0;
+            while(next_cmd < commands.count && commands.data[next_cmd].frame == due && due <= now)
+                apply_command(emu, &commands.data[next_cmd++]);
+        }
+        else
+            while(next_cmd < commands.count && commands.data[next_cmd].frame == f)
+                apply_command(emu, &commands.data[next_cmd++]);
+        run_script(emu, &script, f);
         if(!pcfx_headless_run_frame(emu))
         {
             fprintf(stderr, "Run failed at frame %llu: %s\n", (unsigned long long)f, pcfx_headless_last_error(emu));
@@ -968,8 +1188,8 @@ int main(int argc, char** argv)
             for(size_t j=0;j<ram_offset_count;j++)
             {
                 uint32_t value=0;
-                if(!pcfx_headless_read_ram_u32(emu,ram_offsets[j],&value))
-                { fprintf(stderr,"Invalid RAM word read at 0x%zx\n",ram_offsets[j]); goto out; }
+                if(!pht_read(emu,&ram_places[j],&value))
+                { fprintf(stderr,"Invalid RAM word read at 0x%x\n",(unsigned)ram_places[j].addr); goto out; }
                 fprintf(ram_output,",%u",(unsigned)value);
             }
             fputc('\n',ram_output);
@@ -978,6 +1198,49 @@ int main(int argc, char** argv)
         {
             fprintf(stderr,"Frame diagnostic failed at frame %llu\n", (unsigned long long)f);
             goto out;
+        }
+        if(sheet && !pht_sheet_field(sheet, emu, f))
+        {
+            fprintf(stderr, "out of memory for --sheet\n");
+            goto out;
+        }
+        if(have_split && f >= range_from && f <= range_to)
+        {
+            uint32_t v = 0;
+            pht_read(emu, &split, &v);
+            if(f == range_from)
+                split_value = v;                  /* the picture under way is not whole */
+            else if(v != split_value)
+            {
+                split_value = v;
+                if(split_open)
+                {
+                    if(picture_count == picture_cap)
+                    {
+                        picture_cap = picture_cap ? picture_cap * 2 : 256;
+                        pht_picture_t* np = (pht_picture_t*)realloc(pictures, picture_cap * sizeof(*np));
+                        if(!np) { fprintf(stderr, "out of memory for --profile-split\n"); goto out; }
+                        pictures = np;
+                    }
+                    const unsigned n = (unsigned)(f - split_field);
+                    pictures[picture_count].field = split_field;
+                    pictures[picture_count++].fields = n;
+                    if(worst_state && n > split_worst && rename(pending_state, worst_state)) { perror(worst_state); goto out; }
+                    if(n > split_worst) split_worst = n;
+                }
+                split_open = true;
+                split_field = f;
+                if(worst_state && !pcfx_headless_save_state(emu, pending_state))
+                {
+                    fprintf(stderr, "State save failed: %s\n", pcfx_headless_last_error(emu));
+                    goto out;
+                }
+            }
+        }
+        if(stops)
+        {
+            stopped = true;
+            for(size_t j = 0; j < stops; j++) stopped = stopped && pht_cond_holds(emu, &stop[j]);
         }
     }
 
@@ -1001,6 +1264,28 @@ int main(int argc, char** argv)
         goto out;
     }
 
+    if(sheet && !pht_sheet_write(sheet, emu, sheet_path))
+    {
+        fprintf(stderr, "Sheet failed: %s\n", pcfx_headless_last_error(emu));
+        goto out;
+    }
+    for(size_t j = 0; j < print_count; j++)
+        pht_print(emu, prints[j], stdout);
+    if(have_split)
+        pht_split_report(stdout, split.name, pictures, picture_count);
+    if(split_csv)
+    {
+        FILE* fp = fopen(split_csv, "w");
+        if(!fp) { perror(split_csv); goto out; }
+        fprintf(fp, "field,fields\n");
+        for(size_t j = 0; j < picture_count; j++) fprintf(fp, "%llu,%u\n", (unsigned long long)pictures[j].field, pictures[j].fields);
+        fclose(fp);
+    }
+    if(profile_top)
+        pht_profile_report(stdout, profile_top);
+    if(profile_csv && !pht_profile_csv(profile_csv))
+        goto out;
+
     pcfx_headless_close_y4m(emu);
     pcfx_headless_close_wav(emu);
     fprintf(stdout, "ran_frames=%llu audio_frames=%llu final_pad=0x%04x video_backend=%s huc6273=%s\n",
@@ -1010,9 +1295,21 @@ int main(int argc, char** argv)
             pcfx_headless_using_fast_video(emu) ? "fast" : "upstream",
             pcfx_headless_3d_hardware_enabled(emu) ? "enabled" : "disabled");
     status = 0;
+    if(stops && !stopped)
+    {
+        fprintf(stderr, "--stop-when: not reached in %llu fields\n", (unsigned long long)frames);
+        status = 3;
+    }
+    if(script.next < script.count)
+        fprintf(stderr, "commands: %zu of %zu WHEN / UNTIL / + lines not done\n", script.count - script.next, script.count);
 
 out:
     illegal_report_print(&illegal, emu);
+    if(pending_state[0]) remove(pending_state);
+    pht_sheet_free(sheet);
+    free(pictures);
+    free(script.data);
+    pht_free();
     if(ram_output) fclose(ram_output);
     if(diagnostic.output) fclose(diagnostic.output);
     free(diagnostic.previous);

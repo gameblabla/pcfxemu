@@ -35,6 +35,8 @@ typedef struct
 	uint8_t valid[128][2];
 	/* since 2026-12-13 (header 1328 bytes, was 1300): the cache-off prefetch queue at the first instruction, times relative to it */
 	uint32_t uq_addr; int32_t uq_len, uq_busfree, uq_ts[4];
+	/* since 2026-12-29 (1344 bytes): the last posted write's end and the last DRAM cycle, relative; the taken-branch clk's state and size */
+	int32_t ram_rel[2], busy[2];
 } kt_hdr_t;
 
 #pragma pack(push, 1)
@@ -49,7 +51,7 @@ uint32_t v810kt_ic, v810kt_unc, v810kt_flag, v810kt_bt2, v810kt_agen;
 int v810kt_areg = -1, v810kt_wreg = -1;
 
 static FILE *kt_f;
-static int kt_init, kt_want, kt_hdr_done, kt_have;
+static int kt_init, kt_want, kt_hdr_done, kt_have, kt_file_on;
 static uint32_t kt_from, kt_fields, kt_field;
 static uint32_t kt_pc; static int32_t kt_ts; static int kt_cache;
 #define KT_MAXMEM 32
@@ -67,7 +69,7 @@ static void kt_setup(void)
 	kt_from = pcfx_env.ktrace_from;
 	kt_fields = pcfx_env.ktrace_fields;
 	kt_want = 1;
-	if(kt_from == 0) v810kt_on = 1;
+	if(kt_from == 0) v810kt_on = kt_file_on = 1;
 }
 
 static void kt_header(int32_t ts)
@@ -81,6 +83,7 @@ static void kt_header(int32_t ts)
 	h.ram_lpa = PCFX_KTRamLPA();
 	PCFX_KTBusHold(ts, h.rsv);
 	V810_KTUncQueue(ts, &h.uq_addr, &h.uq_len, &h.uq_busfree, h.uq_ts);   /* rsv[0] hold phase at the first instruction, rsv[1] hold parameters (0: none recorded) */
+	PCFX_KTRamTimes(ts, h.ram_rel); V810_KTBusy(h.busy);
 	V810_KTSnapshot(h.tag, h.valid, &h.unc_word, &h.bus_data, &h.bt2);
 	h.from_field = kt_from; h.fields = kt_fields;
 	fwrite(&h, sizeof(h), 1, kt_f);
@@ -91,7 +94,7 @@ static void kt_close(void)
 {
 	if(!kt_f) return;
 	fclose(kt_f); kt_f = NULL;
-	v810kt_on = 0;
+	kt_file_on = 0;
 	fprintf(stderr, "V810_KTRACE: %llu instructions, %llu memory records (%llu dropped), fields %u..%u\n",
 		kt_ninsn, kt_nmem_total, kt_mem_dropped, kt_from, kt_from + kt_fields - 1);
 }
@@ -100,11 +103,59 @@ static inline uint16_t c16(uint32_t v) { return v > 0xFFFF ? 0xFFFF : (uint16_t)
 static inline uint8_t c8(uint32_t v) { return v > 0xFF ? 0xFF : (uint8_t)v; }
 static inline int8_t cr(int v) { return (int8_t)(v < -1 || v > 127 ? -1 : v); }
 
+/* ---- counters ---- */
+static v810kt_count_t *kc;
+static int kc_on, kc_have /* the instruction in flight began while counting */, kc_busy, kc_fit_busy, kc_prev;
+static uint32_t kc_from, kc_to, kc_fields;
+
+int v810kt_count_start(uint32_t from, uint32_t to)
+{
+	kc = (v810kt_count_t *)calloc(V810KT_SLOTS, sizeof(*kc));
+	if(!kc) return 0;
+	kc_from = from; kc_to = to; kc_fields = 0;
+	if(from == 0) v810kt_on = kc_on = 1;
+	return 1;
+}
+const v810kt_count_t *v810kt_counts(void) { return kc; }
+uint32_t v810kt_count_fields(void) { return kc_fields; }
+
+/* what v810sim.c's replay() adds up, from the same fields; next_pc tells whether a branch was taken */
+static void kc_add(uint32_t next_pc, uint32_t cyc)
+{
+	v810kt_count_t *c = &kc[kt_pc < 0x200000u ? kt_pc >> 1 : V810KT_SLOTS - 1];
+	const int op = (int)(v810p_prev_op & 0xFF), irq = op == 0xFF, o6 = irq ? -1 : op >> 1;
+	const int load = o6 == 0x30 || o6 == 0x31 || o6 == 0x33;
+	c->count++; c->cycles += cyc; c->fetch += v810kt_ic + v810kt_unc + v810kt_bt2; c->flag += v810kt_flag; c->agen += v810kt_agen;
+	if(load && !(kc_prev == 0x30 || kc_prev == 0x31 || kc_prev == 0x33 || (kc_prev >= 0x08 && kc_prev <= 0x0B))) c->ld_solo++;
+	kc_prev = o6;
+	if(o6 == 0x08 || o6 == 0x0A) c->mul += cyc;
+	if(!irq && ((o6 >= 0x20 && o6 <= 0x27) || o6 == 0x06 || o6 == 0x2A || o6 == 0x2B))
+	{
+		if(next_pc != kt_pc + (o6 >= 0x28 ? 4u : 2u)) { if(kc_busy && kt_cache) c->br_busy += (uint32_t)kc_fit_busy; kc_busy = 0; }
+	}
+	else if(o6 >= 0x30 ? o6 != 0x32 && o6 != 0x36 && o6 != 0x3A && o6 != 0x3E : o6 == 0x08 || o6 == 0x0A) kc_busy = 1;
+	for(unsigned i = 0; i < kt_nmem; i++)
+	{
+		const kt_mem_t *m = &kt_mem[i];
+		switch(m->kind & 15)
+		{
+		 case KT_RAMR: c->ld_wait += m->ldw; c->dram_pen += m->pen; c->dram_queue += m->turn; break;
+		 case KT_RAMW: c->dram_queue += m->stq; break;
+		 case KT_KBUSW: c->kbus_wait += m->wait; c->kbus_writes++; break;
+		 case KT_KRAMW: c->kram_stall += m->wait; c->kram_writes++; break;
+		 case KT_KBUSR: c->kbus_wait += m->drainw + m->wait; break;
+		 case KT_OTHR: c->kbus_wait += m->drainw; break;
+		 default: break;
+		}
+	}
+}
+
 void v810kt_instr(uint32_t pc, int32_t ts, int cache_on)
 {
-	if(!kt_f) return;
-	if(!kt_hdr_done) kt_header(ts);
-	if(kt_have)
+	if(kt_file_on && !kt_hdr_done) kt_header(ts);
+	if(kc_have) kc_add(pc, (uint32_t)(ts - kt_ts));
+	else if(kc_on) { int32_t b[2]; V810_KTBusy(b); kc_busy = b[0]; kc_fit_busy = b[1]; kc_prev = -1; }
+	if(kt_file_on && kt_have)
 	{
 		kt_ins_t r;
 		r.type = 1; r.op = (uint8_t)v810p_prev_op; r.nmem = (uint8_t)kt_nmem; r.fl = (uint8_t)(kt_cache ? 1 : 0);
@@ -118,7 +169,7 @@ void v810kt_instr(uint32_t pc, int32_t ts, int cache_on)
 	v810kt_ic = v810kt_unc = v810kt_flag = v810kt_bt2 = v810kt_agen = 0;
 	v810kt_areg = v810kt_wreg = -1;
 	kt_nmem = 0;
-	kt_pc = pc; kt_ts = ts; kt_cache = cache_on; kt_have = 1;
+	kt_pc = pc; kt_ts = ts; kt_cache = cache_on; kt_have = kt_file_on; kc_have = kc_on;
 }
 
 void v810kt_rebase(int32_t delta)
@@ -129,16 +180,23 @@ void v810kt_rebase(int32_t delta)
 void v810kt_field_end(void)
 {
 	if(!kt_init) kt_setup();
-	if(!kt_want) return;
+	if(!kt_want && !kc) return;
 	kt_field++;
-	if(v810kt_on && kt_f)
+	if(kc)
+	{
+		if(kc_on) kc_fields++;
+		kc_on = kt_field >= kc_from && kt_field <= kc_to;
+		if(!kc_on) kc_have = 0;
+	}
+	if(kt_file_on)
 	{
 		kt_fld_t r; memset(&r, 0, sizeof(r)); r.type = 3; r.field = kt_field - 1;
 		fwrite(&r, sizeof(r), 1, kt_f);
 		if(kt_field >= kt_from + kt_fields) kt_close();
 	}
-	else if(!v810kt_on && kt_f && kt_field == kt_from)
-		v810kt_on = 1;
+	else if(kt_f && kt_field == kt_from)
+		kt_file_on = 1;
+	v810kt_on = kt_file_on || kc_on;
 }
 
 /* a CHCW cache operation, as a memory record of kind KT_CACHEOP: addr = first entry, len = entries (op 1, clear) */
@@ -208,7 +266,7 @@ KT_WR(w_iw8, uint8, o_iw8, 1, 1)  KT_WR(w_iw16, uint16, o_iw16, 1, 2)  KT_WR(w_i
 void v810kt_wrap(int which, void *p8, void *p16, void *p32)
 {
 	if(!kt_init) kt_setup();
-	if(!kt_f) return;
+	if(!kt_f && !kc) return;
 #define WRAP(o, w, p, T) { T *pp = (T *)(p); if(*pp) { o = *pp; *pp = w; } }
 	switch(which)
 	{

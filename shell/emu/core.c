@@ -3259,5 +3259,6 @@ void PCFX_KTBusHold(v810_timestamp_t ts, uint32_t hb[2])
  int32 into = (int32)(ts - KING_LineZeroTS - BusHoldR) % 1365; if(into < 0) into += 1365;
  hb[0] = (uint32_t)into; hb[1] = (uint32_t)(BusHoldW & 0xFF) | ((uint32_t)(BusHoldMask & 0xFFF) << 8) | ((uint32_t)(BusHoldClose & 1) << 20) | 0x80000000u;
 }
+void PCFX_KTRamTimes(int32_t ts, int32_t rel[2]) { rel[0] = (int32_t)(RAM_WrDone - ts); rel[1] = (int32_t)(RAM_LastTS - ts); }
 void PCFX_KTParams(int32_t par[4]) { if(BusHoldR < 0) BusHoldInit(); if(FitLdDrain < 0) FitDrainInit(); par[0] = IODrain; par[1] = FitLdWin; par[2] = FitLdAdj; par[3] = FitLdDrain; }
 #endif
