@@ -5104,6 +5104,79 @@ static uint32 inline YUV888_TO_RGB888(uint32 yuv)
  return MAKECOLOR(r, g, b, 0xFF);
 }
 
+#ifdef PCFX_HEADLESS
+/* "Illegal" colours: a Y, U, V whose red, green or blue lies outside 0..255.  Clamped here and by LCDs and upscalers, but the console puts it
+ * into its video signal as it is, and CRTs smear it (Rusty's opening, red 386 of 255, on two of them over S-Video).  Looked for in the mixed line,
+ * so only what is on show counts, cellophane and RAINBOW included; the HuC6273's own pixels are not looked at.  Off unless a frontend asks. */
+static uint32 *illegal_counts;	/* pixels shown, by 24-bit YUV; NULL: not looking */
+static KING_IllegalColors illegal_now;
+static uint32 mixed_line[1024];
+
+bool KING_SetIllegalColorCheck(bool on)
+{
+ memset(&illegal_now, 0, sizeof(illegal_now));
+ free(illegal_counts);
+ illegal_counts = on ? (uint32 *)calloc(1u << 24, sizeof(*illegal_counts)) : NULL;
+ return !on || illegal_counts;
+}
+
+const uint32 *KING_GetIllegalColorCounts(void)
+{
+ return illegal_counts;
+}
+
+void KING_TakeIllegalColors(KING_IllegalColors *out)
+{
+ *out = illegal_now;
+ memset(&illegal_now, 0, sizeof(illegal_now));
+}
+
+/* How far the furthest of red, green and blue is outside 0..255 (0: legal); rgb: the three, not clamped. */
+int KING_IllegalColorExcess(uint32 yuv, int rgb[3])
+{
+ int most = 0;
+ for(unsigned c = 0; c < 3; c++)
+ {
+  const int v = (int)((yuv >> 16) & 0xFF) + UVLUT[yuv & 0xFFFF][c];
+  const int off = v < 0 ? -v : v - 255;
+  rgb[c] = v;
+  if(off > most) most = off;
+ }
+ return most;
+}
+
+static void CheckIllegalLine(const MDFN_Pixel *target, unsigned width, unsigned line)
+{
+ for(unsigned x = 0, end; x < width; x = end)
+ {
+  const uint32 yuv = mixed_line[x] & 0xFFFFFF;
+  int rgb[3];
+  for(end = x + 1; end < width && mixed_line[end] == mixed_line[x]; end++) ;
+  const int excess = KING_IllegalColorExcess(yuv, rgb);
+  if(!excess) continue;
+  const MDFN_Pixel shown = (MDFN_Pixel)YUV888_TO_RGB888(yuv);
+  unsigned n = 0, first = 0;
+  for(unsigned i = x; i < end; i++)
+   if(target[i] == shown)	/* else the HuC6273 has drawn over it */
+   {
+    if(!n++) first = i;
+   }
+  if(!n) continue;
+  illegal_counts[yuv] += n;
+  illegal_now.pixels += n;
+  if(excess > illegal_now.excess)
+  {
+   illegal_now.excess = excess;
+   illegal_now.yuv = yuv;
+   illegal_now.layer = mixed_line[x] >> 28;
+   illegal_now.x = first;
+   illegal_now.line = line;
+   illegal_now.width = width;
+  }
+ }
+}
+#endif
+
 #ifdef HAVE_HUC6273
 MDFN_Pixel FXVCE_GetPaletteNative(uint16 index)
 {
@@ -5973,7 +6046,24 @@ static void MixLayers(void)
 	#else
 	#define YUV888_TO_xxx YUV888_TO_RGB888
 	#endif
+#ifdef PCFX_HEADLESS
+	if(illegal_counts)	/* the same mixer, keeping the line's YUV: costs nothing when not asked for */
+	{
+	#undef YUV888_TO_xxx
+	#define YUV888_TO_xxx(yuv) YUV888_TO_RGB888(mixed_line[x] = (yuv))
 	#include "king_mix_body.inc"
+	#undef YUV888_TO_xxx
+	#ifdef YUV_YCBCR
+	#define YUV888_TO_xxx YUV888_TO_YCbCr888
+	#else
+	#define YUV888_TO_xxx YUV888_TO_RGB888
+	#endif
+	}
+	else
+#endif
+	{
+	#include "king_mix_body.inc"
+	}
 
     DisplayRect->w = fx_vce.dot_clock ? GetHighDotClockOutputWidth() : 256;
     DisplayRect->x = 0;
@@ -6030,6 +6120,9 @@ static void MixLayers(void)
        dot = ((RGBDeflower + 384)[cy + y] << 16) | ((RGBDeflower + 384)[cu + u + 128] << 8) | ((RGBDeflower + 384)[cv + v + 128] << 0);
       }
       target[dx] = YUV888_TO_xxx(dot);
+#ifdef PCFX_HEADLESS
+      if(illegal_counts) mixed_line[dx] = (mixed_line[dx] & 0xF0000000) | dot;
+#endif
      }
     }
     vce_ndots = 0;
@@ -6044,6 +6137,11 @@ static void MixLayers(void)
      if(priority_remap[LAYER_RAINBOW] > aurora_prio) aurora_prio = (uint8)priority_remap[LAYER_RAINBOW];
      HuC6273_RenderLinePriority(target, fx_vce.raster_counter - 22, DisplayRect->w, huc6273_vce_top_prio_line, aurora_prio);
     }
+#endif
+
+#ifdef PCFX_HEADLESS
+    if(illegal_counts)
+     CheckIllegalLine(target, DisplayRect->w, fx_vce.raster_counter - 22);
 #endif
 
     /* Apply mode-3 half-dot displacement AFTER HuC6273 priority and

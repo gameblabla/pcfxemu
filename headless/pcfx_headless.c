@@ -18,6 +18,7 @@
 #include "config.h"
 #include "settings.h"
 #include "pcfx_lzh.h"
+#include "king.h"
 
 void pcfx_headless_set_paths(const char* bios_dir, const char* save_dir);
 void pcfx_headless_input_set_pad(uint16_t state);
@@ -36,10 +37,6 @@ int pcfx_headless_video_get_width_mode(void);
 void pcfx_headless_video_set_analog_mode(int mode);
 int pcfx_headless_video_get_analog_mode(void);
 int pcfx_headless_video_field_half_line_offset(void);
-void KING_SetVDCHSyncPhase(int ticks);
-int KING_GetVDCHSyncPhase(void);
-void KING_SetChromaFilter(bool on);
-bool KING_GetChromaFilter(void);
 const void* pcfx_headless_video_raw_pixels(int* width, int* height, int* pitch_pixels);
 
 extern void Emu_Init(void);
@@ -329,6 +326,7 @@ void pcfx_headless_destroy(PCFX_Headless* emu)
         return;
     pcfx_headless_close_y4m(emu);
     pcfx_headless_close_wav(emu);
+    KING_SetIllegalColorCheck(false);
     if(emu->initialized)
     {
         if(emu->loaded)
@@ -561,6 +559,66 @@ int pcfx_headless_get_analog_mode(PCFX_Headless* emu)
     (void)emu;
     return pcfx_headless_video_get_analog_mode();
 }
+
+int pcfx_headless_set_illegal_color_check(PCFX_Headless* emu, int enabled)
+{
+    (void)emu;
+    return KING_SetIllegalColorCheck(enabled != 0) ? 1 : 0;
+}
+
+static PCFX_HeadlessIllegalColor illegal_color(uint32_t yuv, uint64_t pixels)
+{
+    PCFX_HeadlessIllegalColor c;
+    int rgb[3];
+    c.yuv = yuv;
+    c.excess = KING_IllegalColorExcess(yuv, rgb);
+    c.r = rgb[0];
+    c.g = rgb[1];
+    c.b = rgb[2];
+    c.pixels = pixels;
+    return c;
+}
+
+void pcfx_headless_take_illegal_colors(PCFX_Headless* emu, PCFX_HeadlessIllegalFrame* out)
+{
+    static const char* const layers[8] = {
+        "backdrop", "KING BG0", "KING BG1", "KING BG2", "KING BG3", "VDC BG", "VDC sprites", "RAINBOW"
+    };
+    KING_IllegalColors k;
+    (void)emu;
+    KING_TakeIllegalColors(&k);
+    out->pixels = k.pixels;
+    out->worst = illegal_color(k.yuv, 0);
+    out->layer = layers[k.layer & 7];
+    out->x = k.x;
+    out->line = k.line;
+    out->width = k.width;
+}
+
+size_t pcfx_headless_top_illegal_colors(PCFX_Headless* emu, PCFX_HeadlessIllegalColor* out, size_t max)
+{
+    const uint32* counts = KING_GetIllegalColorCounts();
+    size_t all = 0, have = 0;
+    (void)emu;
+    if(!counts)
+        return 0;
+    for(uint32_t yuv = 0; yuv < (1u << 24); yuv++)
+    {
+        size_t at;
+        if(!counts[yuv])
+            continue;
+        all++;
+        if(have < max)
+            have++;
+        else if(!max || counts[yuv] <= out[max - 1].pixels)
+            continue;
+        for(at = have - 1; at && out[at - 1].pixels < counts[yuv]; at--)
+            out[at] = out[at - 1];
+        out[at] = illegal_color(yuv, counts[yuv]);
+    }
+    return all;
+}
+
 int pcfx_headless_get_field_half_line_offset(PCFX_Headless* emu)
 {
     (void)emu;

@@ -18,6 +18,16 @@ manager cannot delete loose files. Create a game directory first and save to
 a path such as `/SRAM/MYGAME/SAVE.DAT`. The warning leaves the operation
 unchanged. Set `PCFX_WARN_ROOT_SAVE=0` to silence it.
 
+## Illegal colors
+
+The HuC6261's Y, U and V can say colors that red, green and blue in 0 to 255 cannot
+(red 386, for example). An emulator or an LCD clamps them, but a console sends them
+out as they are, and on CRTs they smear over their neighbours. `pcfx-headless` looks
+for them in what is on screen (cellophane and RAINBOW included, not the HuC6273's own
+pixels) and reports on stderr: a warning at the first frame that has any, and at the
+end how many, the worst one with its frame, place and layer, and those shown the most.
+The picture and the exit status do not change. `--ignore-illegal-colors` switches it off.
+
 # TODO
 
 - Android version

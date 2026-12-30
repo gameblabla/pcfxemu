@@ -82,6 +82,31 @@ int pcfx_headless_get_horizontal_width_mode(PCFX_Headless* emu);
 /* Diagnostic analog display filter: 0=off, 1=component, 2=S-Video. Not DAC calibrated. */
 void pcfx_headless_set_analog_mode(PCFX_Headless* emu, int mode);
 int pcfx_headless_get_analog_mode(PCFX_Headless* emu);
+
+/* "Illegal" colours: those shown whose Y, U and V make a red, green or blue outside 0..255. An LCD or a screenshot
+ * clamps them; the console's video signal does not, and CRTs smear them. */
+typedef struct PCFX_HeadlessIllegalColor
+{
+    uint32_t yuv;      /* 0xYYUUVV */
+    int r, g, b;       /* not clamped */
+    int excess;        /* how far the furthest of the three is outside 0..255 */
+    uint64_t pixels;   /* output pixels shown in it */
+} PCFX_HeadlessIllegalColor;
+
+typedef struct PCFX_HeadlessIllegalFrame
+{
+    uint64_t pixels;                  /* illegal output pixels; 0: the rest means nothing */
+    PCFX_HeadlessIllegalColor worst;  /* (its pixels: 0) */
+    const char* layer;                /* where the worst is: the layer in front, */
+    unsigned x, line, width;          /* x of width output pixels, line 0..239 */
+} PCFX_HeadlessIllegalFrame;
+
+/* Off by default; switching it on starts the counts over. Returns 0 if out of memory. */
+int pcfx_headless_set_illegal_color_check(PCFX_Headless* emu, int enabled);
+/* What was shown since the last call. */
+void pcfx_headless_take_illegal_colors(PCFX_Headless* emu, PCFX_HeadlessIllegalFrame* out);
+/* The most shown ones since the check went on, most pixels first. Returns how many there are in all. */
+size_t pcfx_headless_top_illegal_colors(PCFX_Headless* emu, PCFX_HeadlessIllegalColor* out, size_t max);
 /* Console chroma bandwidth (composite/S-Video encoder, U/V only): 1=on, 0=raw digital colour (default). */
 void pcfx_headless_set_chroma_filter(PCFX_Headless* emu, int on);
 int pcfx_headless_get_chroma_filter(PCFX_Headless* emu);

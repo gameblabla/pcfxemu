@@ -62,6 +62,8 @@ static void usage(const char* argv0)
         "  --analog off|component|svideo  Approximate output bandwidth (default: off, raw exact)\n"
         "  --chroma-filter on|off  Console chroma bandwidth, U/V only (default: off, raw digital colour; on: as a console's video output)\n"
         "  --vdc-phase N           VDC HSYNC phase in mixer ticks, a test override (-64..64, default: 18, as Mednafen and the console)\n"
+        "  --ignore-illegal-colors Do not look for colours whose red, green or blue is outside 0..255 (default: reported on stderr;\n"
+        "                          an LCD clamps them, CRTs on a console smear them)\n"
         "  --screenshot FILE.png   Save final screenshot as 8-bit RGBA PNG\n"
         "  --y4m FILE.y4m          Capture every executed frame as YUV4MPEG2 C444\n"
         "  --wav FILE.wav          Capture stereo signed 16-bit PCM audio\n"
@@ -577,8 +579,63 @@ static int frame_diagnostic_write(struct FrameDiagnostic* d, PCFX_Headless* emu,
         (unsigned long long)hash) >= 0;
 }
 
+struct IllegalReport
+{
+    uint64_t frames, pixels;
+    uint64_t worst_frame;
+    PCFX_HeadlessIllegalFrame worst;
+};
+
+static void print_illegal_color(const PCFX_HeadlessIllegalColor* c)
+{
+    fprintf(stderr, "Y %02X U %02X V %02X", (unsigned)(c->yuv >> 16) & 0xFF, (unsigned)(c->yuv >> 8) & 0xFF, (unsigned)c->yuv & 0xFF);
+    if(!(c->yuv & 0x0F0F)) /* what a palette entry can say */
+        fprintf(stderr, " (palette word %04X)", (unsigned)((c->yuv >> 8 & 0xFFF0) | (c->yuv >> 4 & 0xF)));
+    fprintf(stderr, " = R %d G %d B %d, %d outside 0..255", c->r, c->g, c->b, c->excess);
+}
+
+static void illegal_report_frame(struct IllegalReport* r, PCFX_Headless* emu, uint64_t frame)
+{
+    PCFX_HeadlessIllegalFrame f;
+    pcfx_headless_take_illegal_colors(emu, &f);
+    if(!f.pixels)
+        return;
+    if(!r->frames)
+        fprintf(stderr, "WARNING : ILLEGAL COLORS ON SCREEN, CRTS MAY SMEAR THEM (first at frame %llu; summary at the end; --ignore-illegal-colors silences this)\n",
+                (unsigned long long)frame);
+    r->frames++;
+    r->pixels += f.pixels;
+    if(f.worst.excess > r->worst.worst.excess)
+    {
+        r->worst = f;
+        r->worst_frame = frame;
+    }
+}
+
+static void illegal_report_print(const struct IllegalReport* r, PCFX_Headless* emu)
+{
+    PCFX_HeadlessIllegalColor top[8];
+    size_t all;
+    if(!r->frames)
+        return;
+    all = pcfx_headless_top_illegal_colors(emu, top, 8);
+    fprintf(stderr, "Illegal colors: %zu, in %llu frames, %llu pixels\n  worst: ", all,
+            (unsigned long long)r->frames, (unsigned long long)r->pixels);
+    print_illegal_color(&r->worst.worst);
+    fprintf(stderr, "; frame %llu, x %u of %u, line %u, %s\n  most shown:\n", (unsigned long long)r->worst_frame,
+            r->worst.x, r->worst.width, r->worst.line, r->worst.layer);
+    for(size_t i = 0; i < all && i < 8; i++)
+    {
+        fprintf(stderr, "    ");
+        print_illegal_color(&top[i]);
+        fprintf(stderr, ", %llu pixels\n", (unsigned long long)top[i].pixels);
+    }
+}
+
 int main(int argc, char** argv)
 {
+    bool illegal_colors = true;
+    struct IllegalReport illegal = {0};
     const char* bios_dir = ".";
     bool bios_dir_explicit = false;
     const char* save_dir = NULL;
@@ -729,6 +786,7 @@ int main(int argc, char** argv)
         else if(!strcmp(a, "--pcfxga")) bios_mode = 1;
         else if(!strcmp(a, "--pcfxboot")) pcfxboot = true;
         else if(!strcmp(a, "--no-fxbmp")) fxbmp = 0;
+        else if(!strcmp(a, "--ignore-illegal-colors")) illegal_colors = false;
         else if(!strcmp(a, "--mouse-port"))
         {
             mouse_port = atoi(need_arg(&i, argc, argv, a));
@@ -836,6 +894,11 @@ int main(int argc, char** argv)
     pcfx_headless_set_analog_mode(emu, analog_mode);
     pcfx_headless_set_chroma_filter(emu, chroma_filter);
     pcfx_headless_set_vdc_phase(emu, vdc_phase);
+    if(illegal_colors && !pcfx_headless_set_illegal_color_check(emu, 1))
+    {
+        fprintf(stderr, "Out of memory: illegal colors are not looked for\n");
+        illegal_colors = false;
+    }
     int status = 1;
     size_t next_cmd = 0;
     if(!(pcfxboot ? pcfx_headless_load_pcfxboot(emu, game) : pcfx_headless_load_cd(emu, game)))
@@ -897,6 +960,8 @@ int main(int argc, char** argv)
             fprintf(stderr, "Run failed at frame %llu: %s\n", (unsigned long long)f, pcfx_headless_last_error(emu));
             goto out;
         }
+        if(illegal_colors)
+            illegal_report_frame(&illegal, emu, f);
         if(ram_output)
         {
             fprintf(ram_output,"%llu",(unsigned long long)f);
@@ -947,6 +1012,7 @@ int main(int argc, char** argv)
     status = 0;
 
 out:
+    illegal_report_print(&illegal, emu);
     if(ram_output) fclose(ram_output);
     if(diagnostic.output) fclose(diagnostic.output);
     free(diagnostic.previous);

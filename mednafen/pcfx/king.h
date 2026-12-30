@@ -45,6 +45,21 @@ MDFN_Pixel FXVCE_GetPaletteNative(uint16 index);
 void KING_SetLayerEnableMask(uint64 mask);
 void KING_SetChromaFilter(bool on);
 bool KING_GetChromaFilter(void);
+#ifdef PCFX_HEADLESS
+/* Colours on show whose red, green or blue is outside 0..255, since the last KING_TakeIllegalColors. */
+typedef struct
+{
+ uint64 pixels;
+ int excess;			/* the furthest one: how far outside, and what and where it is */
+ uint32 yuv;			/* 0xYYUUVV */
+ unsigned layer;		/* 0 backdrop, 1..4 KING BG0..3, 5 VDC BG, 6 VDC sprites, 7 RAINBOW */
+ unsigned x, line, width;	/* x of width, line 0..239 of the field */
+} KING_IllegalColors;
+bool KING_SetIllegalColorCheck(bool on);	/* off by default; starts over; false: out of memory */
+void KING_TakeIllegalColors(KING_IllegalColors *out);
+const uint32 *KING_GetIllegalColorCounts(void);	/* pixels by 0xYYUUVV, NULL if off */
+int KING_IllegalColorExcess(uint32 yuv, int rgb[3]);
+#endif
 int KING_StateAction(StateMem *sm, int load, int data_only);
 void KING_NotifyOfBPE(bool read, bool write);
 void KING_SetLogFunc(void (*logfunc)(const char *, const char *, ...));
