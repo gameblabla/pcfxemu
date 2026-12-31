@@ -46,6 +46,9 @@ struct PCFXEnv
  const char *watch;             /* PCFXEMU_WATCH */
  long watch_max;                /* PCFXEMU_WATCH_MAX (64) */
 
+ /* ---- sound ---- */
+ int psg_lfo_reset;             /* PCFX_PSG_LFO_RESET (0x80): the PSG's R09 after a reset; 0 lets channel 2 play in programs that forget it */
+
  /* ---- KING / VCE ---- */
  int rainbow_stats;             /* PCFX_RAINBOW_STATS (set and not "0") */
  int scsi_backpressure_stats;   /* PCFX_SCSI_BACKPRESSURE_STATS */

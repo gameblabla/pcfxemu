@@ -23,6 +23,7 @@ struct PCFXEnv pcfx_env =
  .warn_root_save = 1,
  .king_pio_erratum = 1,
  .king_rst_irq_hold = 1,
+ .psg_lfo_reset = 0x80,
  .palette_dots = 1,
  .fit_iow = 6, .fit_ioi = 0, .fit_ior = 4,
  .fit_vdcw = 16, .fit_vdcr = 16,
@@ -97,6 +98,9 @@ void PCFXEnv_Reload(void)
  I("PCFXEMU_FIT_LDDRAIN", &E->fit_lddrain); I("PCFXEMU_FIT_LDADJ", &E->fit_ldadj); I("PCFXEMU_FIT_LDWIN", &E->fit_ldwin);
  E->watch = S("PCFXEMU_WATCH");
  e = S("PCFXEMU_WATCH_MAX"); if(e) E->watch_max = atol(e);
+
+ /* sound */
+ IX("PCFX_PSG_LFO_RESET", &E->psg_lfo_reset);
 
  /* KING / VCE */
  E->rainbow_stats = On("PCFX_RAINBOW_STATS");

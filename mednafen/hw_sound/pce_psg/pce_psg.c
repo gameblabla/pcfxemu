@@ -22,6 +22,7 @@
 #include "mednafen/mednafen.h"
 #include "mednafen/state_helpers.h"
 #include "pce_psg.h"
+#include "mednafen/pcfx/pcfx_env.h"
 
 #define select (pce->select)
 #define globalbalance (pce->globalbalance)
@@ -148,11 +149,23 @@ static void PCE_PSG_RecalcUOFunc(PCE_PSG *pce, int chnum)
 }
 
 
+/* The LFO, after the HuC6230 manual (2.2.1 R08/R09, 7.2.7):
+    - LF CTL (R09 D1-D0) 1, 2, 3 adds channel 2's wave - 0x10, times 1, 4, 16, to channel 1's frequency register, and only
+      while both channels are on.  R08 then divides channel 2's clock.
+    - LF TRG (R09 D7) is a level: while it is 1 channel 2 stays at address 0 of its wave, whatever LF CTL is, that datum
+      stays the modulation, and the wave cannot be written (7.2.4).  Writing 0 starts it again.
+      (Mesen lets channel 2 run as a tone then; the manual and a console say otherwise.)
+    - R09 is undefined after a reset, see PCE_PSG_Power(). */
+static inline bool PCE_PSG_LFOHeld(PCE_PSG *pce, int chnum)
+{
+ return chnum == 1 && (lfoctrl & 0x80);
+}
+
 static void PCE_PSG_RecalcFreqCache(PCE_PSG *pce, int chnum)
 {
  psg_channel *ch = &channel[chnum];
 
- if(chnum == 0 && (lfoctrl & 0x03))
+ if(chnum == 0 && (lfoctrl & 0x03) && (channel[1].control & 0x80))
  {
   const uint32 shift = (((lfoctrl & 0x3) - 1) << 1);
   uint8 la = channel[1].dda;
@@ -227,6 +240,8 @@ void PCE_PSG_SetRegister(PCE_PSG *pce, const unsigned int id, const uint32 value
 
   case PSG_GSREG_LFOFREQ:
 	lfofreq = value & 0xFF;
+	PCE_PSG_RecalcFreqCache(pce, 1);
+	PCE_PSG_RecalcUOFunc(pce, 1);
 	break;
 
   case PSG_GSREG_LFOCTRL:
@@ -455,7 +470,8 @@ void PCE_PSG_Write(PCE_PSG *pce, int32 timestamp, uint8 A, uint8 V)
 	    {
 	     if(!(V & 0x40))
 	     {
-	      ch->waveform_index = (ch->waveform_index + 1) & 0x1F;
+	      if(!PCE_PSG_LFOHeld(pce, select))
+	       ch->waveform_index = (ch->waveform_index + 1) & 0x1F;
 	      ch->dda = ch->waveform[ch->waveform_index];
 	     }
 	    }
@@ -491,6 +507,9 @@ void PCE_PSG_Write(PCE_PSG *pce, int32 timestamp, uint8 A, uint8 V)
         case 0x06: /* Channel waveform data */
             if(select > 5) return; // no more than 6 channels, silly game.
             V &= 0x1F;
+
+	    if(PCE_PSG_LFOHeld(pce, select) && !(ch->control & 0x40))
+	     return;
 
             if(!(ch->control & 0x40))
 	    {
@@ -528,22 +547,31 @@ void PCE_PSG_Write(PCE_PSG *pce, int32 timestamp, uint8 A, uint8 V)
 
         case 0x08: /* LFO frequency */
             lfofreq = V & 0xFF;
-	    //printf("LFO Freq: %02x\n", V);
+	    PCE_PSG_RecalcFreqCache(pce, 1);
+	    PCE_PSG_RecalcUOFunc(pce, 1);
             break;
 
         case 0x09: /* LFO trigger and control */
 	    //printf("LFO Ctrl: %02x\n", V);
-	    if(V & 0x80)
 	    {
-	     channel[1].waveform_index = 0;
-	     channel[1].dda = channel[1].waveform[channel[1].waveform_index];
-	     channel[1].counter = channel[1].freq_cache;
+	     const bool restart = (V | lfoctrl) & 0x80;
+
+	     lfoctrl = V & 0x83;
+	     PCE_PSG_RecalcFreqCache(pce, 1);
+	     PCE_PSG_RecalcUOFunc(pce, 1);
+
+	     // Held, or let go: address 0, and a whole step of the new period to go.
+	     if(restart)
+	     {
+	      channel[1].waveform_index = 0;
+	      if(!(channel[1].control & 0x40))
+	       channel[1].dda = channel[1].waveform[0];
+	      channel[1].counter = channel[1].freq_cache;
+	     }
+
+	     PCE_PSG_RecalcFreqCache(pce, 0);
+	     PCE_PSG_RecalcUOFunc(pce, 0);
 	    }
-            lfoctrl = V;
-	    PCE_PSG_RecalcFreqCache(pce, 0);
-	    PCE_PSG_RecalcUOFunc(pce, 0);
-	    PCE_PSG_RecalcFreqCache(pce, 1);
-	    PCE_PSG_RecalcUOFunc(pce, 1);
             break;
     }
 }
@@ -589,11 +617,11 @@ static inline void PCE_PSG_RunChannel(PCE_PSG *pce, int chc, int32 timestamp, co
  }
 
  // D7 of control is 0, don't clock the counter at all.
- // D7 of lfocontrol is 1(and chc == 1), don't clock the counter at all(not sure about this)
+ // LF TRG (D7 of R09) is 1 and this is channel 2: held, don't clock the counter.
  // In DDA mode, don't clock the counter.
  // (Noise being enabled isn't handled here since AFAIK it doesn't disable clocking of the waveform portion, its sound just overrides the sound from
  //  the waveform portion when the noise enable bit is set, which is handled in our RecalcUOFunc).
- if(!(ch->control & 0x80) || (chc == 1 && (lfoctrl & 0x80)) || (ch->control & 0x40))
+ if(!(ch->control & 0x80) || PCE_PSG_LFOHeld(pce, chc) || (ch->control & 0x40))
   return;
 
  ch->counter -= run_time;
@@ -624,10 +652,8 @@ static inline void PCE_PSG_RunChannel(PCE_PSG *pce, int chc, int32 timestamp, co
    PCE_PSG_RecalcFreqCache(pce, 0);
    PCE_PSG_RecalcUOFunc(pce, 0);
 
-   ch->counter += (ch->freq_cache <= 0xA) ? 0xA : ch->freq_cache;	// Not particularly accurate, but faster.
   }
-  else
-   ch->counter += ch->freq_cache;
+  ch->counter += ch->freq_cache;
  }
 }
 
@@ -768,7 +794,9 @@ void PCE_PSG_Power(PCE_PSG *pce, const int32 timestamp)
  select = 0;
  globalbalance = 0;
  lfofreq = 0;
- lfoctrl = 0;
+ // -RESET only turns the channels off; R09 is undefined then (manual 7.2.1).  On a console a program that never wrote it
+ // got no tone out of channel 2: LF TRG was set.  The BIOS does not write it either.
+ lfoctrl = pcfx_env.psg_lfo_reset & 0x83;
 
  for(int ch = 0; ch < 6; ch++)
  {
