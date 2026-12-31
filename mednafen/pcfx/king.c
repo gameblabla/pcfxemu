@@ -4461,8 +4461,11 @@ static inline int32 max(int32 a, int32 b)
 
 /* Rotated BG0 outside its main area (2026-11-17, StarSoldier3D on a real PC-FX): in endless mode (reg 0x16) the real chip samples the SUB
  * screen (regs 0x22/0x23, tiled by the sub-screen size, doc C6272_2 3.6.3 1) also for a ROTATED plane; this core used to wrap the MAIN map.
- * A game that left the sub CG on its floor map showed floor texels in the ceiling's out-of-map parts on hardware only (256-colour bitmap BG0 is
- * the case seen; the 4/16/64K and BAT rotated paths still wrap). PCFX_KING_ROT_SUB=0 = the old wrap.
+ * A game that left the sub CG on its floor map showed floor texels in the ceiling's out-of-map parts on hardware only (256-colour bitmap BG0).
+ * BAT mode (2026-12-31, Sonic Advance 2 special stage on a real PC-FX): a 1024x1024 256-colour BAT floor with a sub size of 0, which the manual
+ * forbids, was black wherever a row left the main area. So BAT planes take the sub screen's BAT (0x22) and CG (0x23), and a forbidden sub size
+ * shows nothing. Seen in 256 colours; 4/16/64K follow the manual, which makes no difference. 4/16/64K bitmaps still wrap.
+ * PCFX_KING_ROT_SUB=0 = the old wrap.
  * PCFX_KING_ROT_YOFS=k: probe only, adds k to the rotated plane's line coordinate (hardware Y-origin experiments). */
 static int rot_sub_on = -1, rot_yofs = 0;
 static void rot_env(void)
@@ -4771,6 +4774,9 @@ static void DrawBG(uint32 *target, int n)
   int32 sexy_y_sub_pos = (YOffset & wmask_sub) * wmul_sub;
 
 
+  const bool rot_sub = endless && rot_sub_on && !n;
+  const bool rot_sub_invalid = bat_sub_width_invalid || bg_ss_invalid_table[0][(king->BGSize[0] & 0x0F00) >> 8];
+
   #define ROTCODE_PRE	\
 	 const int32 bat_width_mask = endless ? (bat_width - 1) : 0xFFFF;		\
 	 const int32 bat_height_mask = endless ? (bat_height - 1) : 0xFFFF;		\
@@ -4800,6 +4806,27 @@ static void DrawBG(uint32 *target, int n)
           bat_y = (new_y >> 3) & bat_height_mask;	\
           ysmall = new_y & 0x7;	
 
+  /* The BAT word of a rotated dot, and cgptr at its character's row: words a row and characters of 8 rows. */
+  #define ROTCODE_BAT(row_words, code_mask)	\
+          uint16 bat;	\
+          if(rot_sub && (new_x >= (uint32)wmul || new_y >= (uint32)(1 << bat_height_shift)))	\
+          {	\
+           if(rot_sub_invalid)	\
+           {	\
+            xaccum += a;	\
+            yaccum += c;	\
+            continue;	\
+           }	\
+           const uint32 sx = new_x & (wmul_sub - 1), sy = new_y & wmask_sub;	\
+           bat = bat_sub_base[(bat_sub_offset + (sx >> 3) + ((sy >> 3) * wmul_sub >> 3)) & 0x1FFFF];	\
+           cgptr = &cg_sub_base[(cg_sub_offset + ((bat & (code_mask)) * 8 + ysmall) * (row_words)) & 0x1FFFF];	\
+          }	\
+          else	\
+          {	\
+           bat = bat_base[(bat_offset + (bat_x + ((bat_y << bat_width_shift) >> 3)  )) & 0x1FFFF];	\
+           cgptr = &cg_base[(cg_offset + ((bat & (code_mask)) * 8 + ysmall) * (row_words)) & 0x1FFFF];	\
+          }
+
   #define ROTCODE_LOOP_POST	\
           xaccum += a;	\
           yaccum += c;	\
@@ -4813,10 +4840,8 @@ static void DrawBG(uint32 *target, int n)
 	 uint32 pbn = 0;
          if(bgmode & 0x8)
          {
-          uint16 bat = bat_base[(bat_offset + (bat_x + ((bat_y << bat_width_shift) >> 3)  )) & 0x1FFFF];
+          ROTCODE_BAT(1, 0x0FFF);
           pbn = ((bat >> 12) << 2);
-          bat &= 0x0FFF;
-          cgptr = &cg_base[(cg_offset + (bat * 8) + ysmall) & 0x1FFFF];
          }
          else
          {
@@ -4839,10 +4864,8 @@ static void DrawBG(uint32 *target, int n)
 
          if(bgmode & 0x8)
          {
-          uint16 bat = bat_base[(bat_offset + (bat_x + ((bat_y << bat_width_shift) >> 3)  )) & 0x1FFFF];
+          ROTCODE_BAT(2, 0x0FFF);
           pbn = ((bat >> 12) << 4);
-	  bat &= 0x0FFF;
-          cgptr = &cg_base[(cg_offset + (bat * 16) + ysmall * 2) & 0x1FFFF];
          }
          else
          {
@@ -4863,10 +4886,9 @@ static void DrawBG(uint32 *target, int n)
 	 ROTCODE_LOOP_PRE;
           if(bgmode & 0x8)
           {
-           uint16 bat = bat_base[(bat_offset + (bat_x + ((bat_y << bat_width_shift) >> 3)  )) & 0x1FFFF];
-           cgptr = &cg_base[(cg_offset + (bat * 32) + ysmall * 4) & 0x1FFFF];
+           ROTCODE_BAT(4, 0xFFFF);
           }
-          else if(endless && rot_sub_on && !n && (new_x >= (uint32)wmul || new_y >= (uint32)(1 << bat_height_shift)))
+          else if(rot_sub && (new_x >= (uint32)wmul || new_y >= (uint32)(1 << bat_height_shift)))
           {	/* outside the main area: the sub screen, tiled by its own size */
            const uint32 sx = new_x & (wmul_sub - 1), sy = new_y & wmask_sub;
            cgptr = &cg_sub_base[(cg_sub_offset + ((sx >> 3) * 4) + (sy * wmul_sub / 2)) & 0x1FFFF];
@@ -4889,8 +4911,7 @@ static void DrawBG(uint32 *target, int n)
 	ROTCODE_LOOP_PRE;
           if(bgmode & 0x8)
           {
-           uint16 bat = bat_base[(bat_offset + (bat_x + ((bat_y << bat_width_shift) >> 3)  )) & 0x1FFFF];
-           cgptr = &cg_base[(cg_offset + (bat * 64) + ysmall * 8) & 0x1FFFF];
+           ROTCODE_BAT(8, 0xFFFF);
           }
           else
           {
